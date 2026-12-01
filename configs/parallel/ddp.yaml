@@ -1,0 +1,11 @@
+# Parallel Backend: PyTorch DDP (Recommended for Qwen3-1.7B / 4B on 1x~8x H200)
+# Automatically runs zero-overhead unwrapped single-GPU mode when world_size == 1,
+# and activates DistributedDataParallel with no_sync() grad accumulation when world_size > 1.
+
+parallel:
+  backend: "ddp"
+  dist_backend: "nccl"
+  find_unused_parameters: false
+  gradient_as_bucket_view: true
+  bucket_cap_mb: 25
+  static_graph: false

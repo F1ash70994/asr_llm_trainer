@@ -1,0 +1,191 @@
+"""Multi-GPU distributed batch evaluator with all-gather aggregation, metric registry, and badcase dump."""
+
+from __future__ import annotations
+
+import json
+import logging
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional, Union
+
+from torch.utils.data import DataLoader
+
+import src.core.metrics  # noqa: F401  # ensure metrics are registered
+from src.core.dist_utils import all_gather_object, broadcast_object, is_main_process
+from src.core.logger import TensorBoardLogger
+from src.core.metrics import BaseMetric
+from src.core.registry import METRIC_REGISTRY
+from src.data.datasets.base import AudioSample, BaseAudioDataset
+from src.data.sampler import DistributedSortedEvalSampler
+from src.inference.predictor import AudioLLMPredictor
+
+logger = logging.getLogger(__name__)
+
+
+def _identity_collate(samples: List[AudioSample]) -> List[AudioSample]:
+    return samples
+
+
+class DistributedEvaluator:
+    """Parallel multi-GPU evaluator reusing ``AudioLLMPredictor`` and ``METRIC_REGISTRY``.
+
+    Pipeline (Section 4.6):
+        1. Duration-sorted sharding via ``DistributedSortedEvalSampler`` (zero sample duplication).
+        2. Parallel batched generation via ``AudioLLMPredictor.predict_batch()``.
+        3. ``all_gather_object()`` collects ``(id, pred, ref, ...)`` to Rank-0 and deduplicates by ``id``.
+        4. Computes metric(s) via ``METRIC_REGISTRY``, dumps ``eval_results.jsonl`` + worst
+           ``badcases.jsonl`` + ``eval_summary.json``, and optionally logs ``val/<metric>`` to TensorBoard.
+    """
+
+    def __init__(
+        self,
+        predictor: AudioLLMPredictor,
+        dataset: BaseAudioDataset,
+        *,
+        metric_name: str = "wer",
+        output_dir: Union[str, Path] = "outputs/eval",
+        batch_size: int = 16,
+        num_workers: int = 2,
+        generation_kwargs: Optional[Mapping[str, Any]] = None,
+        num_badcases: int = 100,
+        tb_logger: Optional[TensorBoardLogger] = None,
+        global_step: int = 0,
+    ) -> None:
+        self.predictor = predictor
+        self.dataset = dataset
+        self.metric_name = metric_name.lower()
+        self.metric: BaseMetric = METRIC_REGISTRY.build(self.metric_name)
+        self.output_dir = Path(output_dir)
+        self.batch_size = max(1, int(batch_size))
+        self.num_workers = max(0, int(num_workers))
+        self.generation_kwargs = dict(generation_kwargs or {})
+        self.num_badcases = max(0, int(num_badcases))
+        self.tb_logger = tb_logger
+        self.global_step = int(global_step)
+
+    def evaluate(self) -> Dict[str, Any]:
+        """Run distributed evaluation across all ranks and return the summary dictionary."""
+        sampler = DistributedSortedEvalSampler(self.dataset.get_durations())
+        loader = DataLoader(
+            self.dataset,
+            batch_size=self.batch_size,
+            sampler=sampler,
+            num_workers=self.num_workers,
+            collate_fn=_identity_collate,
+            pin_memory=False,
+        )
+
+        wall_start = time.perf_counter()
+        local_records: List[Dict[str, Any]] = []
+
+        for batch_samples in loader:
+            preds = self.predictor.predict_batch(batch_samples, **self.generation_kwargs)
+            for sample, pred in zip(batch_samples, preds):
+                local_records.append(
+                    {
+                        "id": sample.id,
+                        "prediction": pred.text,
+                        "raw_prediction": pred.raw_text,
+                        "reference": sample.target,
+                        "prompt": sample.prompt,
+                        "audio_path": sample.audio_path,
+                        "duration": pred.audio_duration_sec,
+                        "infer_time_sec": pred.infer_time_sec,
+                        "rtf": pred.rtf,
+                    }
+                )
+
+        gathered_lists = all_gather_object(local_records)
+        wall_elapsed = max(time.perf_counter() - wall_start, 1e-6)
+
+        summary: Optional[Dict[str, Any]] = None
+        if is_main_process():
+            # Merge, deduplicate by sample id, and sort deterministically
+            dedup: Dict[str, Dict[str, Any]] = {}
+            for chunk in gathered_lists:
+                for rec in chunk:
+                    dedup[rec["id"]] = rec
+            ordered_records = [dedup[k] for k in sorted(dedup.keys())]
+
+            predictions = [r["prediction"] for r in ordered_records]
+            references = [r["reference"] for r in ordered_records]
+            metric_scores = self.metric.compute(predictions, references)
+
+            for rec in ordered_records:
+                rec["sample_score"] = float(
+                    self.metric.score_sample(rec["prediction"], rec["reference"])
+                )
+
+            total_audio_sec = sum(float(r["duration"]) for r in ordered_records)
+            avg_rtf = (
+                sum(float(r["rtf"]) for r in ordered_records) / max(len(ordered_records), 1)
+            )
+            effective_rtf = wall_elapsed / max(total_audio_sec, 1e-6) if total_audio_sec > 0 else 0.0
+
+            summary = {
+                "metric_name": self.metric_name,
+                "num_samples": len(ordered_records),
+                "total_audio_seconds": total_audio_sec,
+                "wall_time_seconds": wall_elapsed,
+                "avg_sample_rtf": avg_rtf,
+                "effective_system_rtf": effective_rtf,
+                "metrics": metric_scores,
+            }
+
+            self._write_outputs(ordered_records, summary)
+
+            if self.tb_logger is not None:
+                primary_key = self.metric.primary_key
+                val_log = {primary_key: metric_scores[primary_key]}
+                for k, v in metric_scores.items():
+                    if k != primary_key:
+                        val_log[f"{primary_key}_{k}"] = v
+                self.tb_logger.log_val_metrics(self.global_step, val_log)
+                self.tb_logger.flush()
+
+            logger.info(
+                "Evaluation complete (%d samples, %.1fs audio in %.2fs, effective RTF=%.4f) | %s",
+                len(ordered_records),
+                total_audio_sec,
+                wall_elapsed,
+                effective_rtf,
+                ", ".join(f"{k}={v:.4f}" for k, v in metric_scores.items()),
+            )
+
+        summary = broadcast_object(summary, src=0)
+        assert summary is not None
+        return summary
+
+    def _write_outputs(
+        self,
+        records: List[Dict[str, Any]],
+        summary: Dict[str, Any],
+    ) -> None:
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+
+        results_path = self.output_dir / "eval_results.jsonl"
+        with results_path.open("w", encoding="utf-8") as f:
+            for rec in records:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+        # Rank worst samples first (descending error for WER/CER; ascending score for Acc/BLEU)
+        reverse_sort = not self.metric.higher_is_better
+        worst_first = sorted(records, key=lambda r: r["sample_score"], reverse=reverse_sort)
+        badcases = worst_first[: self.num_badcases] if self.num_badcases > 0 else []
+
+        badcase_path = self.output_dir / "badcases.jsonl"
+        with badcase_path.open("w", encoding="utf-8") as f:
+            for rec in badcases:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+        summary_path = self.output_dir / "eval_summary.json"
+        with summary_path.open("w", encoding="utf-8") as f:
+            json.dump(summary, f, indent=2, ensure_ascii=False)
+
+        logger.info(
+            "Saved evaluation artifacts to %s (results=%s, badcases=%s, summary=%s).",
+            self.output_dir,
+            results_path.name,
+            badcase_path.name,
+            summary_path.name,
+        )

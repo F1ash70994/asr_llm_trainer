@@ -1,0 +1,42 @@
+# Model Architecture: NVIDIA Canary-Qwen-2.5B (NeMo SALM Bundle)
+# Internal components: Canary FastConformer (12.5Hz) + Linear Projection + Qwen3-1.7B (LoRA)
+# Works out-of-the-box for BOTH baseline EN/ZH evaluation (scripts/eval.py) AND continual
+# Chinese fine-tuning with English replay (scripts/train.py).
+
+audio:
+  sample_rate: 16000
+  feature_type: "waveform"                # Feed raw 16kHz waveforms into NeMo's exact preprocessor
+  min_duration: 0.3
+  max_duration: 40.0                      # Canary-Qwen-2.5B natively supports up to 40s segments
+
+prompt:
+  template_type: "qwen3"
+  system_prompt: ""                       # Match NVIDIA Canary-Qwen-2.5B zero-system-prompt template
+  default_user_prompt: "Transcribe the following: <audio>"
+  audio_placeholder: "<audio>"
+  default_audio_position: "suffix"        # Appends <audio> after prompt text if omitted
+  enable_thinking: false
+
+model:
+  type: "canary_salm"
+  pretrained_path: "nvidia/canary-qwen-2.5b"
+  torch_dtype: "bfloat16"
+  frame_rate: 12.5
+  enable_thinking: false
+
+freeze:
+  encoder: true
+  encoder_unfreeze_last_n: 0              # Set 4~8 in continual stage for Chinese acoustic adaptation
+  adaptor: false
+  llm: true
+  llm_lora: true                          # Preserves & continues Canary's pretrained English LoRA
+
+lora:
+  r: 128
+  lora_alpha: 256
+  lora_dropout: 0.05
+  target_modules: ["q_proj", "v_proj"]
+
+logging:
+  log_interval: 10
+  tensorboard_dir: "runs/canary_qwen_2.5b"

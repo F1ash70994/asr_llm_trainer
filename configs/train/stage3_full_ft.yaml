@@ -1,0 +1,35 @@
+# Stage 3: End-to-End Fine-Tuning (Partial Encoder Unfreeze + Full LLM FT)
+# Unfreezes the last N encoder blocks and trains full LLM with conservative differential learning rates.
+
+freeze:
+  encoder: true
+  encoder_unfreeze_last_n: 4              # Unfreeze top 4 encoder blocks while keeping early convs frozen
+  adaptor: false
+  llm: false
+  llm_lora: false
+
+train:
+  output_dir: "checkpoints/stage3_full_ft"
+  init_from_checkpoint: null              # e.g. "checkpoints/stage2_sft_lora/best"
+  max_epochs: 2
+  max_steps: -1
+  grad_accum_steps: 8
+  precision: "bf16"
+  max_grad_norm: 1.0
+  weight_decay: 0.01
+  lr: 1.0e-5
+  lr_encoder: 5.0e-6
+  lr_adaptor: 2.0e-5
+  lr_llm: 1.0e-5
+  scheduler: "cosine"
+  warmup_ratio: 0.05
+  min_lr_ratio: 0.1
+  gradient_checkpointing: true
+  eval_interval_steps: 500
+  save_interval_steps: 1000
+  save_total_limit: 2
+  save_optimizer_state: true
+
+logging:
+  log_interval: 10
+  tensorboard_dir: "runs/stage3_full_ft"

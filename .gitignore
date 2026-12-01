@@ -1,0 +1,37 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.eggs/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Environments
+.venv/
+venv/
+env/
+
+# Training artifacts, logs, checkpoints, pretrained weights
+runs/
+checkpoints/
+outputs/
+pretrained/
+data/
+assets/*.wav
+assets/*.flac
+*.tar
+*.tar.gz
+*.safetensors
+*.pt
+*.pth
+*.bin
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/
+*.swp

@@ -1,0 +1,41 @@
+# Stage 2: Audio Instruction Fine-Tuning (Adaptor + LLM LoRA)
+# Load Stage 1 Adaptor weights via train.init_from_checkpoint, freeze Encoder, train Adaptor + LoRA.
+
+freeze:
+  encoder: true
+  encoder_unfreeze_last_n: 0
+  adaptor: false
+  llm: true
+  llm_lora: true
+
+lora:
+  r: 16
+  lora_alpha: 32
+  lora_dropout: 0.05
+  target_modules: ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+  bias: "none"
+
+train:
+  output_dir: "checkpoints/stage2_sft_lora"
+  init_from_checkpoint: null              # e.g. "checkpoints/stage1_align/best"
+  max_epochs: 3
+  max_steps: -1
+  grad_accum_steps: 4
+  precision: "bf16"
+  max_grad_norm: 1.0
+  weight_decay: 0.01
+  lr: 5.0e-5
+  lr_adaptor: 1.0e-4
+  lr_llm: 2.0e-5
+  scheduler: "cosine"
+  warmup_ratio: 0.03
+  min_lr_ratio: 0.1
+  gradient_checkpointing: false           # Enable on smaller GPUs or 8B+ models
+  eval_interval_steps: 500
+  save_interval_steps: 1000
+  save_total_limit: 3
+  save_optimizer_state: true
+
+logging:
+  log_interval: 10
+  tensorboard_dir: "runs/stage2_sft_lora"

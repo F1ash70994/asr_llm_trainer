@@ -1,0 +1,67 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "audio-llm-trainer"
+version = "0.1.0"
+description = "Modular, high-throughput Audio-LLM training, inference, and distributed evaluation framework (Audio Encoder + Adaptor + LLM)"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.4.0",
+    "torchaudio>=2.4.0",
+    "transformers>=4.51.0",
+    "peft>=0.13.0",
+    "accelerate>=1.0.0",
+    "safetensors>=0.4.3",
+    "pyyaml>=6.0",
+    "numpy>=1.24.0",
+    "scipy>=1.11.0",
+    "soundfile>=0.12.1",
+    "tensorboard>=2.16.0",
+    "tqdm>=4.66.0",
+]
+
+[project.optional-dependencies]
+datasets = [
+    "datasets>=2.20.0",
+]
+metrics = [
+    "jiwer>=3.0.4",
+    "sacrebleu>=2.4.0",
+]
+webdataset = [
+    "webdataset>=0.2.86",
+]
+deepspeed = [
+    "deepspeed>=0.15.0",
+]
+flash-attn = [
+    "flash-attn>=2.6.3",
+]
+audio-backends = [
+    "funasr>=1.1.0",
+    "nemo_toolkit[asr]>=2.0.0",
+]
+dev = [
+    "pytest>=8.0.0",
+    "ruff>=0.6.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["src*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-v --tb=short"
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I"]
+ignore = ["E501"]

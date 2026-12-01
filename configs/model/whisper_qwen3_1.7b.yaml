@@ -1,0 +1,51 @@
+# Model Architecture: Whisper-Large-v3 (50Hz) + FrameStackMLP (4x -> 12.5Hz) + Qwen3-1.7B
+# Strong multilingual zero-shot ASR & speech translation backbone.
+
+audio:
+  sample_rate: 16000
+  feature_type: "whisper_mel"
+  n_mels: 128
+
+prompt:
+  template_type: "qwen3"
+  enable_thinking: false
+
+model:
+  encoder:
+    name: "whisper"
+    pretrained_path: "openai/whisper-large-v3"
+    input_feat_dim: 128
+    output_dim: 1280
+    pad_to_30s: true                      # Preserve exact Whisper 30s positional embeddings, slice output to real lens
+    torch_dtype: "bfloat16"
+  adaptor:
+    name: "frame_stack_mlp"
+    in_dim: 1280
+    out_dim: 2048                         # Matches Qwen3-1.7B hidden_size
+    downsample_rate: 4                    # 50Hz -> 12.5Hz
+    hidden_dim: 2048
+    activation: "swiglu"
+    dropout: 0.05
+  llm:
+    name: "qwen3"
+    pretrained_path: "Qwen/Qwen3-1.7B"
+    attn_implementation: "flash_attention_2"
+    torch_dtype: "bfloat16"
+    enable_thinking: false
+
+freeze:
+  encoder: true
+  encoder_unfreeze_last_n: 0
+  adaptor: false
+  llm: true
+  llm_lora: true
+
+lora:
+  r: 16
+  lora_alpha: 32
+  lora_dropout: 0.05
+  target_modules: ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+
+logging:
+  log_interval: 10
+  tensorboard_dir: "runs/whisper_qwen3_1.7b"

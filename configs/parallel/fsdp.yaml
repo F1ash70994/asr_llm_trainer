@@ -1,0 +1,15 @@
+# Parallel Backend: PyTorch FSDP (Recommended for Qwen3-32B+ on multi-H200)
+# Auto-wraps LLM Transformer DecoderLayer blocks while keeping the Audio Encoder intact.
+
+parallel:
+  backend: "fsdp"
+  dist_backend: "nccl"
+  sharding_strategy: "FULL_SHARD"         # FULL_SHARD | SHARD_GRAD_OP | NO_SHARD | HYBRID_SHARD
+  mixed_precision: "bf16"                 # bf16 | fp16 | fp32
+  cpu_offload: false
+  backward_prefetch: "BACKWARD_PRE"       # BACKWARD_PRE | BACKWARD_POST | NONE
+  forward_prefetch: true
+  limit_all_gathers: true
+  use_orig_params: true                   # Required for differential LR & LoRA / partial freezing
+  activation_checkpointing: true
+  wrap_encoder: false                     # Keep Conformer/Whisper unsharded for variable-length speed

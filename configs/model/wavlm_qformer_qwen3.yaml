@@ -1,0 +1,51 @@
+# Model Architecture: WavLM-Large (50Hz raw waveform) + Q-Former + Qwen3-8B
+# Suited for paralinguistic understanding, emotion, speaker traits, and long-audio QA.
+
+audio:
+  sample_rate: 16000
+  feature_type: "waveform"
+
+prompt:
+  template_type: "qwen3"
+  enable_thinking: true                   # Enable reasoning for complex Audio QA
+
+model:
+  encoder:
+    name: "wavlm"
+    pretrained_path: "microsoft/wavlm-large"
+    output_dim: 1024
+    use_weighted_layer_sum: true          # SALMONN-style learnable layer aggregation
+    torch_dtype: "bfloat16"
+  adaptor:
+    name: "qformer"
+    in_dim: 1024
+    out_dim: 4096                         # Matches Qwen3-8B hidden_size
+    hidden_dim: 768
+    num_queries: 64                       # Fixed query tokens per audio (or per window)
+    num_layers: 2
+    num_heads: 12
+    window_frames: 0                      # 0 = global fixed length; >0 = windowed Q-Former
+    dropout: 0.1
+  llm:
+    name: "qwen3"
+    pretrained_path: "Qwen/Qwen3-8B"
+    attn_implementation: "flash_attention_2"
+    torch_dtype: "bfloat16"
+    enable_thinking: true
+
+freeze:
+  encoder: true
+  encoder_unfreeze_last_n: 0
+  adaptor: false
+  llm: true
+  llm_lora: true
+
+lora:
+  r: 32
+  lora_alpha: 64
+  lora_dropout: 0.05
+  target_modules: ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+
+logging:
+  log_interval: 10
+  tensorboard_dir: "runs/wavlm_qformer_qwen3_8b"

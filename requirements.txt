@@ -1,0 +1,24 @@
+# Core training & model dependencies (Linux CUDA 12.x / NVIDIA H200 recommended)
+torch>=2.4.0
+torchaudio>=2.4.0
+transformers>=4.51.0
+peft>=0.13.0
+accelerate>=1.0.0
+safetensors>=0.4.3
+pyyaml>=6.0
+numpy>=1.24.0
+scipy>=1.11.0
+soundfile>=0.12.1
+tensorboard>=2.16.0
+tqdm>=4.66.0
+
+# Evaluation metrics
+jiwer>=3.0.4
+sacrebleu>=2.4.0
+
+# Large-scale streaming datasets (>5000h)
+webdataset>=0.2.86
+
+# Optional Linux GPU acceleration (install separately on H200 Linux server):
+#   pip install flash-attn --no-build-isolation
+#   pip install deepspeed>=0.15.0

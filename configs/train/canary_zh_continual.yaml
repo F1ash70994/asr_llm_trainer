@@ -1,0 +1,36 @@
+# Continual Fine-Tuning Stage for Canary-Qwen-2.5B (Chinese Adaptation + English Preservation)
+# Unfreezes the top 4 FastConformer blocks with a very conservative LR (5e-6) so Chinese acoustics
+# can adapt while early acoustic layers stay intact, trains the projection adaptor (3e-5), and
+# continues updating Canary's pretrained English LoRA (1e-5) with Chinese + English Replay batches.
+
+freeze:
+  encoder: true
+  encoder_unfreeze_last_n: 4              # Unfreeze top 4 FastConformer layers; keep lower layers & BN locked in eval
+  adaptor: false                          # Fine-tune Canary perception.proj
+  llm: true                               # Keep base Qwen3-1.7B weights frozen
+  llm_lora: true                          # Preserve & continue training Canary's existing PEFT LoRA
+
+train:
+  output_dir: "checkpoints/canary_zh_continual"
+  max_epochs: 3
+  max_steps: -1
+  grad_accum_steps: 4
+  precision: "bf16"
+  max_grad_norm: 1.0
+  weight_decay: 0.01
+  lr: 1.0e-5
+  lr_encoder: 5.0e-6                      # Low LR protects English acoustic representations
+  lr_adaptor: 3.0e-5
+  lr_llm: 1.0e-5
+  scheduler: "cosine"
+  warmup_ratio: 0.05
+  min_lr_ratio: 0.1
+  gradient_checkpointing: false
+  eval_interval_steps: 500
+  save_interval_steps: 1000
+  save_total_limit: 3
+  save_optimizer_state: true
+
+logging:
+  log_interval: 10
+  tensorboard_dir: "runs/canary_zh_continual"

@@ -1,0 +1,97 @@
+# Global default configuration for Audio-LLM Trainer
+# Merged first; overridden by model / data / train / parallel configs and CLI overrides.
+
+seed: 42
+
+system:
+  tf32: true
+  cudnn_benchmark: false                  # Keep false for variable-length audio convs
+  dist_timeout_minutes: 30
+
+audio:
+  sample_rate: 16000
+  feature_type: "fbank"                   # fbank | whisper_mel | waveform
+  n_mels: 80
+  frame_length_ms: 25.0
+  frame_shift_ms: 10.0
+  cmvn: false
+  min_duration: 0.3
+  max_duration: 30.0
+  spec_augment:
+    enabled: false
+    num_freq_masks: 2
+    freq_mask_width: 27
+    num_time_masks: 2
+    time_mask_width: 40
+    max_time_mask_ratio: 0.05
+
+prompt:
+  template_type: "qwen3"                  # qwen3 | chatml | hf
+  system_prompt: "You are a helpful audio assistant."
+  default_user_prompt: "Transcribe the audio accurately."
+  audio_placeholder: "<audio>"
+  enable_thinking: false
+
+dataloader:
+  num_workers: 4
+  pin_memory: true
+  prefetch_factor: 2
+  persistent_workers: true
+
+freeze:
+  encoder: true
+  encoder_unfreeze_last_n: 0
+  adaptor: false
+  llm: true
+  llm_lora: false
+
+lora:
+  r: 16
+  lora_alpha: 32
+  lora_dropout: 0.05
+  target_modules: ["q_proj", "k_proj", "v_proj", "o_proj"]
+  bias: "none"
+
+train:
+  output_dir: "checkpoints/default_run"
+  max_epochs: 3
+  max_steps: -1                           # > 0 overrides epoch-based stopping
+  grad_accum_steps: 4
+  precision: "bf16"                       # bf16 (recommended on H200) | fp16 | fp32
+  max_grad_norm: 1.0
+  weight_decay: 0.01
+  betas: [0.9, 0.999]
+  eps: 1.0e-8
+  lr: 1.0e-4
+  lr_adaptor: null
+  lr_llm: null
+  lr_encoder: null
+  scheduler: "cosine"                     # cosine | linear | constant_with_warmup
+  warmup_ratio: 0.03
+  warmup_steps: 0                         # > 0 overrides warmup_ratio
+  min_lr_ratio: 0.1
+  gradient_checkpointing: false
+  torch_compile: false
+  eval_interval_steps: 500
+  save_interval_steps: 1000
+  save_total_limit: 3
+  save_optimizer_state: true
+  init_from_checkpoint: null
+  resume_from_checkpoint: null
+
+logging:
+  log_interval: 10                        # Sync and log every N global steps
+  ema_decay: 0.95
+  tensorboard_dir: "runs/default_run"
+
+evaluation:
+  batch_size: 16
+  max_new_tokens: 256
+  num_beams: 1
+  do_sample: false
+  temperature: 1.0
+  top_p: 1.0
+  repetition_penalty: 1.0
+  metric: "wer"
+  output_dir: "outputs/eval"
+  num_badcases: 100

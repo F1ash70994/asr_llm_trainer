@@ -1,0 +1,55 @@
+# Model Architecture: Conformer (25Hz) + ConvSubsampler (2x -> 12.5Hz) + Qwen3-1.7B
+# Recommended default for high-throughput ASR and speech understanding on 1x~8x H200.
+
+audio:
+  sample_rate: 16000
+  feature_type: "fbank"
+  n_mels: 80
+
+prompt:
+  template_type: "qwen3"
+  enable_thinking: false
+
+model:
+  encoder:
+    name: "conformer"                     # Registry name
+    backend: "builtin"                    # builtin | nemo | funasr | wenet
+    pretrained_path: "pretrained/fastconformer_ctc_large"
+    input_feat_dim: 80
+    output_dim: 512
+    subsampling_factor: 4                 # 4x subsampling -> 25Hz
+    num_layers: 12
+    num_heads: 8
+    ffn_dim: 2048
+    conv_kernel_size: 31
+    dropout: 0.1
+  adaptor:
+    name: "conv_subsampler"
+    in_dim: 512
+    out_dim: 2048                         # Matches Qwen3-1.7B hidden_size
+    downsample_rate: 2                    # 25Hz -> 12.5Hz
+    hidden_dim: 1024
+    dropout: 0.05
+  llm:
+    name: "qwen3"
+    pretrained_path: "Qwen/Qwen3-1.7B"
+    attn_implementation: "flash_attention_2"
+    torch_dtype: "bfloat16"
+    enable_thinking: false                # Disable <think> for low-latency ASR
+
+freeze:
+  encoder: true                           # Freeze Conformer backbone
+  encoder_unfreeze_last_n: 0              # Optionally unfreeze last N Conformer blocks
+  adaptor: false                          # Train Adaptor
+  llm: true                               # Freeze Qwen3 backbone
+  llm_lora: true                          # Inject trainable LoRA
+
+lora:
+  r: 16
+  lora_alpha: 32
+  lora_dropout: 0.05
+  target_modules: ["q_proj", "k_proj", "v_proj", "o_proj"]
+
+logging:
+  log_interval: 10
+  tensorboard_dir: "runs/conformer_qwen3_1.7b_stage2"
