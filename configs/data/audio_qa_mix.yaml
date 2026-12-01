@@ -1,0 +1,51 @@
+# Dataset Configuration: Multi-task Audio QA & Speech Instruction Mixture
+# Supports weighted mixing of multiple JSONL manifests (ASR + Audio Captioning + Audio QA).
+
+data:
+  train:
+    name: "jsonl"
+    manifests:
+      - path: "data/asr_mix_train.jsonl"
+        weight: 1.0
+        default_prompt: "Transcribe the spoken content accurately."
+      - path: "data/audio_caption_train.jsonl"
+        weight: 0.5
+        default_prompt: "Describe the acoustic events and sounds in this audio clip."
+      - path: "data/audio_qa_train.jsonl"
+        weight: 1.5
+        default_prompt: "Listen carefully to the audio and answer the question."
+    audio_root: ""
+    min_duration: 0.5
+    max_duration: 30.0
+  val:
+    name: "jsonl"
+    manifest_path: "data/audio_qa_val.jsonl"
+    audio_root: ""
+    min_duration: 0.3
+    max_duration: 30.0
+
+  sampler:
+    max_audio_seconds_per_batch: 180.0
+    max_batch_size: 32
+    min_batch_size: 1
+    mega_batch_mult: 40
+    drop_last: true
+
+audio:
+  sample_rate: 16000
+  min_duration: 0.5
+  max_duration: 30.0
+  spec_augment:
+    enabled: true
+    num_freq_masks: 2
+    freq_mask_width: 20
+    num_time_masks: 2
+    time_mask_width: 30
+    max_time_mask_ratio: 0.05
+
+prompt:
+  system_prompt: "You are a helpful multimodal audio understanding assistant."
+  default_user_prompt: "Analyze the audio and respond accurately."
+
+evaluation:
+  metric: "acc"

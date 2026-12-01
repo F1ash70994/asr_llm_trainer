@@ -15,14 +15,14 @@ build/
 venv/
 env/
 
-# Training artifacts, logs, checkpoints, pretrained weights
-runs/
-checkpoints/
-outputs/
-pretrained/
-data/
-assets/*.wav
-assets/*.flac
+# Training artifacts, logs, checkpoints, pretrained weights (anchored to repo root)
+/runs/
+/checkpoints/
+/outputs/
+/pretrained/
+/data/
+/assets/*.wav
+/assets/*.flac
 *.tar
 *.tar.gz
 *.safetensors

@@ -1,0 +1,57 @@
+# Cross-Format Continual Learning Mixture for Canary-Qwen-2.5B:
+# Mixes Chinese ASR data (~75%) with English Replay data (~25%) to improve Chinese CER
+# without degrading English WER.
+
+data:
+  train:
+    name: "mixture"
+    seed: 42
+    min_duration: 0.5
+    max_duration: 35.0
+    datasets:
+      # 1. Chinese ASR training data (local JSONL, Kaldi, CSV, or HuggingFace)
+      - name: "jsonl"
+        weight: 1.0
+        manifest_path: "data/zh_asr_train.jsonl"
+        default_prompt: "Transcribe the following: <audio>"
+      # 2. English Replay data (prevents catastrophic forgetting of English WER)
+      - name: "huggingface"
+        weight: 0.35
+        path: "openslr/librispeech_asr"
+        subset: "clean"
+        split: "train.100"
+        default_prompt: "Transcribe the following: <audio>"
+        field_map:
+          id: "id"
+          audio: "audio"
+          target: "text"
+
+  val:
+    name: "jsonl"
+    manifest_path: "data/zh_en_val.jsonl"
+    default_prompt: "Transcribe the following: <audio>"
+    min_duration: 0.3
+    max_duration: 35.0
+
+  sampler:
+    max_audio_seconds_per_batch: 240.0    # Tuned for 1x~8x H200 (141GB)
+    max_batch_size: 48
+    min_batch_size: 1
+    mega_batch_mult: 50
+    drop_last: true
+
+audio:
+  sample_rate: 16000
+  feature_type: "waveform"
+  min_duration: 0.5
+  max_duration: 35.0
+
+prompt:
+  template_type: "qwen3"
+  system_prompt: ""
+  default_user_prompt: "Transcribe the following: <audio>"
+  default_audio_position: "suffix"
+  enable_thinking: false
+
+evaluation:
+  metric: "cer"
