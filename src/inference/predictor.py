@@ -49,6 +49,14 @@ class AudioLLMPredictor:
         strip_think_tags: bool = True,
     ) -> None:
         self.device = device or get_device()
+        if self.device.type == "cpu":
+            logger.warning(
+                "AudioLLMPredictor is running on CPU (torch.cuda.is_available()=%s). "
+                "Evaluation will be extremely slow; check your PyTorch CUDA installation and CUDA_VISIBLE_DEVICES.",
+                torch.cuda.is_available(),
+            )
+        else:
+            logger.info("AudioLLMPredictor loaded on device=%s.", self.device)
         self.model = model.to(self.device).eval()
         self.processor = processor
         self.prompt_builder = prompt_builder

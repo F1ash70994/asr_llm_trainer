@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Union
 
 from torch.utils.data import DataLoader
+from tqdm import tqdm
 
 import src.core.metrics  # noqa: F401  # ensure metrics are registered
 from src.core.dist_utils import all_gather_object, broadcast_object, is_main_process
@@ -77,8 +78,18 @@ class DistributedEvaluator:
 
         wall_start = time.perf_counter()
         local_records: List[Dict[str, Any]] = []
+        total_batches = len(loader)
+        log_every = max(1, min(25, total_batches // 10)) if total_batches > 0 else 1
 
-        for batch_samples in loader:
+        progress = tqdm(
+            loader,
+            total=total_batches,
+            desc=f"Eval ({self.metric_name})",
+            disable=not is_main_process(),
+            dynamic_ncols=True,
+        )
+
+        for batch_idx, batch_samples in enumerate(progress, start=1):
             preds = self.predictor.predict_batch(batch_samples, **self.generation_kwargs)
             for sample, pred in zip(batch_samples, preds):
                 local_records.append(
@@ -94,6 +105,25 @@ class DistributedEvaluator:
                         "rtf": pred.rtf,
                     }
                 )
+            if is_main_process():
+                elapsed = max(time.perf_counter() - wall_start, 1e-6)
+                samples_done = len(local_records)
+                speed = samples_done / elapsed
+                progress.set_postfix(
+                    samples=samples_done,
+                    sps=f"{speed:.1f}/s",
+                )
+                if batch_idx == 1 or batch_idx % log_every == 0 or batch_idx == total_batches:
+                    eta_sec = (total_batches - batch_idx) * (elapsed / batch_idx)
+                    logger.info(
+                        "Eval progress: batch %d/%d (%d local samples) | %.1f samples/s | elapsed %.1fs | ETA %.1fs",
+                        batch_idx,
+                        total_batches,
+                        samples_done,
+                        speed,
+                        elapsed,
+                        eta_sec,
+                    )
 
         gathered_lists = all_gather_object(local_records)
         wall_elapsed = max(time.perf_counter() - wall_start, 1e-6)
