@@ -19,6 +19,39 @@ from src.models.audio_llm import AudioLLM
 logger = logging.getLogger(__name__)
 
 
+def _to_plain_json_types(obj: Any) -> Any:
+    """Recursively convert OmegaConf (ListConfig/DictConfig) & Path objects into plain Python types."""
+    if obj is None or isinstance(obj, (bool, int, float, str)):
+        return obj
+    type_name = type(obj).__name__
+    if type_name == "DictConfig" or isinstance(obj, Mapping):
+        return {str(k): _to_plain_json_types(v) for k, v in obj.items()}
+    if type_name == "ListConfig" or isinstance(obj, (list, tuple)):
+        return [_to_plain_json_types(v) for v in obj]
+    if isinstance(obj, set):
+        return {_to_plain_json_types(v) for v in obj}
+    if isinstance(obj, Path):
+        return str(obj)
+    return obj
+
+
+def _sanitize_peft_configs(peft_model: Any) -> None:
+    """Normalize OmegaConf objects (from NeMo SALM) inside ``peft_config`` so ``json.dumps`` succeeds."""
+    peft_configs = getattr(peft_model, "peft_config", None)
+    if not isinstance(peft_configs, Mapping):
+        return
+    for adapter_cfg in peft_configs.values():
+        if not hasattr(adapter_cfg, "__dict__"):
+            continue
+        for attr, val in list(vars(adapter_cfg).items()):
+            type_name = type(val).__name__
+            if type_name in {"ListConfig", "DictConfig"} or isinstance(val, (list, tuple, dict, set, Path)):
+                try:
+                    setattr(adapter_cfg, attr, _to_plain_json_types(val))
+                except Exception:
+                    pass
+
+
 def _save_tensor_dict(state: Dict[str, torch.Tensor], path: Path) -> None:
     cpu_state = {k: v.detach().cpu().contiguous() for k, v in state.items()}
     try:
@@ -203,6 +236,7 @@ class CheckpointManager:
             # 2. LLM (LoRA adapter vs non-LoRA trainable weights)
             if raw_model.llm.is_lora_enabled:
                 lora_dir = ckpt_dir / "lora_adapter"
+                _sanitize_peft_configs(raw_model.llm.model)
                 try:
                     raw_model.llm.model.save_pretrained(
                         str(lora_dir),

@@ -94,10 +94,15 @@ def init_distributed(
     return True
 
 
-def cleanup_distributed() -> None:
-    """Gracefully destroy the default distributed process group if initialized."""
+def cleanup_distributed(*, sync: bool = False) -> None:
+    """Gracefully destroy the default distributed process group if initialized.
+
+    Avoids an unconditional ``dist.barrier()`` during exception unwinding so a failing
+    rank prints its traceback immediately instead of deadlocking peer ranks.
+    """
     if is_dist_initialized():
-        dist.barrier()
+        if sync:
+            dist.barrier()
         dist.destroy_process_group()
 
 
