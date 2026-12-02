@@ -233,3 +233,13 @@ def validate_config(cfg: ConfigDict) -> None:
         precision = str(train.get("precision", "bf16")).lower()
         if precision not in {"bf16", "fp16", "fp32"}:
             raise ValueError(f"Unsupported train.precision='{precision}'. Use bf16, fp16, or fp32.")
+
+    # Validate evaluation text normalizer if present
+    evaluation = cfg.get("evaluation")
+    if isinstance(evaluation, Mapping) and evaluation.get("text_normalizer") is not None:
+        from src.core.metrics import resolve_text_normalizer_name
+
+        resolve_text_normalizer_name(
+            str(evaluation["text_normalizer"]),
+            metric_name=str(evaluation.get("metric", "wer")),
+        )

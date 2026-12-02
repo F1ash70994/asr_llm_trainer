@@ -49,3 +49,4 @@ prompt:
 
 evaluation:
   metric: "acc"
+  text_normalizer: "default"

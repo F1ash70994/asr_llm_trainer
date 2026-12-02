@@ -1,0 +1,24 @@
+# English Evaluation Config: LibriSpeech (uses Whisper English Normalizer for WER)
+# Usage:
+#   python scripts/eval.py \
+#     --model_cfg configs/model/canary_qwen_2.5b.yaml \
+#     --data_cfg configs/eval/en_librispeech.yaml \
+#     --output_dir outputs/canary_baseline_en_clean/
+# Or override local path on CLI:
+#   --override data.eval.path=/path/to/local/librispeech_asr data.eval.subset=clean
+
+data:
+  eval:
+    name: "huggingface"
+    path: "openslr/librispeech_asr"
+    subset: "clean"
+    split: "test"
+    default_prompt: "Transcribe the following: <audio>"
+    field_map:
+      id: "id"
+      audio: "audio"
+      target: "text"
+
+evaluation:
+  metric: "wer"
+  text_normalizer: "whisper_en"           # Whisper English Normalizer (numbers, titles, contractions, spelling)

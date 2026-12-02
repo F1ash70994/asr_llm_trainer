@@ -93,5 +93,6 @@ evaluation:
   top_p: 1.0
   repetition_penalty: 1.0
   metric: "wer"
+  text_normalizer: "default"              # default | whisper_en | whisper_zh | auto | none
   output_dir: "outputs/eval"
   num_badcases: 100

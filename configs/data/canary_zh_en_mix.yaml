@@ -55,3 +55,4 @@ prompt:
 
 evaluation:
   metric: "cer"
+  text_normalizer: "whisper_zh"           # Whisper Chinese Normalizer (set "default" for built-in normalizer)

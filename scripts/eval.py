@@ -84,8 +84,17 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--metric",
         type=str,
-        default="wer",
-        help="Registered metric name: wer | cer | bleu | acc",
+        default=None,
+        help="Registered metric name: wer | cer | bleu | acc (defaults to evaluation.metric in config).",
+    )
+    parser.add_argument(
+        "--text_normalizer",
+        type=str,
+        default=None,
+        help=(
+            "Text normalizer for metric computation: default | whisper_en | whisper_zh | auto | none "
+            "(defaults to evaluation.text_normalizer in config; falls back to 'default' if unspecified)."
+        ),
     )
     parser.add_argument("--output_dir", type=str, default="outputs/eval", help="Output folder for results & badcases.")
     parser.add_argument("--batch_size", type=int, default=16)
@@ -145,6 +154,8 @@ def main() -> None:
         )
         field_map = _parse_field_map(args.field_map)
 
+        ds_spec_metric: Optional[str] = None
+        ds_spec_normalizer: Optional[str] = None
         if args.eval_data is not None:
             ds_spec = infer_dataset_spec(
                 args.eval_data,
@@ -157,11 +168,22 @@ def main() -> None:
             )
         else:
             data_section = cfg.get("data", {})
-            ds_spec = data_section.get("eval") or data_section.get("val")
-            if ds_spec is None:
+            raw_ds_spec = data_section.get("eval") or data_section.get("val")
+            if raw_ds_spec is None:
                 raise ValueError(
                     "Provide --eval_data or pass --data_cfg containing a data.eval / data.val section."
                 )
+            ds_spec = dict(raw_ds_spec)
+            ds_spec_metric = ds_spec.pop("metric", None)
+            ds_spec_normalizer = ds_spec.pop("text_normalizer", None)
+
+        eval_cfg = cfg.get("evaluation", {})
+        metric_name = str(args.metric or ds_spec_metric or eval_cfg.get("metric", "wer"))
+        text_normalizer = str(
+            args.text_normalizer
+            or ds_spec_normalizer
+            or eval_cfg.get("text_normalizer", "default")
+        )
 
         dataset = build_dataset(
             ds_spec,
@@ -174,7 +196,8 @@ def main() -> None:
         evaluator = DistributedEvaluator(
             predictor=predictor,
             dataset=dataset,
-            metric_name=args.metric,
+            metric_name=metric_name,
+            text_normalizer=text_normalizer,
             output_dir=args.output_dir,
             batch_size=args.batch_size,
             num_workers=args.num_workers,

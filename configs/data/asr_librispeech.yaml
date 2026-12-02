@@ -43,3 +43,4 @@ prompt:
 
 evaluation:
   metric: "wer"
+  text_normalizer: "whisper_en"           # Whisper English Normalizer for English ASR benchmarks

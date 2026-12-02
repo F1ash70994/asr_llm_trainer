@@ -2,14 +2,47 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import re
 import unicodedata
 from abc import ABC, abstractmethod
 from collections import Counter
-from typing import Dict, List, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from src.core.registry import METRIC_REGISTRY
+
+logger = logging.getLogger(__name__)
+
+VALID_TEXT_NORMALIZERS = {
+    "default",
+    "basic",
+    "builtin",
+    "whisper_en",
+    "whisper_english",
+    "en",
+    "whisper_zh",
+    "whisper_chinese",
+    "zh",
+    "auto",
+    "none",
+    "raw",
+}
+
+_NORMALIZER_ALIASES: Dict[str, str] = {
+    "default": "default",
+    "basic": "default",
+    "builtin": "default",
+    "whisper_en": "whisper_en",
+    "whisper_english": "whisper_en",
+    "en": "whisper_en",
+    "whisper_zh": "whisper_zh",
+    "whisper_chinese": "whisper_zh",
+    "zh": "whisper_zh",
+    "auto": "auto",
+    "none": "none",
+    "raw": "none",
+}
 
 
 def _strip_punctuation(text: str) -> str:
@@ -33,6 +66,159 @@ def normalize_text(text: str, *, lowercase: bool = True, remove_punct: bool = Tr
         s = _strip_punctuation(s)
     s = re.sub(r"\s+", " ", s).strip()
     return s
+
+
+def resolve_text_normalizer_name(
+    normalizer: Optional[str],
+    *,
+    metric_name: str = "wer",
+) -> str:
+    """Resolve text normalizer name/alias into canonical ``default``, ``whisper_en``, ``whisper_zh``, or ``none``."""
+    raw = "default" if normalizer is None else str(normalizer).strip().lower()
+    if not raw:
+        raw = "default"
+    canonical = _NORMALIZER_ALIASES.get(raw)
+    if canonical is None:
+        raise ValueError(
+            f"Unsupported text_normalizer '{normalizer}'. "
+            "Choose from: 'default', 'whisper_en', 'whisper_zh', 'auto', or 'none'."
+        )
+    if canonical == "auto":
+        m = metric_name.lower()
+        if m == "wer":
+            return "whisper_en"
+        if m == "cer":
+            return "whisper_zh"
+        return "default"
+    return canonical
+
+
+def _load_whisper_english_normalizer() -> Callable[[str], str]:
+    """Instantiate Whisper's English text normalizer from ``whisper_normalizer`` (or fallbacks)."""
+    try:
+        from whisper_normalizer.english import EnglishTextNormalizer
+
+        return EnglishTextNormalizer()
+    except ImportError:
+        pass
+
+    try:
+        from whisper_normalizer import Normalizer
+
+        return Normalizer("en")
+    except ImportError:
+        pass
+
+    try:
+        from whisper.normalizers.english import EnglishTextNormalizer
+
+        return EnglishTextNormalizer()
+    except ImportError:
+        pass
+
+    try:
+        from transformers.models.whisper.english_normalizer import EnglishTextNormalizer
+
+        logger.warning(
+            "Neither `whisper-normalizer` nor `openai-whisper` is installed; falling back to "
+            "`transformers.models.whisper.english_normalizer.EnglishTextNormalizer({})` "
+            "(without UK->US spelling dictionary). Install `pip install whisper-normalizer` "
+            "for full Whisper English normalization parity."
+        )
+        return EnglishTextNormalizer({})
+    except ImportError as exc:
+        raise ImportError(
+            "text_normalizer='whisper_en' requires `whisper-normalizer` (recommended), "
+            "`openai-whisper`, or `transformers`. Install via: pip install whisper-normalizer"
+        ) from exc
+
+
+def _load_whisper_chinese_normalizer() -> Callable[[str], str]:
+    """Instantiate Whisper's Chinese text normalizer from ``whisper_normalizer`` (or fallbacks)."""
+    try:
+        from whisper_normalizer import Normalizer
+
+        return Normalizer("zh")
+    except ImportError:
+        pass
+
+    try:
+        from whisper_normalizer.international import ChineseTextNormalizer
+
+        return ChineseTextNormalizer()
+    except ImportError:
+        pass
+
+    try:
+        from whisper_normalizer.chinese import ChineseTextNormalizer
+
+        return ChineseTextNormalizer()
+    except ImportError:
+        pass
+
+    try:
+        from whisper_normalizer.basic import BasicTextNormalizer
+
+        logger.warning(
+            "Installed `whisper_normalizer` does not expose `Normalizer('zh')` or "
+            "`ChineseTextNormalizer`; falling back to `whisper_normalizer.basic.BasicTextNormalizer()`. "
+            "Upgrade via `pip install -U whisper-normalizer` for full Chinese normalization."
+        )
+        return BasicTextNormalizer()
+    except ImportError:
+        pass
+
+    try:
+        from whisper.normalizers.basic import BasicTextNormalizer
+
+        logger.warning(
+            "`whisper-normalizer` is not installed; falling back to `whisper.normalizers.basic.BasicTextNormalizer()`. "
+            "Install `pip install -U whisper-normalizer` for dedicated Chinese normalization."
+        )
+        return BasicTextNormalizer()
+    except ImportError:
+        pass
+
+    try:
+        from transformers.models.whisper.english_normalizer import BasicTextNormalizer
+
+        logger.warning(
+            "`whisper-normalizer` is not installed; falling back to "
+            "`transformers.models.whisper.english_normalizer.BasicTextNormalizer()`. "
+            "Install `pip install -U whisper-normalizer` for dedicated Chinese normalization."
+        )
+        return BasicTextNormalizer()
+    except ImportError as exc:
+        raise ImportError(
+            "text_normalizer='whisper_zh' requires `whisper-normalizer`. "
+            "Install via: pip install -U whisper-normalizer"
+        ) from exc
+
+
+def build_text_normalizer(
+    normalizer: Optional[str] = "default",
+    *,
+    metric_name: str = "wer",
+    lowercase: bool = True,
+    remove_punct: bool = True,
+) -> Callable[[str], str]:
+    """Build a callable text normalizer (``default`` | ``whisper_en`` | ``whisper_zh`` | ``auto`` | ``none``)."""
+    resolved = resolve_text_normalizer_name(normalizer, metric_name=metric_name)
+    if resolved == "default":
+        return lambda text: normalize_text(
+            str(text or ""), lowercase=lowercase, remove_punct=remove_punct
+        )
+    if resolved == "none":
+        return lambda text: re.sub(
+            r"\s+", " ", unicodedata.normalize("NFKC", str(text or ""))
+        ).strip()
+    if resolved == "whisper_en":
+        whisper_norm = _load_whisper_english_normalizer()
+        return lambda text: str(whisper_norm(str(text or ""))).strip()
+    if resolved == "whisper_zh":
+        whisper_norm = _load_whisper_chinese_normalizer()
+        return lambda text: str(whisper_norm(str(text or ""))).strip()
+    raise ValueError(f"Unsupported resolved text_normalizer: '{resolved}'.")
 
 
 def _edit_distance_ops(ref: Sequence[str], hyp: Sequence[str]) -> Tuple[int, int, int, int]:
@@ -96,12 +282,24 @@ class WERMetric(BaseMetric):
     primary_key = "wer"
     higher_is_better = False
 
-    def __init__(self, lowercase: bool = True, remove_punct: bool = True) -> None:
+    def __init__(
+        self,
+        lowercase: bool = True,
+        remove_punct: bool = True,
+        normalizer: str = "default",
+    ) -> None:
         self.lowercase = lowercase
         self.remove_punct = remove_punct
+        self.normalizer_name = resolve_text_normalizer_name(normalizer, metric_name="wer")
+        self._normalizer = build_text_normalizer(
+            self.normalizer_name,
+            metric_name="wer",
+            lowercase=self.lowercase,
+            remove_punct=self.remove_punct,
+        )
 
     def _tokenize(self, text: str) -> List[str]:
-        norm = normalize_text(text, lowercase=self.lowercase, remove_punct=self.remove_punct)
+        norm = self._normalizer(text)
         return norm.split() if norm else []
 
     def compute(self, predictions: Sequence[str], references: Sequence[str]) -> Dict[str, float]:
@@ -146,12 +344,24 @@ class CERMetric(BaseMetric):
     primary_key = "cer"
     higher_is_better = False
 
-    def __init__(self, lowercase: bool = True, remove_punct: bool = True) -> None:
+    def __init__(
+        self,
+        lowercase: bool = True,
+        remove_punct: bool = True,
+        normalizer: str = "default",
+    ) -> None:
         self.lowercase = lowercase
         self.remove_punct = remove_punct
+        self.normalizer_name = resolve_text_normalizer_name(normalizer, metric_name="cer")
+        self._normalizer = build_text_normalizer(
+            self.normalizer_name,
+            metric_name="cer",
+            lowercase=self.lowercase,
+            remove_punct=self.remove_punct,
+        )
 
     def _tokenize(self, text: str) -> List[str]:
-        norm = normalize_text(text, lowercase=self.lowercase, remove_punct=self.remove_punct)
+        norm = self._normalizer(text)
         return list(norm.replace(" ", ""))
 
     def compute(self, predictions: Sequence[str], references: Sequence[str]) -> Dict[str, float]:
@@ -196,9 +406,20 @@ class BLEUMetric(BaseMetric):
     primary_key = "bleu"
     higher_is_better = True
 
-    def __init__(self, max_order: int = 4, smooth: bool = True) -> None:
+    def __init__(
+        self,
+        max_order: int = 4,
+        smooth: bool = True,
+        normalizer: str = "default",
+    ) -> None:
         self.max_order = max_order
         self.smooth = smooth
+        self.normalizer_name = resolve_text_normalizer_name(normalizer, metric_name="bleu")
+        self._normalizer = (
+            build_text_normalizer(self.normalizer_name, metric_name="bleu")
+            if self.normalizer_name != "default"
+            else None
+        )
 
     @staticmethod
     def _ngrams(tokens: Sequence[str], n: int) -> Counter:
@@ -209,10 +430,20 @@ class BLEUMetric(BaseMetric):
             raise ValueError(
                 f"BLEUMetric length mismatch: {len(predictions)} predictions vs {len(references)} references."
             )
+        norm_preds = (
+            [self._normalizer(p) for p in predictions]
+            if self._normalizer is not None
+            else list(predictions)
+        )
+        norm_refs = (
+            [self._normalizer(r) for r in references]
+            if self._normalizer is not None
+            else list(references)
+        )
         try:
             import sacrebleu
 
-            result = sacrebleu.corpus_bleu(list(predictions), [list(references)])
+            result = sacrebleu.corpus_bleu(norm_preds, [norm_refs])
             return {"bleu": float(result.score)}
         except ImportError:
             pass
@@ -222,9 +453,17 @@ class BLEUMetric(BaseMetric):
         pred_len = 0
         ref_len = 0
 
-        for pred, ref in zip(predictions, references):
-            p_toks = normalize_text(pred, lowercase=True, remove_punct=False).split()
-            r_toks = normalize_text(ref, lowercase=True, remove_punct=False).split()
+        for pred, ref in zip(norm_preds, norm_refs):
+            p_toks = (
+                pred.split()
+                if self._normalizer is not None
+                else normalize_text(pred, lowercase=True, remove_punct=False).split()
+            )
+            r_toks = (
+                ref.split()
+                if self._normalizer is not None
+                else normalize_text(ref, lowercase=True, remove_punct=False).split()
+            )
             pred_len += len(p_toks)
             ref_len += len(r_toks)
             for n in range(1, self.max_order + 1):
@@ -261,12 +500,24 @@ class AccuracyMetric(BaseMetric):
     primary_key = "acc"
     higher_is_better = True
 
-    def __init__(self, lowercase: bool = True, remove_punct: bool = True) -> None:
+    def __init__(
+        self,
+        lowercase: bool = True,
+        remove_punct: bool = True,
+        normalizer: str = "default",
+    ) -> None:
         self.lowercase = lowercase
         self.remove_punct = remove_punct
+        self.normalizer_name = resolve_text_normalizer_name(normalizer, metric_name="acc")
+        self._normalizer = build_text_normalizer(
+            self.normalizer_name,
+            metric_name="acc",
+            lowercase=self.lowercase,
+            remove_punct=self.remove_punct,
+        )
 
     def _norm(self, text: str) -> str:
-        return normalize_text(text, lowercase=self.lowercase, remove_punct=self.remove_punct)
+        return self._normalizer(text)
 
     def compute(self, predictions: Sequence[str], references: Sequence[str]) -> Dict[str, float]:
         if len(predictions) != len(references):

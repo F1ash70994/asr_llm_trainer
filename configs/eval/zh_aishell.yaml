@@ -1,0 +1,24 @@
+# Chinese Evaluation Config: AISHELL-1 (uses Whisper Chinese Normalizer for CER)
+# Usage:
+#   python scripts/eval.py \
+#     --model_cfg configs/model/canary_qwen_2.5b.yaml \
+#     --data_cfg configs/eval/zh_aishell.yaml \
+#     --output_dir outputs/canary_baseline_zh/
+# Or override local path / normalizer on CLI:
+#   --override data.eval.path=/path/to/local/AISHELL-1
+#   --text_normalizer default   (to switch back to project's built-in normalizer)
+
+data:
+  eval:
+    name: "huggingface"
+    path: "TwinkStart/AISHELL-1"
+    split: "test"
+    default_prompt: "Transcribe the following: <audio>"
+    field_map:
+      id: "WavPath"
+      audio: "audio"
+      target: "text"
+
+evaluation:
+  metric: "cer"
+  text_normalizer: "whisper_zh"           # Whisper Chinese Normalizer (set "default" for built-in normalizer)

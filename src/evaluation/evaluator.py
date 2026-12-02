@@ -14,7 +14,7 @@ from tqdm import tqdm
 import src.core.metrics  # noqa: F401  # ensure metrics are registered
 from src.core.dist_utils import all_gather_object, broadcast_object, is_main_process
 from src.core.logger import TensorBoardLogger
-from src.core.metrics import BaseMetric
+from src.core.metrics import BaseMetric, resolve_text_normalizer_name
 from src.core.registry import METRIC_REGISTRY
 from src.data.datasets.base import AudioSample, BaseAudioDataset
 from src.data.sampler import DistributedSortedEvalSampler
@@ -44,6 +44,7 @@ class DistributedEvaluator:
         dataset: BaseAudioDataset,
         *,
         metric_name: str = "wer",
+        text_normalizer: str = "default",
         output_dir: Union[str, Path] = "outputs/eval",
         batch_size: int = 16,
         num_workers: int = 2,
@@ -55,7 +56,13 @@ class DistributedEvaluator:
         self.predictor = predictor
         self.dataset = dataset
         self.metric_name = metric_name.lower()
-        self.metric: BaseMetric = METRIC_REGISTRY.build(self.metric_name)
+        self.text_normalizer = resolve_text_normalizer_name(
+            text_normalizer, metric_name=self.metric_name
+        )
+        self.metric: BaseMetric = METRIC_REGISTRY.build(
+            self.metric_name,
+            normalizer=self.text_normalizer,
+        )
         self.output_dir = Path(output_dir)
         self.batch_size = max(1, int(batch_size))
         self.num_workers = max(0, int(num_workers))
@@ -84,7 +91,7 @@ class DistributedEvaluator:
         progress = tqdm(
             loader,
             total=total_batches,
-            desc=f"Eval ({self.metric_name})",
+            desc=f"Eval ({self.metric_name}/{self.text_normalizer})",
             disable=not is_main_process(),
             dynamic_ncols=True,
         )
@@ -154,6 +161,7 @@ class DistributedEvaluator:
 
             summary = {
                 "metric_name": self.metric_name,
+                "text_normalizer": self.text_normalizer,
                 "num_samples": len(ordered_records),
                 "total_audio_seconds": total_audio_sec,
                 "wall_time_seconds": wall_elapsed,
@@ -174,11 +182,12 @@ class DistributedEvaluator:
                 self.tb_logger.flush()
 
             logger.info(
-                "Evaluation complete (%d samples, %.1fs audio in %.2fs, effective RTF=%.4f) | %s",
+                "Evaluation complete (%d samples, %.1fs audio in %.2fs, effective RTF=%.4f, normalizer=%s) | %s",
                 len(ordered_records),
                 total_audio_sec,
                 wall_elapsed,
                 effective_rtf,
+                self.text_normalizer,
                 ", ".join(f"{k}={v:.4f}" for k, v in metric_scores.items()),
             )
 

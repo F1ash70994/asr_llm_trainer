@@ -21,7 +21,13 @@ from torch.utils.data import DataLoader
 
 from src.core.config import load_config
 from src.core.logger import MetricTracker, TensorBoardLogger
-from src.core.metrics import AccuracyMetric, BLEUMetric, CERMetric, WERMetric
+from src.core.metrics import (
+    AccuracyMetric,
+    BLEUMetric,
+    CERMetric,
+    WERMetric,
+    resolve_text_normalizer_name,
+)
 from src.core.registry import METRIC_REGISTRY
 from src.data.collator import AudioLLMCollator
 from src.data.datasets import JsonlAudioDataset, WebDatasetAudioDataset
@@ -101,6 +107,54 @@ def test_metrics_registry_wer_cer_bleu_acc() -> None:
     acc = METRIC_REGISTRY.build("acc")
     assert isinstance(acc, AccuracyMetric)
     assert abs(acc.compute(["Yes!", "no"], ["yes", "yes"])["acc"] - 0.5) < 1e-6
+
+
+def test_configurable_text_normalizers_and_eval_configs() -> None:
+    assert resolve_text_normalizer_name(None, metric_name="wer") == "default"
+    assert resolve_text_normalizer_name("default", metric_name="wer") == "default"
+    assert resolve_text_normalizer_name("whisper_en", metric_name="wer") == "whisper_en"
+    assert resolve_text_normalizer_name("whisper_zh", metric_name="cer") == "whisper_zh"
+    assert resolve_text_normalizer_name("auto", metric_name="wer") == "whisper_en"
+    assert resolve_text_normalizer_name("auto", metric_name="cer") == "whisper_zh"
+    assert resolve_text_normalizer_name("auto", metric_name="acc") == "default"
+    assert resolve_text_normalizer_name("none", metric_name="wer") == "none"
+
+    with pytest.raises(ValueError, match="Unsupported text_normalizer"):
+        resolve_text_normalizer_name("unknown_norm", metric_name="wer")
+
+    wer_raw = METRIC_REGISTRY.build("wer", normalizer="none")
+    assert wer_raw.compute(["Hello, world!"], ["hello world"])["wer"] > 0.0
+
+    cer_default = METRIC_REGISTRY.build("cer", normalizer="default")
+    assert cer_default.compute(["今天，天气很好！"], ["今天 天气 很好"])["cer"] == 0.0
+
+    cer_whisper_zh = METRIC_REGISTRY.build("cer", normalizer="whisper_zh")
+    assert cer_whisper_zh.compute(["今天，天气很好！"], ["今天 天气 很好"])["cer"] == 0.0
+
+    wer_whisper = METRIC_REGISTRY.build("wer", normalizer="whisper_en")
+    res_en = wer_whisper.compute(
+        ["Mr. Smith won't pay 20% in 1998."],
+        ["mister smith will not pay twenty percent in nineteen ninety eight"],
+    )
+    assert res_en["wer"] == 0.0
+
+    root = Path(__file__).resolve().parent.parent / "configs"
+    base_cfg = load_config(base_cfg=root / "base.yaml")
+    assert base_cfg.evaluation.text_normalizer == "default"
+
+    en_cfg = load_config(base_cfg=root / "base.yaml", data_cfg=root / "eval" / "en_librispeech.yaml")
+    assert en_cfg.evaluation.metric == "wer"
+    assert en_cfg.evaluation.text_normalizer == "whisper_en"
+
+    zh_cfg = load_config(base_cfg=root / "base.yaml", data_cfg=root / "eval" / "zh_aishell.yaml")
+    assert zh_cfg.evaluation.metric == "cer"
+    assert zh_cfg.evaluation.text_normalizer == "whisper_zh"
+
+    with pytest.raises(ValueError, match="Unsupported text_normalizer"):
+        load_config(
+            base_cfg=root / "base.yaml",
+            overrides=["evaluation.text_normalizer=invalid_norm"],
+        )
 
 
 def test_jsonl_and_webdataset_loaders_and_audio_processor(tmp_path: Path) -> None:

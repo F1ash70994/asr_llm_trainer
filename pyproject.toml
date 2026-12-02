@@ -30,6 +30,7 @@ datasets = [
 metrics = [
     "jiwer>=3.0.4",
     "sacrebleu>=2.4.0",
+    "whisper-normalizer>=0.1.12",
 ]
 webdataset = [
     "webdataset>=0.2.86",
