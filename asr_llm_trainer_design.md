@@ -195,7 +195,7 @@ freeze:
   encoder_unfreeze_last_n: 0              # 可选：解冻最后 N 层 Conformer Block
   adaptor: false                          # 训练 Adaptor
   llm: true                               # 冻结 Qwen3 主干
-  llm_lora: true                          # 注入可训练 LoRA
+  llm_lora: false                         # 不冻结 LoRA（注入/训练 LoRA）
 
 lora:
   r: 16
@@ -274,8 +274,8 @@ logging:
 
 ### 5.1 渐进式多阶段训练策略
 
-1.  **Stage 1（模态对齐）**：`freeze.encoder=true, freeze.adaptor=false, freeze.llm=true, freeze.llm_lora=false`。使用大规模 ASR / 音频描述数据快速训练 Adaptor，将 Conformer 声学空间对齐至 Qwen3-1.7B 词嵌入空间。
-2.  **Stage 2（指令微调）**：加载 Stage 1 的 Adaptor 权重，开启 `freeze.llm_lora=true`，使用多任务音频指令数据联合微调 Adaptor 与 LLM LoRA。
+1.  **Stage 1（模态对齐）**：`freeze.encoder=true, freeze.adaptor=false, freeze.llm=true, freeze.llm_lora=true`。使用大规模 ASR / 音频描述数据快速训练 Adaptor，将 Conformer 声学空间对齐至 Qwen3-1.7B 词嵌入空间。
+2.  **Stage 2（指令微调）**：加载 Stage 1 的 Adaptor 权重，设置 `freeze.llm_lora=false`（解冻/训练 LoRA），使用多任务音频指令数据联合微调 Adaptor 与 LLM LoRA。
 3.  **Stage 3（领域精调，可选）**：设置 `freeze.encoder_unfreeze_last_n=4`，小学习率端到端微调声学前端与语言底座，冲刺极限精度。
 
 ### 5.2 命令行使用示例

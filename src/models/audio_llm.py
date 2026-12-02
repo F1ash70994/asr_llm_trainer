@@ -131,7 +131,8 @@ class AudioLLM(nn.Module):
         unfreeze_last_n = int(self.freeze_cfg.get("encoder_unfreeze_last_n", 0))
         freeze_adaptor = bool(self.freeze_cfg.get("adaptor", False))
         freeze_llm = bool(self.freeze_cfg.get("llm", True))
-        use_lora = bool(self.freeze_cfg.get("llm_lora", False))
+        freeze_llm_lora = bool(self.freeze_cfg.get("llm_lora", True))
+        train_lora = not freeze_llm_lora
 
         # 1. Encoder freeze / partial unfreeze
         if freeze_encoder:
@@ -163,16 +164,16 @@ class AudioLLM(nn.Module):
         self._set_requires_grad(self.adaptor, not freeze_adaptor)
         self._adaptor_fully_frozen = freeze_adaptor
 
-        # 3. LLM freeze & optional LoRA
+        # 3. LLM freeze & optional LoRA (freeze.llm_lora=False unfreezes/trains LoRA)
         if freeze_llm:
             self._set_requires_grad(self.llm, False)
-            if use_lora:
+            if train_lora:
                 self.llm.apply_lora(self.lora_cfg)
                 self._llm_fully_frozen = False
             else:
                 self._llm_fully_frozen = True
         else:
-            if use_lora:
+            if train_lora:
                 self._set_requires_grad(self.llm, False)
                 self.llm.apply_lora(self.lora_cfg)
                 self._llm_fully_frozen = False

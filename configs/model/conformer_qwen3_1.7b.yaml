@@ -42,7 +42,7 @@ freeze:
   encoder_unfreeze_last_n: 0              # Optionally unfreeze last N Conformer blocks
   adaptor: false                          # Train Adaptor
   llm: true                               # Freeze Qwen3 backbone
-  llm_lora: true                          # Inject trainable LoRA
+  llm_lora: false                         # Unfreeze/inject trainable LoRA
 
 lora:
   r: 16

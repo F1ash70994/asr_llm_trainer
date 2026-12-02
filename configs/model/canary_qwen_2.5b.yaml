@@ -29,7 +29,7 @@ freeze:
   encoder_unfreeze_last_n: 0              # Set 4~8 in continual stage for Chinese acoustic adaptation
   adaptor: false
   llm: true
-  llm_lora: true                          # Preserves & continues Canary's pretrained English LoRA
+  llm_lora: false                         # false = unfreeze & continue Canary's pretrained English LoRA
 
 lora:
   r: 128

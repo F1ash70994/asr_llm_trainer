@@ -128,7 +128,7 @@ def test_canary_salm_prompt_suffix_and_baseline_evaluation(
             "frame_rate": 12.5,
             "enable_thinking": False,
         },
-        "freeze": {"encoder": True, "adaptor": True, "llm": True, "llm_lora": False},
+        "freeze": {"encoder": True, "adaptor": True, "llm": True, "llm_lora": True},
     }
     model = build_canary_salm_audio_llm(cfg, salm_model=salm)
     assert isinstance(model.encoder, CanarySALMEncoder)
@@ -215,7 +215,7 @@ def test_canary_salm_continual_unfreeze_and_incremental_checkpoint(
             "encoder_unfreeze_last_n": 2,
             "adaptor": False,
             "llm": True,
-            "llm_lora": False,
+            "llm_lora": True,
         },
         "train": {
             "lr": 1e-5,
@@ -298,7 +298,7 @@ def test_canary_salm_preserves_existing_english_lora_on_continual_ft(
     salm = _MockSALM(mock_tokenizer, peft_llm)
     cfg = {
         "model": {"type": "canary_salm", "torch_dtype": "float32"},
-        "freeze": {"encoder": True, "encoder_unfreeze_last_n": 1, "adaptor": False, "llm": True, "llm_lora": True},
+        "freeze": {"encoder": True, "encoder_unfreeze_last_n": 1, "adaptor": False, "llm": True, "llm_lora": False},
         "lora": {"r": 16, "lora_alpha": 32, "target_modules": ["q_proj", "v_proj"]},
         "train": {"lr_encoder": 5e-6, "lr_adaptor": 3e-5, "lr_llm": 1e-5, "precision": "fp32", "grad_accum_steps": 1},
         "parallel": {"backend": "none"},

@@ -43,7 +43,7 @@ freeze:
   encoder_unfreeze_last_n: 0
   adaptor: false
   llm: true
-  llm_lora: false
+  llm_lora: true                          # true = freeze LoRA (do not train); false = unfreeze/train LoRA
 
 lora:
   r: 16

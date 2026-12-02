@@ -414,7 +414,7 @@ def test_end_to_end_train_checkpoint_predict_and_evaluate(
         encoder=encoder,
         adaptor=adaptor,
         llm=llm,
-        freeze_cfg={"encoder": True, "adaptor": False, "llm": True, "llm_lora": False},
+        freeze_cfg={"encoder": True, "adaptor": False, "llm": True, "llm_lora": True},
     )
 
     builder = PromptBuilder(mock_tokenizer, template_type="qwen3", enable_thinking=False)
@@ -533,7 +533,7 @@ def _ddp_worker(rank: int, world_size: int, tmpdir_str: str) -> None:
             enc,
             adp,
             llm,
-            freeze_cfg={"encoder": True, "adaptor": False, "llm": True, "llm_lora": False},
+            freeze_cfg={"encoder": True, "adaptor": False, "llm": True, "llm_lora": True},
         )
 
         builder = PromptBuilder(tok, template_type="qwen3", enable_thinking=False)

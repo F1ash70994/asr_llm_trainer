@@ -8,7 +8,7 @@ freeze:
   encoder_unfreeze_last_n: 4              # Unfreeze top 4 FastConformer layers; keep lower layers & BN locked in eval
   adaptor: false                          # Fine-tune Canary perception.proj
   llm: true                               # Keep base Qwen3-1.7B weights frozen
-  llm_lora: true                          # Preserve & continue training Canary's existing PEFT LoRA
+  llm_lora: false                         # false = unfreeze & continue training Canary's existing PEFT LoRA
 
 train:
   output_dir: "checkpoints/canary_zh_continual"

@@ -6,7 +6,7 @@ freeze:
   encoder_unfreeze_last_n: 4              # Unfreeze top 4 encoder blocks while keeping early convs frozen
   adaptor: false
   llm: false
-  llm_lora: false
+  llm_lora: true
 
 train:
   output_dir: "checkpoints/stage3_full_ft"

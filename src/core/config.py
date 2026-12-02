@@ -206,11 +206,11 @@ def validate_config(cfg: ConfigDict) -> None:
                 unfreeze_last_n,
             )
 
-        freeze_llm = bool(freeze.get("llm", False))
-        llm_lora = bool(freeze.get("llm_lora", False))
-        if not freeze_llm and llm_lora:
+        freeze_llm = bool(freeze.get("llm", True))
+        freeze_llm_lora = bool(freeze.get("llm_lora", True))
+        if not freeze_llm and not freeze_llm_lora:
             logger.warning(
-                "Both freeze.llm=False and freeze.llm_lora=True are set. "
+                "Both freeze.llm=False and freeze.llm_lora=False are set. "
                 "PEFT LoRA injection will freeze base LLM weights and train LoRA adapters only."
             )
 

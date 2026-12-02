@@ -50,7 +50,7 @@ def test_stage1_freeze_eval_lock_bn_invariance_and_nograd(mock_tokenizer: MockQw
             "encoder_unfreeze_last_n": 0,
             "adaptor": False,
             "llm": True,
-            "llm_lora": False,
+            "llm_lora": True,
         },
     )
 
@@ -110,7 +110,7 @@ def test_stage3_partial_encoder_unfreeze_last_n(mock_tokenizer: MockQwen3Tokeniz
             "encoder_unfreeze_last_n": 2,
             "adaptor": False,
             "llm": False,
-            "llm_lora": False,
+            "llm_lora": True,
         },
     )
     model.train(True)
@@ -175,7 +175,7 @@ def test_stage2_lora_injection_and_incremental_save_reload(
     }
     model = _build_test_model(
         mock_tokenizer,
-        freeze_cfg={"encoder": True, "adaptor": False, "llm": True, "llm_lora": True},
+        freeze_cfg={"encoder": True, "adaptor": False, "llm": True, "llm_lora": False},
         lora_cfg=lora_cfg,
     )
     assert model.llm.is_lora_enabled is True
@@ -201,7 +201,7 @@ def test_stage2_lora_injection_and_incremental_save_reload(
     # Reload into a fresh non-LoRA base AudioLLM (simulating AudioLLMPredictor.from_checkpoint)
     fresh = _build_test_model(
         mock_tokenizer,
-        freeze_cfg={"encoder": True, "adaptor": True, "llm": True, "llm_lora": False},
+        freeze_cfg={"encoder": True, "adaptor": True, "llm": True, "llm_lora": True},
     )
     loaded = load_incremental_weights(fresh, ckpt_dir)
     assert "adaptor" in loaded and "lora_adapter" in loaded

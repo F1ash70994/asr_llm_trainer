@@ -87,7 +87,7 @@ class AudioLLMPredictor:
             "encoder_unfreeze_last_n": 0,
             "adaptor": True,
             "llm": True,
-            "llm_lora": False,
+            "llm_lora": True,
         }
 
         if enable_thinking is not None:

@@ -62,7 +62,7 @@ def test_conformer_conv_subsampler_qwen3_10s_exact_alignment(mock_tokenizer: Moc
         encoder=encoder,
         adaptor=adaptor,
         llm=llm,
-        freeze_cfg={"encoder": True, "adaptor": False, "llm": True, "llm_lora": False},
+        freeze_cfg={"encoder": True, "adaptor": False, "llm": True, "llm_lora": True},
     )
 
     # 10s audio at 100Hz Fbank = 1000 frames
@@ -130,7 +130,7 @@ def test_whisper_frame_stack_mlp_qwen3_alignment(mock_tokenizer: MockQwen3Tokeni
         encoder=encoder,
         adaptor=adaptor,
         llm=llm,
-        freeze_cfg={"encoder": True, "adaptor": False, "llm": True, "llm_lora": False},
+        freeze_cfg={"encoder": True, "adaptor": False, "llm": True, "llm_lora": True},
     )
 
     # Variable lengths: 160 frames (80 after 2x -> 20 after 4x) and 80 frames (40 after 2x -> 10 after 4x)
@@ -243,7 +243,7 @@ def test_left_padding_batched_generate_and_incremental_checkpoint_reload(
         encoder=encoder,
         adaptor=adaptor,
         llm=llm,
-        freeze_cfg={"encoder": True, "adaptor": False, "llm": True, "llm_lora": False},
+        freeze_cfg={"encoder": True, "adaptor": False, "llm": True, "llm_lora": True},
     )
 
     # Save incremental checkpoint (only adaptor weights should be saved!)
