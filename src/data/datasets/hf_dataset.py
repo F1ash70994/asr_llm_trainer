@@ -77,6 +77,7 @@ class HuggingFaceAudioDataset(BaseAudioDataset):
             limit = min(int(max_samples), len(ds))
             ds = ds.select(range(limit)) if hasattr(ds, "select") else ds[:limit]
 
+        ds = self._disable_hf_audio_decoding(ds)
         self._dataset = ds
         self._indices, self._durations = self._build_index_and_durations()
         logger.info(
@@ -130,6 +131,25 @@ class HuggingFaceAudioDataset(BaseAudioDataset):
             kwargs["trust_remote_code"] = True
 
         return datasets.load_dataset(resolved_path or "parquet", **kwargs)
+
+    @staticmethod
+    def _disable_hf_audio_decoding(ds: Any) -> Any:
+        """Disable HF datasets' built-in Audio decoder (avoids requiring torchcodec on datasets>=4.0).
+
+        AudioProcessor natively decodes ``{"bytes": ..., "path": ...}`` via soundfile/torchaudio.
+        """
+        features = getattr(ds, "features", None)
+        if not features or not hasattr(ds, "cast_column"):
+            return ds
+        try:
+            import datasets
+
+            for col_name, feat in list(features.items()):
+                if isinstance(feat, datasets.Audio):
+                    ds = ds.cast_column(col_name, datasets.Audio(decode=False))
+        except Exception:
+            pass
+        return ds
 
     def _build_index_and_durations(self) -> tuple[List[int], List[float]]:
         total = len(self._dataset)
