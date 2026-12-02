@@ -14,6 +14,7 @@ contract so that:
 from __future__ import annotations
 
 import logging
+import types
 from typing import Any, Mapping, Optional, Tuple
 
 import torch
@@ -211,6 +212,69 @@ class CanarySALMAdaptor(BaseAdaptor):
         return embeds, out_lens.clamp(min=1, max=embeds.shape[1])
 
 
+def _restore_salm_embed_tokens(
+    llm_module: nn.Module,
+    embed_tokens: Optional[nn.Module],
+) -> Optional[nn.Module]:
+    """Re-attach NeMo SALM's relocated ``embed_tokens`` back onto the inner HF CausalLM.
+
+    NeMo's ``SALM.__init__`` extracts ``llm.model.embed_tokens`` onto ``salm.embed_tokens``
+    and removes it from the inner ``Qwen3Model``. Restoring it fixes both
+    ``get_input_embeddings()`` and autoregressive token lookup during ``llm.generate()``.
+    """
+    existing: Optional[nn.Module] = None
+    try:
+        existing = llm_module.get_input_embeddings()
+    except NotImplementedError:
+        existing = None
+
+    if existing is not None and not isinstance(existing, nn.Identity):
+        return existing
+    if embed_tokens is None:
+        return None
+
+    causal_lm = llm_module
+    while hasattr(causal_lm, "get_base_model"):
+        next_mod = causal_lm.get_base_model()
+        if next_mod is causal_lm:
+            break
+        causal_lm = next_mod
+
+    prefix = getattr(causal_lm, "base_model_prefix", "model")
+    inner_model = getattr(causal_lm, prefix, None)
+
+    if inner_model is not None:
+        inner_model.embed_tokens = embed_tokens
+    else:
+        try:
+            llm_module.set_input_embeddings(embed_tokens)
+        except Exception:
+            causal_lm.embed_tokens = embed_tokens
+
+    try:
+        resolved = llm_module.get_input_embeddings()
+    except NotImplementedError:
+        resolved = None
+
+    if resolved is None or isinstance(resolved, nn.Identity):
+        target = inner_model if inner_model is not None else causal_lm
+
+        def _get_input_embeddings(self_mod: nn.Module) -> nn.Module:
+            return getattr(self_mod, "embed_tokens")
+
+        def _set_input_embeddings(self_mod: nn.Module, value: nn.Module) -> None:
+            self_mod.embed_tokens = value
+
+        target.get_input_embeddings = types.MethodType(_get_input_embeddings, target)  # type: ignore[method-assign]
+        target.set_input_embeddings = types.MethodType(_set_input_embeddings, target)  # type: ignore[method-assign]
+
+    logger.info(
+        "Restored NeMo SALM relocated embed_tokens onto %s.",
+        type(inner_model or causal_lm).__name__,
+    )
+    return embed_tokens
+
+
 class CanarySALMLLM(Qwen3LLM):
     """Wraps NeMo SALM's pretrained Qwen3 LLM (preserving pre-attached English PEFT LoRA weights)."""
 
@@ -219,11 +283,13 @@ class CanarySALMLLM(Qwen3LLM):
         *,
         llm_module: nn.Module,
         tokenizer: Any,
+        embed_tokens: Optional[nn.Module] = None,
         enable_thinking: bool = False,
     ) -> None:
         # Bypass HFCausalLM.from_pretrained by initializing nn.Module directly on existing SALM LLM
         nn.Module.__init__(self)
         self.model = llm_module
+        _restore_salm_embed_tokens(self.model, embed_tokens)
         self.tokenizer = _unwrap_nemo_tokenizer(tokenizer)
         self.enable_thinking = bool(enable_thinking)
         self.pretrained_path = "nvidia/canary-qwen-2.5b"
@@ -289,6 +355,13 @@ def build_canary_salm_audio_llm(
     modality_adapter = getattr(perception, "modality_adapter", None)
     proj = getattr(perception, "proj", None)
     llm_module = salm_model.llm
+    embed_tokens = getattr(salm_model, "embed_tokens", None)
+    if embed_tokens is None and hasattr(salm_model, "get_input_embeddings"):
+        try:
+            embed_tokens = salm_model.get_input_embeddings()
+        except Exception:
+            embed_tokens = None
+    _restore_salm_embed_tokens(llm_module, embed_tokens)
     tok = tokenizer if tokenizer is not None else getattr(salm_model, "tokenizer", None)
 
     if dtype is not None:
@@ -326,6 +399,7 @@ def build_canary_salm_audio_llm(
     llm = CanarySALMLLM(
         llm_module=llm_module,
         tokenizer=tok,
+        embed_tokens=embed_tokens,
         enable_thinking=enable_thinking,
     )
 
