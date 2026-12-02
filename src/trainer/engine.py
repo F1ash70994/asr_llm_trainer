@@ -331,6 +331,17 @@ class TrainerEngine:
                 tag="final",
             )
         finally:
+            # Explicitly shut down persistent DataLoader worker processes so no orphan
+            # workers linger or hold open TensorBoard/log file descriptors on NFS.
+            for loader in (self.train_loader, self.val_loader):
+                if loader is None:
+                    continue
+                iterator = getattr(loader, "_iterator", None)
+                if iterator is not None and hasattr(iterator, "_shutdown_workers"):
+                    try:
+                        iterator._shutdown_workers()
+                    except Exception:
+                        pass
             self.tb_logger.close()
 
         return {
