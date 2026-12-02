@@ -203,7 +203,13 @@ class CheckpointManager:
             # 2. LLM (LoRA adapter vs non-LoRA trainable weights)
             if raw_model.llm.is_lora_enabled:
                 lora_dir = ckpt_dir / "lora_adapter"
-                raw_model.llm.model.save_pretrained(str(lora_dir))
+                try:
+                    raw_model.llm.model.save_pretrained(
+                        str(lora_dir),
+                        save_embedding_layers=False,
+                    )
+                except TypeError:
+                    raw_model.llm.model.save_pretrained(str(lora_dir))
                 saved_components.append("lora_adapter")
             else:
                 llm_state = _extract_trainable_state_dict(
@@ -250,7 +256,9 @@ class CheckpointManager:
                     "rng_torch": torch.get_rng_state(),
                 }
                 if torch.cuda.is_available():
-                    trainer_state["rng_cuda"] = torch.cuda.get_rng_state_all()
+                    # Capture current rank's GPU RNG only; get_rng_state_all() touches peer GPUs
+                    # and can deadlock with NCCL barrier() on other DDP ranks.
+                    trainer_state["rng_cuda"] = torch.cuda.get_rng_state()
                 torch.save(trainer_state, ckpt_dir / "trainer_state.pt")
 
             # Maintain `best/` snapshot without affecting rotation
@@ -321,7 +329,12 @@ class CheckpointManager:
             torch.set_rng_state(state["rng_torch"])
         if torch.cuda.is_available() and "rng_cuda" in state:
             try:
-                torch.cuda.set_rng_state_all(state["rng_cuda"])
+                rng_cuda = state["rng_cuda"]
+                if isinstance(rng_cuda, (list, tuple)):
+                    local_idx = torch.cuda.current_device()
+                    torch.cuda.set_rng_state(rng_cuda[local_idx] if local_idx < len(rng_cuda) else rng_cuda[0])
+                else:
+                    torch.cuda.set_rng_state(rng_cuda)
             except Exception:
                 pass
 
