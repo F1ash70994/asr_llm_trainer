@@ -36,7 +36,7 @@ dataloader:
   num_workers: 4
   pin_memory: true
   prefetch_factor: 2
-  persistent_workers: true
+  persistent_workers: false               # Avoids PyTorch/NCCL/NFS shutdown hangs at training exit
 
 freeze:
   encoder: true

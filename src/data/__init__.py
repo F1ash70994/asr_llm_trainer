@@ -122,7 +122,7 @@ def build_dataloader(
     dl_cfg = cfg.get("dataloader", {})
     num_workers = int(dl_cfg.get("num_workers", 4))
     pin_memory = bool(dl_cfg.get("pin_memory", True)) and get_device().type == "cuda"
-    persistent_workers = bool(dl_cfg.get("persistent_workers", True)) and num_workers > 0
+    persistent_workers = bool(dl_cfg.get("persistent_workers", False)) and is_training and num_workers > 0
     prefetch_factor = int(dl_cfg.get("prefetch_factor", 2)) if num_workers > 0 else None
 
     dl_common: Dict[str, Any] = {
