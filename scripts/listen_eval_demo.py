@@ -1,32 +1,31 @@
 #!/usr/bin/env python3
-"""Lightweight Web UI to search eval_results.jsonl by sample ID and listen to the exact audio.
+"""Lightweight Web UI to browse multiple eval output directories, search by ID, and play audio.
 
 Supports:
-  - Local audio files (JSONL / Kaldi / CSV paths)
-  - HuggingFace Parquet/Arrow datasets (reads raw audio bytes directly, zero disk extraction & no torchcodec)
-  - Reusing the exact same ``--data_cfg`` YAML (or CLI ``--eval_data``) used by ``scripts/eval.py``
+  - Scanning a parent outputs directory (``--outputs_dir outputs/``) with a dropdown switcher + live refresh
+  - Single-file mode (``--eval_results outputs/run/eval_results.jsonl``) for backwards compatibility
+  - Multiple simultaneous audio backends (e.g., AISHELL-1 ZH + LibriSpeech EN in the same session)
+  - Direct raw-bytes reading from HuggingFace Parquet/Arrow datasets (zero disk extraction & no torchcodec)
+  - Local audio files (JSONL / Kaldi / CSV paths) and HTTP Range scrubbing in browser
 
 Examples:
-    # 1. AISHELL-1 (reusing eval YAML)
+    # 1. Browse ALL eval runs under outputs/ (with both Chinese & English audio datasets loaded)
     python scripts/listen_eval_demo.py \
-      --eval_results outputs/canary_ft_zh/eval_results.jsonl \
+      --outputs_dir outputs/ \
+      --eval_data /lizhou/data/AISHELL-1 /lizhou/data/librispeech_asr:clean:test \
+      --port 7860
+
+    # 2. Browse ALL eval runs under outputs/ using eval YAML configs
+    python scripts/listen_eval_demo.py \
+      --outputs_dir outputs/ \
       --data_cfg configs/eval/zh_aishell.yaml \
       --override data.eval.path=/lizhou/data/AISHELL-1 \
       --port 7860
 
-    # 2. Direct CLI args (no YAML needed)
+    # 3. Single eval_results.jsonl mode (still supported)
     python scripts/listen_eval_demo.py \
-      --eval_results outputs/canary_ft_zh/eval_results.jsonl \
+      --eval_results outputs/canary_ft_zh_v3/eval_results.jsonl \
       --eval_data /lizhou/data/AISHELL-1 \
-      --eval_split test \
-      --field_map id=WavPath audio=audio \
-      --port 7860
-
-    # 3. LibriSpeech English
-    python scripts/listen_eval_demo.py \
-      --eval_results outputs/canary_ft_en_clean/eval_results.jsonl \
-      --data_cfg configs/eval/en_librispeech.yaml \
-      --override data.eval.path=/lizhou/data/librispeech_asr data.eval.subset=clean \
       --port 7860
 """
 
@@ -36,16 +35,14 @@ import argparse
 import io
 import json
 import mimetypes
-import os
 import re
-import signal
 import sys
 import urllib.parse
 from collections.abc import Mapping
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
@@ -54,7 +51,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from src.core.config import load_config
 
 
-def _parse_field_map(pairs: List[str]) -> Dict[str, str]:
+def _parse_field_map(pairs: Sequence[str]) -> Dict[str, str]:
     mapping: Dict[str, str] = {}
     for item in pairs:
         if "=" not in item:
@@ -81,70 +78,117 @@ def _detect_audio_mime_and_ext(data: bytes, filename_hint: Optional[str] = None)
     return "audio/wav", ".wav"
 
 
-class EvalAudioStore:
-    """Indexes eval_results.jsonl and resolves raw audio bytes by sample ID on demand."""
+def _parse_eval_data_arg(
+    raw: str,
+    *,
+    default_format: Optional[str] = None,
+    default_subset: Optional[str] = None,
+    default_split: str = "test",
+    default_field_map: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    """Parse shorthand ``PATH``, ``PATH:SUBSET``, ``PATH:SUBSET:SPLIT``, or ``PATH::SPLIT``."""
+    path_str = raw
+    subset = default_subset
+    split = default_split
+
+    # Only split on ':' if the raw path itself does not exist as a literal file/dir
+    if ":" in raw and not Path(raw).exists():
+        parts = raw.split(":")
+        if len(parts) == 2:
+            path_str, p1 = parts
+            if p1:
+                subset = p1
+        elif len(parts) >= 3:
+            path_str = parts[0]
+            if parts[1]:
+                subset = parts[1]
+            if parts[2]:
+                split = parts[2]
+
+    p = Path(path_str)
+    fmt = default_format
+    if fmt is None:
+        fmt = "kaldi" if (p.is_dir() and (p / "wav.scp").is_file()) else "huggingface"
+
+    spec: Dict[str, Any] = {"name": fmt}
+    if fmt == "kaldi":
+        spec["data_dir"] = path_str
+    else:
+        spec["path"] = path_str
+        if subset:
+            spec["subset"] = subset
+        spec["split"] = split
+    if default_field_map:
+        spec["field_map"] = dict(default_field_map)
+    return spec
+
+
+class _HFSourceIndex:
+    """Indexed HuggingFace dataset source serving raw encoded bytes without torchcodec."""
+
+    def __init__(self, ds: Any, *, label: str, audio_col: str, id_col: Optional[str]) -> None:
+        self.ds = ds
+        self.label = label
+        self.audio_col = audio_col
+        self.id_to_idx: Dict[str, int] = {}
+        self.stem_to_idx: Dict[str, int] = {}
+
+        if id_col is not None:
+            id_values = ds[id_col]
+            for idx, val in enumerate(id_values):
+                key = str(val)
+                self.id_to_idx[key] = idx
+                self.stem_to_idx[Path(key).name] = idx
+                self.stem_to_idx[Path(key).stem] = idx
+
+    def find_index(self, sample_id: str, audio_path_hint: Optional[str] = None) -> Optional[int]:
+        idx = self.id_to_idx.get(sample_id)
+        if idx is not None:
+            return idx
+        idx = self.stem_to_idx.get(Path(sample_id).name)
+        if idx is not None:
+            return idx
+        idx = self.stem_to_idx.get(Path(sample_id).stem)
+        if idx is not None:
+            return idx
+        if audio_path_hint:
+            idx = self.id_to_idx.get(audio_path_hint) or self.stem_to_idx.get(
+                Path(audio_path_hint).name
+            ) or self.stem_to_idx.get(Path(audio_path_hint).stem)
+            if idx is not None:
+                return idx
+        return None
+
+
+class MultiAudioResolver:
+    """Resolves raw audio bytes by sample ID across local files, Kaldi maps, and multiple HF datasets."""
 
     def __init__(
         self,
         *,
-        eval_results_path: Path,
-        ds_spec: Optional[Mapping[str, Any]] = None,
+        ds_specs: Sequence[Mapping[str, Any]] = (),
         audio_root: str = "",
     ) -> None:
-        self.eval_results_path = eval_results_path
         self.audio_root = Path(audio_root) if audio_root else None
-        self.records: List[Dict[str, Any]] = self._load_results(eval_results_path)
-        self.records_by_id: Dict[str, Dict[str, Any]] = {str(r["id"]): r for r in self.records}
-
-        self.summary: Dict[str, Any] = {}
-        summary_path = eval_results_path.parent / "eval_summary.json"
-        if summary_path.is_file():
-            try:
-                self.summary = json.loads(summary_path.read_text(encoding="utf-8"))
-            except Exception:
-                self.summary = {}
-
-        # Optional HuggingFace dataset backing store (zero-copy raw bytes via Audio(decode=False))
-        self._hf_dataset: Any = None
-        self._hf_audio_col: str = "audio"
-        self._hf_id_to_idx: Dict[str, int] = {}
-        self._hf_stem_to_idx: Dict[str, int] = {}
+        self._hf_sources: List[_HFSourceIndex] = []
         self._kaldi_wav_map: Dict[str, str] = {}
 
-        if ds_spec:
-            self._init_dataset_backend(ds_spec)
+        for spec in ds_specs:
+            self._register_source(spec)
 
-    @staticmethod
-    def _load_results(path: Path) -> List[Dict[str, Any]]:
-        if not path.is_file():
-            raise FileNotFoundError(f"eval_results.jsonl not found: {path}")
-        records: List[Dict[str, Any]] = []
-        with path.open("r", encoding="utf-8") as f:
-            for line_no, line in enumerate(f, start=1):
-                line = line.strip()
-                if not line:
-                    continue
-                obj = json.loads(line)
-                obj.setdefault("id", f"row_{line_no}")
-                obj.setdefault("prediction", "")
-                obj.setdefault("reference", "")
-                obj.setdefault("sample_score", 0.0)
-                obj.setdefault("duration", 0.0)
-                records.append(obj)
-        print(f"[AudioDemo] Loaded {len(records)} eval records from {path}")
-        return records
-
-    def _init_dataset_backend(self, ds_spec: Mapping[str, Any]) -> None:
+    def _register_source(self, ds_spec: Mapping[str, Any]) -> None:
         ds_name = str(ds_spec.get("name", "huggingface")).lower()
         if ds_name == "kaldi":
             wav_scp = Path(str(ds_spec["data_dir"])) / str(ds_spec.get("wav_scp", "wav.scp"))
             if wav_scp.is_file():
+                count = 0
                 with wav_scp.open("r", encoding="utf-8") as f:
                     for line in f:
                         parts = line.strip().split(maxsplit=1)
                         if len(parts) == 2 and not parts[1].endswith("|"):
                             self._kaldi_wav_map[parts[0]] = parts[1].strip()
-                print(f"[AudioDemo] Indexed {len(self._kaldi_wav_map)} Kaldi wav.scp entries.")
+                            count += 1
+                print(f"[AudioDemo] Indexed {count} Kaldi wav.scp entries from {wav_scp}")
             return
 
         if ds_name not in {"huggingface", "hf", "parquet"}:
@@ -159,52 +203,72 @@ class EvalAudioStore:
         load_from_disk = bool(ds_spec.get("load_from_disk", False))
         field_map = dict(ds_spec.get("field_map") or {})
 
+        loaded_pairs: List[Tuple[str, Any]] = []
         if load_from_disk:
             loaded = datasets.load_from_disk(str(path))
             ds = loaded[split] if isinstance(loaded, datasets.DatasetDict) else loaded
+            loaded_pairs.append((f"{path}/{split}", ds))
         else:
             resolved_path = path
             resolved_files = data_files
             if resolved_path and Path(str(resolved_path)).suffix.lower() in {".parquet", ".arrow"}:
                 resolved_files = resolved_path
                 resolved_path = "parquet" if Path(str(resolved_path)).suffix.lower() == ".parquet" else "arrow"
-            kwargs: Dict[str, Any] = {"split": split}
-            if subset:
-                kwargs["name"] = subset
-            if resolved_files is not None:
-                kwargs["data_files"] = resolved_files
-            ds = datasets.load_dataset(str(resolved_path or "parquet"), **kwargs)
 
-        # Disable HF's built-in torchcodec decoder so we read raw encoded bytes directly
-        features = getattr(ds, "features", None)
-        if features and hasattr(ds, "cast_column"):
-            for col_name, feat in list(features.items()):
-                if isinstance(feat, datasets.Audio):
-                    ds = ds.cast_column(col_name, datasets.Audio(decode=False))
+            def _load_one(sub_name: Optional[str]) -> Any:
+                kwargs: Dict[str, Any] = {"split": split}
+                if sub_name:
+                    kwargs["name"] = sub_name
+                if resolved_files is not None:
+                    kwargs["data_files"] = resolved_files
+                return datasets.load_dataset(str(resolved_path or "parquet"), **kwargs)
 
-        self._hf_dataset = ds
-        self._hf_audio_col = field_map.get("audio", "audio")
-        id_col = field_map.get("id", "id")
+            try:
+                ds = _load_one(subset)
+                loaded_pairs.append((f"{path}/{subset or '-'}/{split}", ds))
+            except ValueError as exc:
+                # Auto-discover configs for multi-subset HF datasets (e.g., librispeech_asr -> clean, other)
+                if subset is None and resolved_path and "Config name is missing" in str(exc):
+                    configs = datasets.get_dataset_config_names(str(resolved_path))
+                    for cfg_name in configs:
+                        try:
+                            ds = _load_one(cfg_name)
+                            loaded_pairs.append((f"{path}/{cfg_name}/{split}", ds))
+                        except Exception:
+                            continue
+                else:
+                    raise
 
-        col_names = list(getattr(ds, "column_names", []) or [])
-        if id_col not in col_names:
-            # Auto-detect common ID columns if user omitted --field_map
-            for candidate in ("id", "WavPath", "utt_id", "file", "audio_path"):
-                if candidate in col_names:
-                    id_col = candidate
-                    break
+        for label, ds in loaded_pairs:
+            features = getattr(ds, "features", None)
+            if features and hasattr(ds, "cast_column"):
+                for col_name, feat in list(features.items()):
+                    if isinstance(feat, datasets.Audio):
+                        ds = ds.cast_column(col_name, datasets.Audio(decode=False))
 
-        if id_col in col_names:
-            id_values = ds[id_col]
-            for idx, val in enumerate(id_values):
-                key = str(val)
-                self._hf_id_to_idx[key] = idx
-                self._hf_stem_to_idx[Path(key).name] = idx
-                self._hf_stem_to_idx[Path(key).stem] = idx
-        print(
-            f"[AudioDemo] Indexed HuggingFace dataset ({path}/{subset or '-'}/{split}): "
-            f"{len(ds)} rows, id_col='{id_col}', audio_col='{self._hf_audio_col}'"
-        )
+            col_names = list(getattr(ds, "column_names", []) or [])
+            audio_col = field_map.get("audio", "audio")
+            if audio_col not in col_names and features:
+                for col_name, feat in features.items():
+                    if isinstance(feat, datasets.Audio):
+                        audio_col = col_name
+                        break
+
+            id_col: Optional[str] = field_map.get("id")
+            if not id_col or id_col not in col_names:
+                id_col = None
+                for candidate in ("id", "WavPath", "utt_id", "file", "audio_path"):
+                    if candidate in col_names:
+                        id_col = candidate
+                        break
+
+            self._hf_sources.append(
+                _HFSourceIndex(ds, label=label, audio_col=audio_col, id_col=id_col)
+            )
+            print(
+                f"[AudioDemo] Indexed HF source ({label}): "
+                f"{len(ds)} rows, id_col='{id_col}', audio_col='{audio_col}'"
+            )
 
     def _resolve_local_file(self, raw_path: Optional[str]) -> Optional[Path]:
         if not raw_path:
@@ -218,19 +282,21 @@ class EvalAudioStore:
                 return candidate
         return None
 
-    def get_audio_bytes(self, sample_id: str) -> Tuple[bytes, str, str]:
+    def get_audio_bytes(
+        self,
+        sample_id: str,
+        *,
+        audio_path_hint: Optional[str] = None,
+    ) -> Tuple[bytes, str, str]:
         """Return ``(raw_bytes, mime_type, download_filename)`` for ``sample_id``."""
-        rec = self.records_by_id.get(sample_id)
+        # 1. Direct local file path from eval_results.jsonl
+        local_file = self._resolve_local_file(audio_path_hint)
+        if local_file is not None:
+            data = local_file.read_bytes()
+            mime, _ = _detect_audio_mime_and_ext(data, local_file.name)
+            return data, mime, local_file.name
 
-        # 1. Try direct local path from eval_results.jsonl
-        if rec is not None:
-            local_file = self._resolve_local_file(rec.get("audio_path"))
-            if local_file is not None:
-                data = local_file.read_bytes()
-                mime, ext = _detect_audio_mime_and_ext(data, local_file.name)
-                return data, mime, local_file.name
-
-        # 2. Try Kaldi wav.scp map
+        # 2. Kaldi wav.scp map
         if sample_id in self._kaldi_wav_map:
             local_file = self._resolve_local_file(self._kaldi_wav_map[sample_id])
             if local_file is not None:
@@ -238,70 +304,211 @@ class EvalAudioStore:
                 mime, ext = _detect_audio_mime_and_ext(data, local_file.name)
                 return data, mime, f"{Path(sample_id).stem}{ext}"
 
-        # 3. Try HuggingFace dataset raw bytes
-        if self._hf_dataset is not None:
-            idx: Optional[int] = self._hf_id_to_idx.get(sample_id)
-            if idx is None:
-                idx = self._hf_stem_to_idx.get(Path(sample_id).name) or self._hf_stem_to_idx.get(
-                    Path(sample_id).stem
-                )
-            if idx is None and rec is not None and rec.get("audio_path"):
-                ap = str(rec["audio_path"])
-                idx = self._hf_stem_to_idx.get(Path(ap).name) or self._hf_stem_to_idx.get(Path(ap).stem)
-            if idx is None:
+        # 3. Search all indexed HuggingFace dataset sources
+        for src in self._hf_sources:
+            idx = src.find_index(sample_id, audio_path_hint=audio_path_hint)
+            if idx is None and len(self._hf_sources) == 1:
                 m = re.fullmatch(r"hf_(\d+)", sample_id)
                 if m:
                     cand = int(m.group(1))
-                    if 0 <= cand < len(self._hf_dataset):
+                    if 0 <= cand < len(src.ds):
                         idx = cand
+            if idx is None:
+                continue
 
-            if idx is not None:
-                row = self._hf_dataset[idx]
-                audio_val = row.get(self._hf_audio_col)
-                if isinstance(audio_val, Mapping):
-                    raw_bytes = audio_val.get("bytes")
-                    hint_path = audio_val.get("path")
-                    if raw_bytes is not None:
-                        data = bytes(raw_bytes)
-                        mime, ext = _detect_audio_mime_and_ext(data, hint_path)
-                        fname = Path(hint_path).name if hint_path else f"{Path(sample_id).stem}{ext}"
-                        return data, mime, fname
-                    if hint_path:
-                        local_file = self._resolve_local_file(str(hint_path))
-                        if local_file is not None:
-                            data = local_file.read_bytes()
-                            mime, ext = _detect_audio_mime_and_ext(data, local_file.name)
-                            return data, mime, local_file.name
-                    if audio_val.get("array") is not None:
-                        import soundfile as sf
-
-                        buf = io.BytesIO()
-                        sf.write(buf, audio_val["array"], int(audio_val.get("sampling_rate", 16000)), format="WAV")
-                        data = buf.getvalue()
-                        return data, "audio/wav", f"{Path(sample_id).stem}.wav"
-                elif isinstance(audio_val, (str, Path)):
-                    local_file = self._resolve_local_file(str(audio_val))
+            row = src.ds[idx]
+            audio_val = row.get(src.audio_col)
+            if isinstance(audio_val, Mapping):
+                raw_bytes = audio_val.get("bytes")
+                hint_path = audio_val.get("path")
+                if raw_bytes is not None:
+                    data = bytes(raw_bytes)
+                    mime, ext = _detect_audio_mime_and_ext(data, hint_path)
+                    fname = Path(hint_path).name if hint_path else f"{Path(sample_id).stem}{ext}"
+                    return data, mime, fname
+                if hint_path:
+                    local_file = self._resolve_local_file(str(hint_path))
                     if local_file is not None:
                         data = local_file.read_bytes()
-                        mime, ext = _detect_audio_mime_and_ext(data, local_file.name)
+                        mime, _ = _detect_audio_mime_and_ext(data, local_file.name)
                         return data, mime, local_file.name
+                if audio_val.get("array") is not None:
+                    import soundfile as sf
+
+                    buf = io.BytesIO()
+                    sf.write(
+                        buf,
+                        audio_val["array"],
+                        int(audio_val.get("sampling_rate", 16000)),
+                        format="WAV",
+                    )
+                    return buf.getvalue(), "audio/wav", f"{Path(sample_id).stem}.wav"
+            elif isinstance(audio_val, (str, Path)):
+                local_file = self._resolve_local_file(str(audio_val))
+                if local_file is not None:
+                    data = local_file.read_bytes()
+                    mime, _ = _detect_audio_mime_and_ext(data, local_file.name)
+                    return data, mime, local_file.name
 
         raise FileNotFoundError(
             f"Audio not found for id='{sample_id}'. "
-            "Pass --data_cfg / --eval_data (for HF datasets) or --audio_root (for relative file paths)."
+            "Pass --eval_data (can specify multiple datasets, e.g. AISHELL-1 and LibriSpeech) "
+            "or --data_cfg / --audio_root."
         )
+
+
+class EvalRunManager:
+    """Discovers and manages one or more evaluation result directories with cached loading."""
+
+    def __init__(
+        self,
+        *,
+        outputs_dir: Optional[Path] = None,
+        eval_results_path: Optional[Path] = None,
+        audio_resolver: MultiAudioResolver,
+    ) -> None:
+        self.outputs_dir = outputs_dir
+        self.single_results_path = eval_results_path
+        self.audio_resolver = audio_resolver
+
+        # run_id -> {"id", "name", "results_path", "summary_path", "summary", "mtime"}
+        self._runs: Dict[str, Dict[str, Any]] = {}
+        # run_id -> (mtime, records_list, records_by_id)
+        self._cache: Dict[str, Tuple[float, List[Dict[str, Any]], Dict[str, Dict[str, Any]]]] = {}
+        self.refresh_runs()
+
+    @staticmethod
+    def _read_summary(summary_path: Path) -> Dict[str, Any]:
+        if not summary_path.is_file():
+            return {}
+        try:
+            return json.loads(summary_path.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+
+    def refresh_runs(self) -> List[Dict[str, Any]]:
+        discovered: Dict[str, Dict[str, Any]] = {}
+
+        if self.single_results_path is not None:
+            p = self.single_results_path
+            if not p.is_file():
+                raise FileNotFoundError(f"eval_results.jsonl not found: {p}")
+            run_id = p.parent.name or p.stem
+            summary_path = p.parent / "eval_summary.json"
+            discovered[run_id] = {
+                "id": run_id,
+                "name": run_id,
+                "results_path": p,
+                "summary_path": summary_path,
+                "summary": self._read_summary(summary_path),
+                "mtime": p.stat().st_mtime,
+            }
+        elif self.outputs_dir is not None:
+            root = self.outputs_dir
+            if not root.is_dir():
+                raise FileNotFoundError(f"outputs_dir not found: {root}")
+
+            result_files = sorted(root.rglob("eval_results.jsonl"))
+            # Also include folders that only have badcases.jsonl if eval_results.jsonl is missing
+            seen_dirs = {f.parent.resolve() for f in result_files}
+            for bc in sorted(root.rglob("badcases.jsonl")):
+                if bc.parent.resolve() not in seen_dirs:
+                    result_files.append(bc)
+                    seen_dirs.add(bc.parent.resolve())
+
+            for rf in result_files:
+                rel_dir = rf.parent.relative_to(root)
+                run_id = "." if str(rel_dir) == "." else rel_dir.as_posix()
+                display_name = root.name if run_id == "." else run_id
+                summary_path = rf.parent / "eval_summary.json"
+                discovered[run_id] = {
+                    "id": run_id,
+                    "name": display_name,
+                    "results_path": rf,
+                    "summary_path": summary_path,
+                    "summary": self._read_summary(summary_path),
+                    "mtime": rf.stat().st_mtime,
+                }
+
+        # Sort newest modified first so latest experiment appears at top of dropdown
+        ordered = sorted(discovered.values(), key=lambda x: (-x["mtime"], x["name"]))
+        self._runs = {item["id"]: item for item in ordered}
+        # Drop stale cache entries for deleted runs
+        for stale_id in list(self._cache.keys()):
+            if stale_id not in self._runs:
+                self._cache.pop(stale_id, None)
+        print(f"[AudioDemo] Discovered {len(self._runs)} evaluation run(s).")
+        return self.list_runs()
+
+    def list_runs(self) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        for r in self._runs.values():
+            summary = r["summary"]
+            metrics = summary.get("metrics") or {}
+            metric_name = str(summary.get("metric_name", "")).lower()
+            primary_val = metrics.get(metric_name) if metric_name else None
+            out.append(
+                {
+                    "id": r["id"],
+                    "name": r["name"],
+                    "results_path": str(r["results_path"]),
+                    "metric_name": metric_name,
+                    "primary_score": primary_val,
+                    "text_normalizer": summary.get("text_normalizer", ""),
+                    "num_samples": summary.get("num_samples"),
+                    "mtime": r["mtime"],
+                    "summary": summary,
+                }
+            )
+        return out
+
+    def _get_run_records(
+        self, run_id: Optional[str]
+    ) -> Tuple[Dict[str, Any], List[Dict[str, Any]], Dict[str, Dict[str, Any]]]:
+        if not self._runs:
+            raise FileNotFoundError("No evaluation result directories found.")
+        target_id = run_id if (run_id and run_id in self._runs) else next(iter(self._runs.keys()))
+        meta = self._runs[target_id]
+        path: Path = meta["results_path"]
+        cur_mtime = path.stat().st_mtime
+
+        cached = self._cache.get(target_id)
+        if cached is not None and cached[0] == cur_mtime:
+            return meta, cached[1], cached[2]
+
+        records: List[Dict[str, Any]] = []
+        with path.open("r", encoding="utf-8") as f:
+            for line_no, line in enumerate(f, start=1):
+                line = line.strip()
+                if not line:
+                    continue
+                obj = json.loads(line)
+                obj.setdefault("id", f"row_{line_no}")
+                obj.setdefault("prediction", "")
+                obj.setdefault("reference", "")
+                obj.setdefault("sample_score", 0.0)
+                obj.setdefault("duration", 0.0)
+                records.append(obj)
+        by_id = {str(r["id"]): r for r in records}
+        # Refresh summary too in case run finished updating
+        meta["summary"] = self._read_summary(meta["summary_path"])
+        meta["mtime"] = cur_mtime
+        self._cache[target_id] = (cur_mtime, records, by_id)
+        return meta, records, by_id
 
     def search(
         self,
         *,
+        run_id: Optional[str] = None,
         query: str = "",
         sort_by: str = "score_desc",
         min_score: Optional[float] = None,
         page: int = 1,
         page_size: int = 30,
     ) -> Dict[str, Any]:
+        meta, records, _ = self._get_run_records(run_id)
         q = query.strip().lower()
-        filtered = self.records
+        filtered = records
         if q:
             filtered = [
                 r
@@ -330,15 +537,26 @@ class EvalAudioStore:
         items = filtered[start : start + page_size]
 
         return {
+            "run_id": meta["id"],
+            "run_name": meta["name"],
             "total": total,
-            "total_all": len(self.records),
+            "total_all": len(records),
             "page": page,
             "page_size": page_size,
             "total_pages": total_pages,
             "items": items,
-            "summary": self.summary,
-            "results_path": str(self.eval_results_path),
+            "summary": meta["summary"],
+            "results_path": str(meta["results_path"]),
         }
+
+    def get_audio_bytes(self, sample_id: str, *, run_id: Optional[str] = None) -> Tuple[bytes, str, str]:
+        audio_path_hint: Optional[str] = None
+        if self._runs:
+            _, _, by_id = self._get_run_records(run_id)
+            rec = by_id.get(sample_id)
+            if rec is not None:
+                audio_path_hint = rec.get("audio_path")
+        return self.audio_resolver.get_audio_bytes(sample_id, audio_path_hint=audio_path_hint)
 
 
 HTML_PAGE = """<!DOCTYPE html>
@@ -346,7 +564,7 @@ HTML_PAGE = """<!DOCTYPE html>
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>ASR 评测集音频试听器</title>
+  <title>ASR 评测结果浏览器 & 音频试听器</title>
   <style>
     :root {
       --bg: #0f172a; --card: #1e293b; --border: #334155;
@@ -358,13 +576,29 @@ HTML_PAGE = """<!DOCTYPE html>
       margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
       background: var(--bg); color: var(--text); padding: 20px;
     }
-    .container { max-width: 1280px; margin: 0 auto; }
+    .container { max-width: 1320px; margin: 0 auto; }
     header {
       display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
-      gap: 12px; margin-bottom: 18px; padding-bottom: 14px; border-bottom: 1px solid var(--border);
+      gap: 12px; margin-bottom: 16px; padding-bottom: 14px; border-bottom: 1px solid var(--border);
     }
     h1 { margin: 0; font-size: 20px; font-weight: 600; }
     .meta { font-size: 13px; color: var(--muted); }
+    .run-bar {
+      display: flex; flex-wrap: wrap; gap: 10px; align-items: center;
+      background: #172033; padding: 14px; border-radius: 10px;
+      border: 1px solid var(--border); margin-bottom: 12px;
+    }
+    .run-bar label { font-size: 13px; font-weight: 600; color: var(--accent); white-space: nowrap; }
+    #runSelect { flex: 1; min-width: 320px; font-weight: 500; }
+    .stats-strip {
+      display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 14px;
+    }
+    .stat-card {
+      background: var(--card); border: 1px solid var(--border); border-radius: 8px;
+      padding: 8px 14px; min-width: 120px;
+    }
+    .stat-card .k { font-size: 11px; color: var(--muted); text-transform: uppercase; }
+    .stat-card .v { font-size: 16px; font-weight: 700; margin-top: 2px; }
     .controls {
       display: flex; flex-wrap: wrap; gap: 10px; align-items: center;
       background: var(--card); padding: 14px; border-radius: 10px;
@@ -387,12 +621,13 @@ HTML_PAGE = """<!DOCTYPE html>
       position: sticky; top: 10px; z-index: 20;
       background: #0b1324; border: 1px solid var(--accent); border-radius: 10px;
       padding: 12px 16px; margin-bottom: 16px; display: none;
-      box-shadow: 0 8px 24px rgba(0,0,0,0.4);
+      box-shadow: 0 8px 24px rgba(0,0,0,0.45);
     }
     .player-bar.active { display: block; }
     .player-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 8px; }
     .player-texts { font-size: 14px; line-height: 1.6; margin-bottom: 8px; }
     .player-texts .label { color: var(--muted); font-size: 12px; margin-right: 6px; }
+    .player-err { color: #f87171; font-size: 12px; margin-top: 6px; display: none; }
     audio { width: 100%; height: 38px; }
     .list { display: flex; flex-direction: column; gap: 10px; }
     .item {
@@ -432,11 +667,19 @@ HTML_PAGE = """<!DOCTYPE html>
   <div class="container">
     <header>
       <div>
-        <h1>🎧 ASR 评测集音频试听器</h1>
-        <div class="meta" id="summaryMeta">加载中...</div>
+        <h1>🎧 ASR 评测结果浏览器 & 音频试听器</h1>
+        <div class="meta" id="summaryMeta">正在加载评测目录...</div>
       </div>
       <div class="meta" id="countMeta"></div>
     </header>
+
+    <div class="run-bar">
+      <label for="runSelect">评测结果目录</label>
+      <select id="runSelect"></select>
+      <button class="secondary" onclick="loadRuns(true)">🔄 刷新目录</button>
+    </div>
+
+    <div id="statsStrip" class="stats-strip"></div>
 
     <div class="controls">
       <input id="searchInput" type="text" placeholder="输入样本 ID（如 BAC009S0770W0259）、参考文本或预测文本，回车搜索..." />
@@ -463,6 +706,7 @@ HTML_PAGE = """<!DOCTYPE html>
         <div><span class="label">PRD:</span><span id="playerPred" class="pred-val"></span></div>
       </div>
       <audio id="audioPlayer" controls preload="auto"></audio>
+      <div id="playerErr" class="player-err"></div>
     </div>
 
     <div id="list" class="list"></div>
@@ -470,6 +714,7 @@ HTML_PAGE = """<!DOCTYPE html>
   </div>
 
   <script>
+    let currentRunId = "";
     let currentPage = 1;
     let totalPages = 1;
     let currentPlayingId = null;
@@ -486,17 +731,100 @@ HTML_PAGE = """<!DOCTYPE html>
       return "bad";
     }
 
+    function formatRunOption(run) {
+      const parts = [run.name];
+      const info = [];
+      if (run.metric_name && run.primary_score !== null && run.primary_score !== undefined) {
+        const val = run.metric_name === "bleu"
+          ? Number(run.primary_score).toFixed(2)
+          : (Number(run.primary_score) * 100).toFixed(2) + "%";
+        info.push(`${run.metric_name.toUpperCase()}: ${val}`);
+      }
+      if (run.text_normalizer) info.push(run.text_normalizer);
+      if (run.num_samples) info.push(`${run.num_samples}条`);
+      if (info.length) parts.push(`[${info.join(" | ")}]`);
+      return parts.join("  ");
+    }
+
+    function renderStats(summary) {
+      const el = document.getElementById("statsStrip");
+      const m = (summary && summary.metrics) || {};
+      const metricName = (summary && summary.metric_name) || "";
+      if (!metricName && !Object.keys(m).length) {
+        el.innerHTML = "";
+        return;
+      }
+      const cards = [];
+      if (metricName && m[metricName] !== undefined) {
+        const val = metricName === "bleu"
+          ? Number(m[metricName]).toFixed(2)
+          : (Number(m[metricName]) * 100).toFixed(2) + "%";
+        cards.push([metricName.toUpperCase(), val]);
+      }
+      if (m.sub_rate !== undefined) cards.push(["SUB 替换", (m.sub_rate * 100).toFixed(2) + "%"]);
+      if (m.del_rate !== undefined) cards.push(["DEL 删除", (m.del_rate * 100).toFixed(2) + "%"]);
+      if (m.ins_rate !== undefined) cards.push(["INS 插入", (m.ins_rate * 100).toFixed(2) + "%"]);
+      if (summary.text_normalizer) cards.push(["Normalizer", summary.text_normalizer]);
+      if (summary.num_samples !== undefined) cards.push(["样本数", summary.num_samples]);
+      if (summary.effective_system_rtf !== undefined) {
+        cards.push(["有效 RTF", Number(summary.effective_system_rtf).toFixed(4)]);
+      }
+      el.innerHTML = cards.map(([k, v]) => `
+        <div class="stat-card">
+          <div class="k">${esc(k)}</div>
+          <div class="v">${esc(v)}</div>
+        </div>`).join("");
+    }
+
+    async function loadRuns(refresh = false) {
+      const resp = await fetch(`/api/runs${refresh ? "?refresh=1" : ""}`);
+      const data = await resp.json();
+      const runs = data.runs || [];
+      const select = document.getElementById("runSelect");
+
+      if (!runs.length) {
+        select.innerHTML = '<option value="">未发现任何评测结果目录 (eval_results.jsonl)</option>';
+        document.getElementById("summaryMeta").textContent = "目录为空";
+        document.getElementById("list").innerHTML = '<div class="empty">当前目录下未找到包含 eval_results.jsonl 的评测结果目录。</div>';
+        return;
+      }
+
+      const prevId = currentRunId;
+      select.innerHTML = runs.map(r => `<option value="${esc(r.id)}">${esc(formatRunOption(r))}</option>`).join("");
+      if (prevId && runs.some(r => r.id === prevId)) {
+        select.value = prevId;
+      } else {
+        select.value = runs[0].id;
+      }
+      currentRunId = select.value;
+      doSearch(1);
+    }
+
     function playItem(id, refText, predText) {
       currentPlayingId = id;
       const bar = document.getElementById("playerBar");
       const player = document.getElementById("audioPlayer");
-      const url = "/api/audio?id=" + encodeURIComponent(id);
-      document.getElementById("playerId").textContent = id;
+      const errEl = document.getElementById("playerErr");
+      errEl.style.display = "none";
+      errEl.textContent = "";
+
+      const url = `/api/audio?run=${encodeURIComponent(currentRunId)}&id=${encodeURIComponent(id)}`;
+      document.getElementById("playerId").textContent = `[${currentRunId}]  ${id}`;
       document.getElementById("playerRef").textContent = refText;
       document.getElementById("playerPred").textContent = predText;
       document.getElementById("playerDownload").href = url + "&download=1";
       bar.classList.add("active");
       player.src = url;
+      player.onerror = async () => {
+        try {
+          const r = await fetch(url);
+          if (!r.ok) {
+            const j = await r.json().catch(() => ({}));
+            errEl.textContent = "音频加载失败：" + (j.error || r.statusText);
+            errEl.style.display = "block";
+          }
+        } catch (e) {}
+      };
       player.play().catch(() => {});
       document.querySelectorAll(".item").forEach(el => {
         el.classList.toggle("playing", el.dataset.id === id);
@@ -517,21 +845,23 @@ HTML_PAGE = """<!DOCTYPE html>
     }
 
     async function doSearch(page = 1) {
+      if (!currentRunId) return;
       currentPage = page;
       const q = document.getElementById("searchInput").value;
       const sort = document.getElementById("sortSelect").value;
-      const resp = await fetch(`/api/records?q=${encodeURIComponent(q)}&sort=${encodeURIComponent(sort)}&page=${page}&page_size=30`);
+      const resp = await fetch(
+        `/api/records?run=${encodeURIComponent(currentRunId)}&q=${encodeURIComponent(q)}&sort=${encodeURIComponent(sort)}&page=${page}&page_size=30`
+      );
       const data = await resp.json();
-      totalPages = data.total_pages;
+      if (data.error) {
+        document.getElementById("list").innerHTML = `<div class="empty">${esc(data.error)}</div>`;
+        return;
+      }
 
-      const s = data.summary || {};
-      const m = s.metrics || {};
-      const primaryKey = s.metric_name || "score";
-      const primaryVal = m[primaryKey] !== undefined ? (m[primaryKey] * 100).toFixed(2) + "%" : "-";
-      document.getElementById("summaryMeta").textContent =
-        `${data.results_path} | 指标: ${primaryKey.toUpperCase()} = ${primaryVal} | Normalizer: ${s.text_normalizer || "-"}`;
-      document.getElementById("countMeta").textContent =
-        `匹配 ${data.total} / 共 ${data.total_all} 条`;
+      totalPages = data.total_pages;
+      document.getElementById("summaryMeta").textContent = `当前文件: ${data.results_path}`;
+      document.getElementById("countMeta").textContent = `匹配 ${data.total} / 共 ${data.total_all} 条`;
+      renderStats(data.summary);
 
       const listEl = document.getElementById("list");
       if (!data.items.length) {
@@ -541,7 +871,7 @@ HTML_PAGE = """<!DOCTYPE html>
           const score = Number(item.sample_score || 0);
           const dur = Number(item.duration || 0).toFixed(2);
           const isPlaying = item.id === currentPlayingId ? " playing" : "";
-          const audioUrl = "/api/audio?id=" + encodeURIComponent(item.id);
+          const audioUrl = `/api/audio?run=${encodeURIComponent(currentRunId)}&id=${encodeURIComponent(item.id)}`;
           return `
             <div class="item${isPlaying}" data-id="${esc(item.id)}">
               <div class="item-top">
@@ -575,19 +905,24 @@ HTML_PAGE = """<!DOCTYPE html>
       }
     }
 
+    document.getElementById("runSelect").addEventListener("change", e => {
+      currentRunId = e.target.value;
+      closePlayer();
+      doSearch(1);
+    });
     document.getElementById("searchInput").addEventListener("keydown", e => {
       if (e.key === "Enter") doSearch(1);
     });
     document.getElementById("sortSelect").addEventListener("change", () => doSearch(1));
 
-    doSearch(1);
+    loadRuns(false);
   </script>
 </body>
 </html>
 """
 
 
-def make_handler(store: EvalAudioStore):
+def make_handler(manager: EvalRunManager):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:
             return  # Keep terminal clean
@@ -613,31 +948,43 @@ def make_handler(store: EvalAudioStore):
 
             qs = urllib.parse.parse_qs(parsed.query)
 
+            if parsed.path == "/api/runs":
+                refresh = qs.get("refresh", ["0"])[0] == "1"
+                runs = manager.refresh_runs() if refresh else manager.list_runs()
+                self._send_json({"runs": runs})
+                return
+
             if parsed.path == "/api/records":
+                run_id = qs.get("run", [""])[0] or None
                 q = qs.get("q", [""])[0]
                 sort_by = qs.get("sort", ["score_desc"])[0]
                 page = int(qs.get("page", ["1"])[0])
                 page_size = int(qs.get("page_size", ["30"])[0])
                 min_score_raw = qs.get("min_score", [None])[0]
                 min_score = float(min_score_raw) if min_score_raw not in (None, "") else None
-                res = store.search(
-                    query=q,
-                    sort_by=sort_by,
-                    min_score=min_score,
-                    page=page,
-                    page_size=page_size,
-                )
-                self._send_json(res)
+                try:
+                    res = manager.search(
+                        run_id=run_id,
+                        query=q,
+                        sort_by=sort_by,
+                        min_score=min_score,
+                        page=page,
+                        page_size=page_size,
+                    )
+                    self._send_json(res)
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, status=HTTPStatus.NOT_FOUND)
                 return
 
             if parsed.path == "/api/audio":
+                run_id = qs.get("run", [""])[0] or None
                 sample_id = qs.get("id", [""])[0]
                 download = qs.get("download", ["0"])[0] == "1"
                 if not sample_id:
                     self._send_json({"error": "Missing 'id' query parameter."}, status=HTTPStatus.BAD_REQUEST)
                     return
                 try:
-                    data, mime, fname = store.get_audio_bytes(sample_id)
+                    data, mime, fname = manager.get_audio_bytes(sample_id, run_id=run_id)
                 except FileNotFoundError as exc:
                     self._send_json({"error": str(exc)}, status=HTTPStatus.NOT_FOUND)
                     return
@@ -685,92 +1032,105 @@ def make_handler(store: EvalAudioStore):
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Interactive Web UI to search and listen to eval audio.")
+    parser = argparse.ArgumentParser(
+        description="Interactive Web UI to browse multiple eval output directories and listen to audio."
+    )
+    parser.add_argument(
+        "--outputs_dir",
+        type=str,
+        default=None,
+        help="Root directory containing one or more eval output subdirectories (e.g. outputs/).",
+    )
     parser.add_argument(
         "--eval_results",
         type=str,
-        required=True,
-        help="Path to eval_results.jsonl (or badcases.jsonl) produced by scripts/eval.py.",
+        default=None,
+        help="Path to a single eval_results.jsonl (or a directory, treated same as --outputs_dir).",
     )
     parser.add_argument(
         "--data_cfg",
-        type=str,
-        default=None,
-        help="Optional eval data YAML (same as scripts/eval.py --data_cfg, e.g. configs/eval/zh_aishell.yaml).",
+        nargs="+",
+        default=[],
+        help="Optional eval data YAML(s) (e.g. configs/eval/zh_aishell.yaml configs/eval/en_librispeech.yaml).",
     )
     parser.add_argument(
         "--eval_data",
-        type=str,
-        default=None,
-        help="Optional path/repo ID for HF/Kaldi dataset when --data_cfg is not provided.",
+        nargs="+",
+        default=[],
+        help=(
+            "Optional dataset path(s) for audio lookup. Supports PATH or PATH:SUBSET:SPLIT, "
+            "e.g. --eval_data /lizhou/data/AISHELL-1 /lizhou/data/librispeech_asr:clean:test"
+        ),
     )
     parser.add_argument("--eval_format", type=str, default=None, help="huggingface | kaldi | jsonl")
-    parser.add_argument("--eval_subset", type=str, default=None, help="HF dataset subset/config name.")
-    parser.add_argument("--eval_split", type=str, default="test", help="HF dataset split name.")
+    parser.add_argument("--eval_subset", type=str, default=None, help="Default HF dataset subset/config name.")
+    parser.add_argument("--eval_split", type=str, default="test", help="Default HF dataset split name.")
     parser.add_argument("--field_map", nargs="*", default=[], help="e.g. --field_map id=WavPath audio=audio")
     parser.add_argument("--audio_root", type=str, default="", help="Optional root for relative audio file paths.")
-    parser.add_argument("--override", nargs="*", default=[], help="Dot-notation config overrides.")
+    parser.add_argument("--override", nargs="*", default=[], help="Dot-notation config overrides for --data_cfg.")
     parser.add_argument("--host", type=str, default="0.0.0.0", help="Bind host (default 0.0.0.0).")
     parser.add_argument("--port", type=int, default=7860, help="HTTP port (default 7860).")
     return parser.parse_args()
 
 
-class _FastExitHTTPServer(ThreadingHTTPServer):
-    daemon_threads = True
-    allow_reuse_address = True
-
-
 def main() -> None:
     args = parse_args()
-    ds_spec: Optional[Dict[str, Any]] = None
 
-    if args.data_cfg:
-        cfg = load_config(data_cfg=args.data_cfg, overrides=args.override)
+    outputs_dir: Optional[Path] = Path(args.outputs_dir) if args.outputs_dir else None
+    eval_results_path: Optional[Path] = None
+
+    if args.eval_results:
+        p = Path(args.eval_results)
+        if p.is_dir():
+            outputs_dir = p
+        else:
+            eval_results_path = p
+
+    if outputs_dir is None and eval_results_path is None:
+        default_dir = Path("outputs")
+        if default_dir.is_dir():
+            outputs_dir = default_dir
+        else:
+            raise ValueError("Please provide --outputs_dir <dir> or --eval_results <file>.")
+
+    ds_specs: List[Dict[str, Any]] = []
+    for cfg_path in args.data_cfg:
+        cfg = load_config(data_cfg=cfg_path, overrides=args.override)
         raw_spec = cfg.get("data", {}).get("eval") or cfg.get("data", {}).get("val")
         if raw_spec is not None:
-            ds_spec = dict(raw_spec)
-    elif args.eval_data:
-        fmt = args.eval_format
-        p = Path(args.eval_data)
-        if fmt is None:
-            fmt = "kaldi" if (p.is_dir() and (p / "wav.scp").is_file()) else "huggingface"
-        ds_spec = {"name": fmt}
-        if fmt == "kaldi":
-            ds_spec["data_dir"] = args.eval_data
-        else:
-            ds_spec["path"] = args.eval_data
-            if args.eval_subset:
-                ds_spec["subset"] = args.eval_subset
-            ds_spec["split"] = args.eval_split
-        fmap = _parse_field_map(args.field_map)
-        if fmap:
-            ds_spec["field_map"] = fmap
+            ds_specs.append(dict(raw_spec))
 
-    store = EvalAudioStore(
-        eval_results_path=Path(args.eval_results),
-        ds_spec=ds_spec,
-        audio_root=args.audio_root,
+    fmap = _parse_field_map(args.field_map)
+    for raw_src in args.eval_data:
+        ds_specs.append(
+            _parse_eval_data_arg(
+                raw_src,
+                default_format=args.eval_format,
+                default_subset=args.eval_subset,
+                default_split=args.eval_split,
+                default_field_map=fmap or None,
+            )
+        )
+
+    audio_resolver = MultiAudioResolver(ds_specs=ds_specs, audio_root=args.audio_root)
+    manager = EvalRunManager(
+        outputs_dir=outputs_dir,
+        eval_results_path=eval_results_path,
+        audio_resolver=audio_resolver,
     )
 
-    server = _FastExitHTTPServer((args.host, args.port), make_handler(store))
-
-    def _handle_exit(signum: int, _frame: Any) -> None:
-        print("\nShutting down Audio Eval Listener.", flush=True)
-        try:
-            server.server_close()
-        finally:
-            os._exit(0)
-
-    signal.signal(signal.SIGINT, _handle_exit)
-    signal.signal(signal.SIGTERM, _handle_exit)
-
+    server = ThreadingHTTPServer((args.host, args.port), make_handler(manager))
     print("=" * 72)
-    print(f"Audio Eval Listener running at: http://127.0.0.1:{args.port}")
+    print(f"Audio Eval Browser running at: http://127.0.0.1:{args.port}")
     print(f"If on remote Linux server, forward port locally via:")
     print(f"  ssh -L {args.port}:127.0.0.1:{args.port} <user>@<server_ip>")
     print("Press Ctrl+C to stop.")
-    print("=" * 72, flush=True)
-    server.serve_forever()
+    print("=" * 72)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nShutting down Audio Eval Browser.")
+        server.server_close()
 
 
 if __name__ == "__main__":
