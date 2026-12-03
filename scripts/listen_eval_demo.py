@@ -36,7 +36,9 @@ import argparse
 import io
 import json
 import mimetypes
+import os
 import re
+import signal
 import sys
 import urllib.parse
 from collections.abc import Mapping
@@ -713,6 +715,11 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+class _FastExitHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
 def main() -> None:
     args = parse_args()
     ds_spec: Optional[Dict[str, Any]] = None
@@ -745,18 +752,25 @@ def main() -> None:
         audio_root=args.audio_root,
     )
 
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(store))
+    server = _FastExitHTTPServer((args.host, args.port), make_handler(store))
+
+    def _handle_exit(signum: int, _frame: Any) -> None:
+        print("\nShutting down Audio Eval Listener.", flush=True)
+        try:
+            server.server_close()
+        finally:
+            os._exit(0)
+
+    signal.signal(signal.SIGINT, _handle_exit)
+    signal.signal(signal.SIGTERM, _handle_exit)
+
     print("=" * 72)
     print(f"Audio Eval Listener running at: http://127.0.0.1:{args.port}")
     print(f"If on remote Linux server, forward port locally via:")
     print(f"  ssh -L {args.port}:127.0.0.1:{args.port} <user>@<server_ip>")
     print("Press Ctrl+C to stop.")
-    print("=" * 72)
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        print("\nShutting down Audio Eval Listener.")
-        server.server_close()
+    print("=" * 72, flush=True)
+    server.serve_forever()
 
 
 if __name__ == "__main__":
