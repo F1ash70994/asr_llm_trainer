@@ -92,6 +92,7 @@ evaluation:
   temperature: 1.0
   top_p: 1.0
   repetition_penalty: 1.0
+  no_repeat_ngram_size: 0                 # Set 4~6 to block autoregressive repetition loops
   metric: "wer"
   text_normalizer: "default"              # default | whisper_en | whisper_zh | auto | none
   output_dir: "outputs/eval"

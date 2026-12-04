@@ -102,6 +102,18 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max_new_tokens", type=int, default=256)
     parser.add_argument("--num_beams", type=int, default=1)
     parser.add_argument("--do_sample", action="store_true")
+    parser.add_argument(
+        "--repetition_penalty",
+        type=float,
+        default=None,
+        help="Optional repetition penalty > 1.0 (e.g. 1.05~1.15); defaults to evaluation.repetition_penalty.",
+    )
+    parser.add_argument(
+        "--no_repeat_ngram_size",
+        type=int,
+        default=None,
+        help="Optional n-gram size to block repetition loops (e.g. 4 or 6); defaults to evaluation.no_repeat_ngram_size.",
+    )
     parser.add_argument("--num_badcases", type=int, default=100)
     parser.add_argument(
         "--enable_thinking",
@@ -192,6 +204,25 @@ def main() -> None:
             default_prompt=fallback_prompt,
         )
 
+        repetition_penalty = float(
+            args.repetition_penalty
+            if args.repetition_penalty is not None
+            else eval_cfg.get("repetition_penalty", 1.0)
+        )
+        no_repeat_ngram_size = int(
+            args.no_repeat_ngram_size
+            if args.no_repeat_ngram_size is not None
+            else eval_cfg.get("no_repeat_ngram_size", 0)
+        )
+        generation_kwargs = {
+            "max_new_tokens": args.max_new_tokens,
+            "num_beams": args.num_beams,
+            "do_sample": args.do_sample,
+            "repetition_penalty": repetition_penalty,
+        }
+        if no_repeat_ngram_size > 0:
+            generation_kwargs["no_repeat_ngram_size"] = no_repeat_ngram_size
+
         tb_logger = TensorBoardLogger(log_dir=args.tb_dir) if args.tb_dir else None
         evaluator = DistributedEvaluator(
             predictor=predictor,
@@ -201,11 +232,7 @@ def main() -> None:
             output_dir=args.output_dir,
             batch_size=args.batch_size,
             num_workers=args.num_workers,
-            generation_kwargs={
-                "max_new_tokens": args.max_new_tokens,
-                "num_beams": args.num_beams,
-                "do_sample": args.do_sample,
-            },
+            generation_kwargs=generation_kwargs,
             num_badcases=args.num_badcases,
             tb_logger=tb_logger,
             global_step=args.step,
