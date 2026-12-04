@@ -91,8 +91,40 @@ class ParallelEngine:
     def is_deepspeed(self) -> bool:
         return self.ds_engine is not None
 
+    @staticmethod
+    def _upcast_trainable_params_to_fp32(model: AudioLLM) -> int:
+        """Promote trainable bf16/fp16 parameters to fp32 master weights for AMP AdamW updates.
+
+        PyTorch AdamW updates parameters in their own dtype. When pretrained weights are loaded
+        in bfloat16 (only 7 mantissa bits), small learning rates (< ~5e-5) round to zero in bf16
+        and stall convergence. Keeping trainable params in fp32 while running forward/backward
+        under ``torch.amp.autocast(dtype=bfloat16)`` preserves TensorCore speed with exact updates.
+        """
+        upcast_count = 0
+        for param in model.parameters():
+            if param.requires_grad and param.is_floating_point() and param.dtype != torch.float32:
+                param.data = param.data.float()
+                upcast_count += 1
+        for mod in model.modules():
+            if isinstance(mod, (nn.BatchNorm1d, nn.BatchNorm2d, nn.BatchNorm3d)):
+                if any(p.requires_grad for p in mod.parameters(recurse=False)):
+                    mod.float()
+        return upcast_count
+
     def _setup_ddp_or_single(self, total_steps: int) -> None:
         self._raw_model.to(self.device)
+        if (
+            self.device.type == "cuda"
+            and self.precision in {"bf16", "fp16"}
+            and bool(self.train_cfg.get("fp32_master_weights", True))
+        ):
+            n_upcast = self._upcast_trainable_params_to_fp32(self._raw_model)
+            if n_upcast > 0:
+                logger.info(
+                    "Upcast %d trainable parameter tensors to float32 master weights for %s AMP training.",
+                    n_upcast,
+                    self.precision,
+                )
         self.optimizer = build_optimizer(self._raw_model, self.train_cfg)
         self.scheduler = build_scheduler(self.optimizer, self.train_cfg, total_steps)
 
