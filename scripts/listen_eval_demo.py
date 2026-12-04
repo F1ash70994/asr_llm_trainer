@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Lightweight Web UI to browse multiple eval output directories, search by ID, and play audio.
+r"""Lightweight Web UI to browse multiple eval output directories, search by ID, and play audio.
 
 Supports:
   - Scanning a parent outputs directory (``--outputs_dir outputs/``) with a dropdown switcher + live refresh
@@ -660,7 +660,7 @@ class EvalRunManager:
         return self.audio_resolver.get_audio_bytes(sample_id, audio_path_hint=audio_path_hint)
 
 
-HTML_PAGE = """<!DOCTYPE html>
+HTML_PAGE = r"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
