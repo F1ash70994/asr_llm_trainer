@@ -32,12 +32,15 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import gzip
 import io
 import json
 import mimetypes
 import re
 import sys
+import threading
 import urllib.parse
+from collections import OrderedDict
 from collections.abc import Mapping
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -130,6 +133,14 @@ class _HFSourceIndex:
         self.ds = ds
         self.label = label
         self.audio_col = audio_col
+        col_names = list(getattr(ds, "column_names", []) or [])
+        if hasattr(ds, "select_columns") and audio_col in col_names and len(col_names) > 1:
+            try:
+                self.audio_ds = ds.select_columns([audio_col])
+            except Exception:
+                self.audio_ds = ds
+        else:
+            self.audio_ds = ds
         self.id_to_idx: Dict[str, int] = {}
         self.stem_to_idx: Dict[str, int] = {}
 
@@ -168,10 +179,17 @@ class MultiAudioResolver:
         *,
         ds_specs: Sequence[Mapping[str, Any]] = (),
         audio_root: str = "",
+        cache_max_entries: int = 128,
+        cache_max_bytes: int = 64 * 1024 * 1024,
     ) -> None:
         self.audio_root = Path(audio_root) if audio_root else None
         self._hf_sources: List[_HFSourceIndex] = []
         self._kaldi_wav_map: Dict[str, str] = {}
+        self._cache_lock = threading.Lock()
+        self._audio_cache: "OrderedDict[Tuple[str, str], Tuple[bytes, str, str]]" = OrderedDict()
+        self._audio_cache_bytes = 0
+        self._cache_max_entries = max(0, int(cache_max_entries))
+        self._cache_max_bytes = max(0, int(cache_max_bytes))
 
         for spec in ds_specs:
             self._register_source(spec)
@@ -282,6 +300,34 @@ class MultiAudioResolver:
                 return candidate
         return None
 
+    def _cache_get(self, key: Tuple[str, str]) -> Optional[Tuple[bytes, str, str]]:
+        if self._cache_max_entries <= 0:
+            return None
+        with self._cache_lock:
+            hit = self._audio_cache.get(key)
+            if hit is not None:
+                self._audio_cache.move_to_end(key)
+            return hit
+
+    def _cache_put(self, key: Tuple[str, str], val: Tuple[bytes, str, str]) -> None:
+        if self._cache_max_entries <= 0 or self._cache_max_bytes <= 0:
+            return
+        size = len(val[0])
+        if size > self._cache_max_bytes:
+            return
+        with self._cache_lock:
+            old = self._audio_cache.pop(key, None)
+            if old is not None:
+                self._audio_cache_bytes -= len(old[0])
+            self._audio_cache[key] = val
+            self._audio_cache_bytes += size
+            while (
+                len(self._audio_cache) > self._cache_max_entries
+                or self._audio_cache_bytes > self._cache_max_bytes
+            ):
+                _, evicted = self._audio_cache.popitem(last=False)
+                self._audio_cache_bytes -= len(evicted[0])
+
     def get_audio_bytes(
         self,
         sample_id: str,
@@ -289,6 +335,21 @@ class MultiAudioResolver:
         audio_path_hint: Optional[str] = None,
     ) -> Tuple[bytes, str, str]:
         """Return ``(raw_bytes, mime_type, download_filename)`` for ``sample_id``."""
+        cache_key = (sample_id, audio_path_hint or "")
+        cached = self._cache_get(cache_key)
+        if cached is not None:
+            return cached
+
+        result = self._load_audio_bytes(sample_id, audio_path_hint=audio_path_hint)
+        self._cache_put(cache_key, result)
+        return result
+
+    def _load_audio_bytes(
+        self,
+        sample_id: str,
+        *,
+        audio_path_hint: Optional[str] = None,
+    ) -> Tuple[bytes, str, str]:
         # 1. Direct local file path from eval_results.jsonl
         local_file = self._resolve_local_file(audio_path_hint)
         if local_file is not None:
@@ -316,7 +377,7 @@ class MultiAudioResolver:
             if idx is None:
                 continue
 
-            row = src.ds[idx]
+            row = src.audio_ds[idx]
             audio_val = row.get(src.audio_col)
             if isinstance(audio_val, Mapping):
                 raw_bytes = audio_val.get("bytes")
@@ -370,11 +431,14 @@ class EvalRunManager:
         self.outputs_dir = outputs_dir
         self.single_results_path = eval_results_path
         self.audio_resolver = audio_resolver
+        self._lock = threading.Lock()
 
         # run_id -> {"id", "name", "results_path", "summary_path", "summary", "mtime"}
         self._runs: Dict[str, Dict[str, Any]] = {}
         # run_id -> (mtime, records_list, records_by_id)
         self._cache: Dict[str, Tuple[float, List[Dict[str, Any]], Dict[str, Dict[str, Any]]]] = {}
+        # (run_id, mtime, sort_by) -> pre-sorted records_list
+        self._sorted_cache: Dict[Tuple[str, float, str], List[Dict[str, Any]]] = {}
         self.refresh_runs()
 
     @staticmethod
@@ -432,11 +496,15 @@ class EvalRunManager:
 
         # Sort newest modified first so latest experiment appears at top of dropdown
         ordered = sorted(discovered.values(), key=lambda x: (-x["mtime"], x["name"]))
-        self._runs = {item["id"]: item for item in ordered}
-        # Drop stale cache entries for deleted runs
-        for stale_id in list(self._cache.keys()):
-            if stale_id not in self._runs:
-                self._cache.pop(stale_id, None)
+        with self._lock:
+            self._runs = {item["id"]: item for item in ordered}
+            # Drop stale cache entries for deleted runs
+            for stale_id in list(self._cache.keys()):
+                if stale_id not in self._runs:
+                    self._cache.pop(stale_id, None)
+            for stale_key in list(self._sorted_cache.keys()):
+                if stale_key[0] not in self._runs:
+                    self._sorted_cache.pop(stale_key, None)
         print(f"[AudioDemo] Discovered {len(self._runs)} evaluation run(s).")
         return self.list_runs()
 
@@ -486,9 +554,10 @@ class EvalRunManager:
         path: Path = meta["results_path"]
         cur_mtime = path.stat().st_mtime
 
-        cached = self._cache.get(target_id)
-        if cached is not None and cached[0] == cur_mtime:
-            return meta, cached[1], cached[2]
+        with self._lock:
+            cached = self._cache.get(target_id)
+            if cached is not None and cached[0] == cur_mtime:
+                return meta, cached[1], cached[2]
 
         records: List[Dict[str, Any]] = []
         with path.open("r", encoding="utf-8") as f:
@@ -505,10 +574,27 @@ class EvalRunManager:
                 records.append(obj)
         by_id = {str(r["id"]): r for r in records}
         # Refresh summary too in case run finished updating
-        meta["summary"] = self._read_summary(meta["summary_path"])
-        meta["mtime"] = cur_mtime
-        self._cache[target_id] = (cur_mtime, records, by_id)
+        summary = self._read_summary(meta["summary_path"])
+        with self._lock:
+            meta["summary"] = summary
+            meta["mtime"] = cur_mtime
+            self._cache[target_id] = (cur_mtime, records, by_id)
+            for k in list(self._sorted_cache.keys()):
+                if k[0] == target_id and k[1] != cur_mtime:
+                    self._sorted_cache.pop(k, None)
         return meta, records, by_id
+
+    @staticmethod
+    def _sort_records(records: List[Dict[str, Any]], sort_by: str) -> List[Dict[str, Any]]:
+        if sort_by == "score_desc":
+            return sorted(records, key=lambda r: float(r.get("sample_score", 0.0)), reverse=True)
+        if sort_by == "score_asc":
+            return sorted(records, key=lambda r: float(r.get("sample_score", 0.0)))
+        if sort_by == "dur_desc":
+            return sorted(records, key=lambda r: float(r.get("duration", 0.0)), reverse=True)
+        if sort_by == "id_asc":
+            return sorted(records, key=lambda r: str(r["id"]))
+        return records
 
     def search(
         self,
@@ -522,26 +608,27 @@ class EvalRunManager:
     ) -> Dict[str, Any]:
         meta, records, _ = self._get_run_records(run_id)
         q = query.strip().lower()
-        filtered = records
-        if q:
-            filtered = [
-                r
-                for r in filtered
-                if q in str(r["id"]).lower()
-                or q in str(r.get("reference", "")).lower()
-                or q in str(r.get("prediction", "")).lower()
-            ]
-        if min_score is not None:
-            filtered = [r for r in filtered if float(r.get("sample_score", 0.0)) >= min_score]
-
-        if sort_by == "score_desc":
-            filtered = sorted(filtered, key=lambda r: float(r.get("sample_score", 0.0)), reverse=True)
-        elif sort_by == "score_asc":
-            filtered = sorted(filtered, key=lambda r: float(r.get("sample_score", 0.0)))
-        elif sort_by == "dur_desc":
-            filtered = sorted(filtered, key=lambda r: float(r.get("duration", 0.0)), reverse=True)
-        elif sort_by == "id_asc":
-            filtered = sorted(filtered, key=lambda r: str(r["id"]))
+        if not q and min_score is None:
+            sort_key = (meta["id"], float(meta["mtime"]), sort_by)
+            with self._lock:
+                filtered = self._sorted_cache.get(sort_key)
+            if filtered is None:
+                filtered = self._sort_records(records, sort_by)
+                with self._lock:
+                    self._sorted_cache[sort_key] = filtered
+        else:
+            filtered = records
+            if q:
+                filtered = [
+                    r
+                    for r in filtered
+                    if q in str(r["id"]).lower()
+                    or q in str(r.get("reference", "")).lower()
+                    or q in str(r.get("prediction", "")).lower()
+                ]
+            if min_score is not None:
+                filtered = [r for r in filtered if float(r.get("sample_score", 0.0)) >= min_score]
+            filtered = self._sort_records(filtered, sort_by)
 
         total = len(filtered)
         page_size = max(1, min(200, int(page_size)))
@@ -654,12 +741,38 @@ HTML_PAGE = """<!DOCTYPE html>
       box-shadow: 0 8px 24px rgba(0,0,0,0.45);
     }
     .player-bar.active { display: block; }
-    .player-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 8px; }
+    .player-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 8px; flex-wrap: wrap; }
+    .player-title { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-width: 0; }
+    .player-status {
+      display: none; align-items: center; gap: 6px; font-size: 12px; font-weight: 600;
+      padding: 3px 10px; border-radius: 999px; white-space: nowrap;
+    }
+    .player-status.visible { display: inline-flex; }
+    .player-status.loading { background: rgba(56,189,248,0.18); color: var(--accent); }
+    .player-status.ready { background: rgba(34,197,94,0.18); color: #4ade80; }
+    .player-status.error { background: rgba(239,68,68,0.18); color: #f87171; }
     .player-texts { font-size: 14px; line-height: 1.6; margin-bottom: 8px; }
     .player-texts .label { color: var(--muted); font-size: 12px; margin-right: 6px; }
     .player-err { color: #f87171; font-size: 12px; margin-top: 6px; display: none; }
     audio { width: 100%; height: 38px; }
-    .list { display: flex; flex-direction: column; gap: 10px; }
+    .spinner {
+      display: inline-block; width: 13px; height: 13px;
+      border: 2px solid rgba(56,189,248,0.28); border-top-color: var(--accent);
+      border-radius: 50%; animation: spin 0.75s linear infinite; vertical-align: middle;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    .loading-banner {
+      display: none; align-items: center; justify-content: center; gap: 10px;
+      background: rgba(56,189,248,0.1); border: 1px solid rgba(56,189,248,0.35);
+      color: var(--accent); border-radius: 10px; padding: 12px 16px;
+      margin-bottom: 12px; font-size: 14px; font-weight: 500;
+    }
+    .loading-banner.visible { display: flex; }
+    .list { display: flex; flex-direction: column; gap: 10px; transition: opacity 0.15s; }
+    .list.loading { opacity: 0.45; pointer-events: none; }
+    .play-btn { padding: 4px 10px; font-size: 12px; display: inline-flex; align-items: center; gap: 5px; }
+    .play-btn.loading { background: #1e3a5f; color: var(--accent); }
+    .play-btn.playing { background: rgba(34,197,94,0.22); color: #4ade80; }
     .item {
       background: var(--card); border: 1px solid var(--border); border-radius: 10px;
       padding: 12px 16px; transition: border-color 0.15s;
@@ -711,7 +824,7 @@ HTML_PAGE = """<!DOCTYPE html>
       </div>
       <select id="runSelect"></select>
       <span id="runFilterCount" class="run-count"></span>
-      <button class="secondary" onclick="loadRuns(true)">🔄 刷新目录</button>
+      <button id="refreshRunsBtn" class="secondary" onclick="loadRuns(true)">🔄 刷新目录</button>
     </div>
 
     <div id="statsStrip" class="stats-strip"></div>
@@ -730,7 +843,10 @@ HTML_PAGE = """<!DOCTYPE html>
 
     <div id="playerBar" class="player-bar">
       <div class="player-head">
-        <span class="id-text" id="playerId"></span>
+        <div class="player-title">
+          <span class="id-text" id="playerId"></span>
+          <span id="playerStatus" class="player-status"></span>
+        </div>
         <div style="display:flex; gap:8px; align-items:center;">
           <a id="playerDownload" class="dl" href="#" download>下载音频</a>
           <button class="secondary" style="padding:4px 10px; font-size:12px;" onclick="closePlayer()">关闭</button>
@@ -744,6 +860,10 @@ HTML_PAGE = """<!DOCTYPE html>
       <div id="playerErr" class="player-err"></div>
     </div>
 
+    <div id="listLoading" class="loading-banner">
+      <span class="spinner"></span>
+      <span id="listLoadingText">正在加载评测结果...</span>
+    </div>
     <div id="list" class="list"></div>
     <div id="pagination" class="pagination"></div>
   </div>
@@ -755,6 +875,10 @@ HTML_PAGE = """<!DOCTYPE html>
     let currentPage = 1;
     let totalPages = 1;
     let currentPlayingId = null;
+    let audioLoadState = "idle"; // "idle" | "loading" | "playing" | "ready" | "error"
+    let audioLoadStartMs = 0;
+    let activeSearchController = null;
+    let searchSeq = 0;
 
     function esc(str) {
       return String(str ?? "").replace(/[&<>"']/g, s => ({
@@ -904,15 +1028,117 @@ HTML_PAGE = """<!DOCTYPE html>
       }
     }
 
+    function setListLoading(isLoading, message = "正在加载评测结果...") {
+      const banner = document.getElementById("listLoading");
+      const textEl = document.getElementById("listLoadingText");
+      const listEl = document.getElementById("list");
+      if (textEl) textEl.textContent = message;
+      if (banner) banner.classList.toggle("visible", isLoading);
+      if (listEl) listEl.classList.toggle("loading", isLoading);
+    }
+
+    function setPlayerStatus(state, text = "") {
+      audioLoadState = state;
+      const el = document.getElementById("playerStatus");
+      if (el) {
+        if (!text || state === "idle") {
+          el.className = "player-status";
+          el.innerHTML = "";
+        } else if (state === "loading") {
+          el.className = "player-status visible loading";
+          el.innerHTML = `<span class="spinner"></span><span>${esc(text)}</span>`;
+        } else if (state === "playing" || state === "ready") {
+          el.className = "player-status visible ready";
+          el.textContent = text;
+        } else {
+          el.className = "player-status visible error";
+          el.textContent = text;
+        }
+      }
+      syncPlayButtons();
+    }
+
+    function syncPlayButtons() {
+      document.querySelectorAll(".item").forEach(el => {
+        const isCurrent = el.dataset.id === currentPlayingId;
+        el.classList.toggle("playing", isCurrent);
+        const btn = el.querySelector(".play-btn");
+        if (!btn) return;
+        btn.classList.remove("loading", "playing");
+        if (isCurrent && audioLoadState === "loading") {
+          btn.classList.add("loading");
+          btn.innerHTML = '<span class="spinner"></span> 加载中...';
+        } else if (isCurrent && audioLoadState === "playing") {
+          btn.classList.add("playing");
+          btn.textContent = "🔊 播放中";
+        } else {
+          btn.textContent = "▶ 试听";
+        }
+      });
+    }
+
     async function loadRuns(refresh = false) {
-      const resp = await fetch(`/api/runs${refresh ? "?refresh=1" : ""}`);
-      const data = await resp.json();
-      allRuns = data.runs || [];
-      applyRunFilter(true);
+      const btn = document.getElementById("refreshRunsBtn");
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "⏳ 刷新中...";
+      }
+      setListLoading(true, refresh ? "正在刷新评测结果目录..." : "正在扫描评测结果目录...");
+      try {
+        const resp = await fetch(`/api/runs${refresh ? "?refresh=1" : ""}`);
+        const data = await resp.json();
+        allRuns = data.runs || [];
+        applyRunFilter(true);
+      } catch (err) {
+        setListLoading(false);
+        document.getElementById("summaryMeta").textContent = "加载评测目录失败";
+        document.getElementById("list").innerHTML = `<div class="empty">加载评测目录失败：${esc(err.message || err)}</div>`;
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = "🔄 刷新目录";
+        }
+      }
+    }
+
+    function bindAudioEvents() {
+      const player = document.getElementById("audioPlayer");
+      player.addEventListener("loadstart", () => {
+        if (!currentPlayingId) return;
+        setPlayerStatus("loading", "正在加载音频...");
+      });
+      player.addEventListener("waiting", () => {
+        if (!currentPlayingId) return;
+        setPlayerStatus("loading", "正在缓冲音频...");
+      });
+      player.addEventListener("canplay", () => {
+        if (!currentPlayingId) return;
+        const elapsed = audioLoadStartMs ? ((performance.now() - audioLoadStartMs) / 1000).toFixed(2) : null;
+        if (player.paused) {
+          setPlayerStatus("ready", elapsed ? `已就绪 (${elapsed}s)` : "已就绪");
+        } else {
+          setPlayerStatus("playing", elapsed ? `播放中 (${elapsed}s)` : "播放中");
+        }
+      });
+      player.addEventListener("playing", () => {
+        if (!currentPlayingId) return;
+        const elapsed = audioLoadStartMs ? ((performance.now() - audioLoadStartMs) / 1000).toFixed(2) : null;
+        audioLoadStartMs = 0;
+        setPlayerStatus("playing", elapsed ? `播放中 (${elapsed}s)` : "播放中");
+      });
+      player.addEventListener("pause", () => {
+        if (!currentPlayingId || audioLoadState === "loading" || audioLoadState === "error") return;
+        setPlayerStatus("ready", "已暂停");
+      });
+      player.addEventListener("ended", () => {
+        if (!currentPlayingId) return;
+        setPlayerStatus("ready", "播放完成");
+      });
     }
 
     function playItem(id, refText, predText) {
       currentPlayingId = id;
+      audioLoadStartMs = performance.now();
       const bar = document.getElementById("playerBar");
       const player = document.getElementById("audioPlayer");
       const errEl = document.getElementById("playerErr");
@@ -925,8 +1151,11 @@ HTML_PAGE = """<!DOCTYPE html>
       document.getElementById("playerPred").textContent = predText;
       document.getElementById("playerDownload").href = url + "&download=1";
       bar.classList.add("active");
-      player.src = url;
+      setPlayerStatus("loading", "正在加载音频...");
+
       player.onerror = async () => {
+        if (currentPlayingId !== id) return;
+        setPlayerStatus("error", "加载失败");
         try {
           const r = await fetch(url);
           if (!r.ok) {
@@ -936,17 +1165,20 @@ HTML_PAGE = """<!DOCTYPE html>
           }
         } catch (e) {}
       };
+      player.src = url;
+      player.load();
       player.play().catch(() => {});
-      document.querySelectorAll(".item").forEach(el => {
-        el.classList.toggle("playing", el.dataset.id === id);
-      });
     }
 
     function closePlayer() {
       const player = document.getElementById("audioPlayer");
       player.pause();
+      player.removeAttribute("src");
+      player.load();
       document.getElementById("playerBar").classList.remove("active");
       currentPlayingId = null;
+      audioLoadStartMs = 0;
+      setPlayerStatus("idle", "");
     }
 
     function resetSearch() {
@@ -956,14 +1188,42 @@ HTML_PAGE = """<!DOCTYPE html>
     }
 
     async function doSearch(page = 1) {
-      if (!currentRunId) return;
+      if (!currentRunId) {
+        setListLoading(false);
+        return;
+      }
+      if (activeSearchController) {
+        activeSearchController.abort();
+      }
+      const controller = new AbortController();
+      activeSearchController = controller;
+      const seq = ++searchSeq;
+
       currentPage = page;
       const q = document.getElementById("searchInput").value;
       const sort = document.getElementById("sortSelect").value;
-      const resp = await fetch(
-        `/api/records?run=${encodeURIComponent(currentRunId)}&q=${encodeURIComponent(q)}&sort=${encodeURIComponent(sort)}&page=${page}&page_size=30`
-      );
-      const data = await resp.json();
+      setListLoading(true, `正在加载 [${currentRunId}] 的评测结果...`);
+      document.getElementById("summaryMeta").textContent = `正在加载目录: ${currentRunId} ...`;
+
+      let data;
+      try {
+        const resp = await fetch(
+          `/api/records?run=${encodeURIComponent(currentRunId)}&q=${encodeURIComponent(q)}&sort=${encodeURIComponent(sort)}&page=${page}&page_size=30`,
+          { signal: controller.signal }
+        );
+        data = await resp.json();
+      } catch (err) {
+        if (err && err.name === "AbortError") return;
+        if (seq === searchSeq) {
+          setListLoading(false);
+          document.getElementById("summaryMeta").textContent = `加载失败: ${currentRunId}`;
+          document.getElementById("list").innerHTML = `<div class="empty">加载失败：${esc(err.message || err)}</div>`;
+        }
+        return;
+      }
+      if (seq !== searchSeq) return;
+      setListLoading(false);
+
       if (data.error) {
         document.getElementById("list").innerHTML = `<div class="empty">${esc(data.error)}</div>`;
         return;
@@ -990,7 +1250,7 @@ HTML_PAGE = """<!DOCTYPE html>
                 <div class="badges">
                   <span class="badge ${scoreClass(score)}">Score ${(score * 100).toFixed(1)}%</span>
                   <span class="badge dur">${dur}s</span>
-                  <button style="padding:4px 10px; font-size:12px;"
+                  <button class="play-btn"
                     onclick='playItem(${JSON.stringify(item.id)}, ${JSON.stringify(item.reference || "")}, ${JSON.stringify(item.prediction || "")})'>
                     ▶ 试听
                   </button>
@@ -1001,6 +1261,7 @@ HTML_PAGE = """<!DOCTYPE html>
               <div class="text-row"><span class="tag">PRD</span><span class="pred-val">${esc(item.prediction)}</span></div>
             </div>`;
         }).join("");
+        syncPlayButtons();
       }
 
       document.getElementById("pagination").innerHTML = `
@@ -1050,6 +1311,7 @@ HTML_PAGE = """<!DOCTYPE html>
     });
     document.getElementById("sortSelect").addEventListener("change", () => doSearch(1));
 
+    bindAudioEvents();
     loadRuns(false);
   </script>
 </body>
@@ -1059,26 +1321,65 @@ HTML_PAGE = """<!DOCTYPE html>
 
 def make_handler(manager: EvalRunManager):
     class Handler(BaseHTTPRequestHandler):
+        # HTTP/1.1 enables persistent Keep-Alive connections, avoiding repeated
+        # SSH tunnel channel setups on every API call and audio Range request.
+        protocol_version = "HTTP/1.1"
+
         def log_message(self, fmt: str, *args: Any) -> None:
             return  # Keep terminal clean
 
-        def _send_json(self, payload: Any, status: int = HTTPStatus.OK) -> None:
-            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        def _write_body(self, body: bytes) -> None:
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+        def _send_bytes(
+            self,
+            body: bytes,
+            *,
+            content_type: str,
+            status: int = HTTPStatus.OK,
+            compress: bool = False,
+            extra_headers: Optional[Sequence[Tuple[str, str]]] = None,
+        ) -> None:
+            use_gzip = (
+                compress
+                and len(body) >= 1024
+                and "gzip" in self.headers.get("Accept-Encoding", "").lower()
+            )
+            if use_gzip:
+                body = gzip.compress(body, compresslevel=5)
+
             self.send_response(status)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Type", content_type)
+            if use_gzip:
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Vary", "Accept-Encoding")
+            if extra_headers:
+                for k, v in extra_headers:
+                    self.send_header(k, v)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(body)
+            self._write_body(body)
+
+        def _send_json(self, payload: Any, status: int = HTTPStatus.OK) -> None:
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self._send_bytes(
+                body,
+                content_type="application/json; charset=utf-8",
+                status=status,
+                compress=True,
+            )
 
         def do_GET(self) -> None:
             parsed = urllib.parse.urlsplit(self.path)
             if parsed.path in {"/", "/index.html"}:
-                body = HTML_PAGE.encode("utf-8")
-                self.send_response(HTTPStatus.OK)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                self._send_bytes(
+                    HTML_PAGE.encode("utf-8"),
+                    content_type="text/html; charset=utf-8",
+                    compress=True,
+                )
                 return
 
             qs = urllib.parse.parse_qs(parsed.query)
@@ -1131,6 +1432,7 @@ def make_handler(manager: EvalRunManager):
                     return
 
                 total = len(data)
+                cache_header = ("Cache-Control", "private, max-age=3600")
                 range_header = self.headers.get("Range")
                 if range_header and range_header.startswith("bytes=") and not download:
                     range_spec = range_header[len("bytes=") :].split(",")[0].strip()
@@ -1141,27 +1443,32 @@ def make_handler(manager: EvalRunManager):
                     if start > end or start >= total:
                         self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
                         self.send_header("Content-Range", f"bytes */{total}")
+                        self.send_header("Content-Length", "0")
                         self.end_headers()
                         return
                     chunk = data[start : end + 1]
-                    self.send_response(HTTPStatus.PARTIAL_CONTENT)
-                    self.send_header("Content-Type", mime)
-                    self.send_header("Accept-Ranges", "bytes")
-                    self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
-                    self.send_header("Content-Length", str(len(chunk)))
-                    self.end_headers()
-                    self.wfile.write(chunk)
+                    self._send_bytes(
+                        chunk,
+                        content_type=mime,
+                        status=HTTPStatus.PARTIAL_CONTENT,
+                        extra_headers=[
+                            ("Accept-Ranges", "bytes"),
+                            ("Content-Range", f"bytes {start}-{end}/{total}"),
+                            cache_header,
+                        ],
+                    )
                     return
 
-                self.send_response(HTTPStatus.OK)
-                self.send_header("Content-Type", mime)
-                self.send_header("Accept-Ranges", "bytes")
-                self.send_header("Content-Length", str(total))
+                headers: List[Tuple[str, str]] = [("Accept-Ranges", "bytes"), cache_header]
                 if download:
                     safe_name = urllib.parse.quote(fname)
-                    self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{safe_name}")
-                self.end_headers()
-                self.wfile.write(data)
+                    headers.append(("Content-Disposition", f"attachment; filename*=UTF-8''{safe_name}"))
+                self._send_bytes(
+                    data,
+                    content_type=mime,
+                    status=HTTPStatus.OK,
+                    extra_headers=headers,
+                )
                 return
 
             self._send_json({"error": "Not Found"}, status=HTTPStatus.NOT_FOUND)
