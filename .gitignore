@@ -19,6 +19,8 @@ env/
 /runs/
 /checkpoints/
 /outputs/
+/logs/
+*.out
 /pretrained/
 /data/
 /assets/*.wav

@@ -440,26 +440,40 @@ class EvalRunManager:
         print(f"[AudioDemo] Discovered {len(self._runs)} evaluation run(s).")
         return self.list_runs()
 
-    def list_runs(self) -> List[Dict[str, Any]]:
+    def list_runs(self, query: str = "") -> List[Dict[str, Any]]:
+        tokens = [tok for tok in query.strip().lower().split() if tok]
         out: List[Dict[str, Any]] = []
         for r in self._runs.values():
             summary = r["summary"]
             metrics = summary.get("metrics") or {}
             metric_name = str(summary.get("metric_name", "")).lower()
             primary_val = metrics.get(metric_name) if metric_name else None
-            out.append(
-                {
-                    "id": r["id"],
-                    "name": r["name"],
-                    "results_path": str(r["results_path"]),
-                    "metric_name": metric_name,
-                    "primary_score": primary_val,
-                    "text_normalizer": summary.get("text_normalizer", ""),
-                    "num_samples": summary.get("num_samples"),
-                    "mtime": r["mtime"],
-                    "summary": summary,
-                }
-            )
+            item = {
+                "id": r["id"],
+                "name": r["name"],
+                "results_path": str(r["results_path"]),
+                "metric_name": metric_name,
+                "primary_score": primary_val,
+                "text_normalizer": summary.get("text_normalizer", ""),
+                "num_samples": summary.get("num_samples"),
+                "mtime": r["mtime"],
+                "summary": summary,
+            }
+            if tokens:
+                haystack = " ".join(
+                    str(v)
+                    for v in (
+                        item["id"],
+                        item["name"],
+                        item["results_path"],
+                        item["metric_name"],
+                        item["text_normalizer"],
+                    )
+                    if v
+                ).lower()
+                if not all(tok in haystack for tok in tokens):
+                    continue
+            out.append(item)
         return out
 
     def _get_run_records(
@@ -589,7 +603,23 @@ HTML_PAGE = """<!DOCTYPE html>
       border: 1px solid var(--border); margin-bottom: 12px;
     }
     .run-bar label { font-size: 13px; font-weight: 600; color: var(--accent); white-space: nowrap; }
-    #runSelect { flex: 1; min-width: 320px; font-weight: 500; }
+    .run-filter-wrap {
+      position: relative; display: flex; align-items: center; min-width: 220px; flex: 0 1 280px;
+    }
+    #runFilterInput { width: 100%; padding-right: 30px; }
+    .run-filter-clear {
+      position: absolute; right: 6px; background: transparent; color: var(--muted);
+      border: none; padding: 2px 6px; font-size: 15px; line-height: 1; cursor: pointer;
+      display: none;
+    }
+    .run-filter-clear.visible { display: inline-block; }
+    .run-filter-clear:hover { color: var(--text); opacity: 1; }
+    #runSelect { flex: 1; min-width: 300px; font-weight: 500; }
+    .run-count {
+      font-size: 12px; color: var(--muted); white-space: nowrap;
+      background: #0f172a; border: 1px solid var(--border);
+      padding: 4px 8px; border-radius: 999px;
+    }
     .stats-strip {
       display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 14px;
     }
@@ -675,7 +705,12 @@ HTML_PAGE = """<!DOCTYPE html>
 
     <div class="run-bar">
       <label for="runSelect">评测结果目录</label>
+      <div class="run-filter-wrap">
+        <input id="runFilterInput" type="text" placeholder="搜索筛选目录（空格分隔多关键词）..." autocomplete="off" />
+        <button id="runFilterClear" class="run-filter-clear" type="button" title="清空筛选 (Esc)" onclick="clearRunFilter()">×</button>
+      </div>
       <select id="runSelect"></select>
+      <span id="runFilterCount" class="run-count"></span>
       <button class="secondary" onclick="loadRuns(true)">🔄 刷新目录</button>
     </div>
 
@@ -714,6 +749,8 @@ HTML_PAGE = """<!DOCTYPE html>
   </div>
 
   <script>
+    let allRuns = [];
+    let filteredRuns = [];
     let currentRunId = "";
     let currentPage = 1;
     let totalPages = 1;
@@ -776,28 +813,102 @@ HTML_PAGE = """<!DOCTYPE html>
         </div>`).join("");
     }
 
-    async function loadRuns(refresh = false) {
-      const resp = await fetch(`/api/runs${refresh ? "?refresh=1" : ""}`);
-      const data = await resp.json();
-      const runs = data.runs || [];
-      const select = document.getElementById("runSelect");
+    function getRunSearchText(run) {
+      return [
+        run.name,
+        run.id,
+        run.results_path,
+        run.metric_name,
+        run.text_normalizer,
+        formatRunOption(run),
+      ].filter(Boolean).join(" ").toLowerCase();
+    }
 
-      if (!runs.length) {
+    function clearRunFilter() {
+      const input = document.getElementById("runFilterInput");
+      input.value = "";
+      applyRunFilter(false);
+      input.focus();
+    }
+
+    function applyRunFilter(forceReload = false) {
+      const input = document.getElementById("runFilterInput");
+      const clearBtn = document.getElementById("runFilterClear");
+      const select = document.getElementById("runSelect");
+      const countEl = document.getElementById("runFilterCount");
+
+      const rawQuery = input ? input.value : "";
+      if (clearBtn) clearBtn.classList.toggle("visible", rawQuery.length > 0);
+
+      const tokens = rawQuery.trim().toLowerCase().split(/\s+/).filter(Boolean);
+      filteredRuns = tokens.length
+        ? allRuns.filter(r => {
+            const hay = getRunSearchText(r);
+            return tokens.every(tok => hay.includes(tok));
+          })
+        : allRuns.slice();
+
+      if (countEl) {
+        if (!allRuns.length) {
+          countEl.textContent = "0 个目录";
+        } else if (tokens.length) {
+          countEl.textContent = `匹配 ${filteredRuns.length} / ${allRuns.length}`;
+        } else {
+          countEl.textContent = `共 ${allRuns.length} 个目录`;
+        }
+      }
+
+      if (!allRuns.length) {
+        select.disabled = true;
         select.innerHTML = '<option value="">未发现任何评测结果目录 (eval_results.jsonl)</option>';
+        currentRunId = "";
+        closePlayer();
         document.getElementById("summaryMeta").textContent = "目录为空";
+        document.getElementById("countMeta").textContent = "";
+        document.getElementById("statsStrip").innerHTML = "";
         document.getElementById("list").innerHTML = '<div class="empty">当前目录下未找到包含 eval_results.jsonl 的评测结果目录。</div>';
+        document.getElementById("pagination").innerHTML = "";
         return;
       }
 
+      if (!filteredRuns.length) {
+        select.disabled = true;
+        select.innerHTML = `<option value="">未匹配到符合 "${esc(rawQuery.trim())}" 的评测目录</option>`;
+        currentRunId = "";
+        closePlayer();
+        document.getElementById("summaryMeta").textContent = "无匹配的评测目录";
+        document.getElementById("countMeta").textContent = "";
+        document.getElementById("statsStrip").innerHTML = "";
+        document.getElementById("list").innerHTML = '<div class="empty">未匹配到评测结果目录，请调整搜索关键词或清空筛选。</div>';
+        document.getElementById("pagination").innerHTML = "";
+        return;
+      }
+
+      select.disabled = false;
       const prevId = currentRunId;
-      select.innerHTML = runs.map(r => `<option value="${esc(r.id)}">${esc(formatRunOption(r))}</option>`).join("");
-      if (prevId && runs.some(r => r.id === prevId)) {
+      select.innerHTML = filteredRuns.map(r => `<option value="${esc(r.id)}">${esc(formatRunOption(r))}</option>`).join("");
+      if (prevId && filteredRuns.some(r => r.id === prevId)) {
         select.value = prevId;
       } else {
-        select.value = runs[0].id;
+        select.value = filteredRuns[0].id;
       }
-      currentRunId = select.value;
-      doSearch(1);
+
+      const nextId = select.value;
+      const changed = nextId !== prevId;
+      currentRunId = nextId;
+      if (changed) {
+        closePlayer();
+      }
+      if (changed || forceReload) {
+        doSearch(1);
+      }
+    }
+
+    async function loadRuns(refresh = false) {
+      const resp = await fetch(`/api/runs${refresh ? "?refresh=1" : ""}`);
+      const data = await resp.json();
+      allRuns = data.runs || [];
+      applyRunFilter(true);
     }
 
     function playItem(id, refText, predText) {
@@ -905,6 +1016,30 @@ HTML_PAGE = """<!DOCTYPE html>
       }
     }
 
+    document.getElementById("runFilterInput").addEventListener("input", () => {
+      applyRunFilter(false);
+    });
+    document.getElementById("runFilterInput").addEventListener("keydown", e => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        clearRunFilter();
+      } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        if (!filteredRuns.length) return;
+        e.preventDefault();
+        const select = document.getElementById("runSelect");
+        const curIdx = filteredRuns.findIndex(r => r.id === currentRunId);
+        const delta = e.key === "ArrowDown" ? 1 : -1;
+        const nextIdx = curIdx < 0
+          ? 0
+          : (curIdx + delta + filteredRuns.length) % filteredRuns.length;
+        select.value = filteredRuns[nextIdx].id;
+        currentRunId = select.value;
+        closePlayer();
+        doSearch(1);
+      } else if (e.key === "Enter") {
+        if (currentRunId) doSearch(1);
+      }
+    });
     document.getElementById("runSelect").addEventListener("change", e => {
       currentRunId = e.target.value;
       closePlayer();
@@ -950,7 +1085,10 @@ def make_handler(manager: EvalRunManager):
 
             if parsed.path == "/api/runs":
                 refresh = qs.get("refresh", ["0"])[0] == "1"
-                runs = manager.refresh_runs() if refresh else manager.list_runs()
+                q = qs.get("q", [""])[0]
+                if refresh:
+                    manager.refresh_runs()
+                runs = manager.list_runs(query=q)
                 self._send_json({"runs": runs})
                 return
 
