@@ -1,0 +1,24 @@
+# English Evaluation Config: Facebook VoxPopuli (en, PnC raw_text, Whisper English Normalizer)
+# Usage:
+#   python scripts/eval.py \
+#     --model_cfg configs/model/canary_qwen_2.5b.yaml \
+#     --data_cfg configs/eval/en_voxpopuli.yaml \
+#     --override data.eval.path=/lizhou/data/voxpopuli \
+#     --output_dir outputs/canary_baseline_en_voxpopuli/
+
+data:
+  eval:
+    name: "huggingface"
+    path: "facebook/voxpopuli"
+    subset: "en"
+    split: "test"
+    default_duration: 10.0
+    default_prompt: "Transcribe the following: <audio>"
+    field_map:
+      id: "audio_id"
+      audio: "audio"
+      target: "raw_text"
+
+evaluation:
+  metric: "wer"
+  text_normalizer: "whisper_en"           # Whisper English Normalizer for English ASR benchmarks
