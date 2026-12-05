@@ -1430,7 +1430,11 @@ class DatasetExplorerManager:
                 raise FileNotFoundError(f"No audio column in dataset '{ds_id}'.")
             if not (0 <= row_idx < len(ds)):
                 raise FileNotFoundError(f"Row index {row_idx} out of range (len={len(ds)}).")
-            audio_val = ds[row_idx].get(audio_col)
+            audio_only_ds = entry.get("audio_only_ds")
+            if audio_only_ds is None:
+                audio_only_ds = ds.select_columns([audio_col]) if hasattr(ds, "select_columns") else ds
+                entry["audio_only_ds"] = audio_only_ds
+            audio_val = audio_only_ds[row_idx].get(audio_col)
             if isinstance(audio_val, Mapping):
                 raw_bytes = audio_val.get("bytes")
                 hint_path = audio_val.get("path")
@@ -2009,9 +2013,26 @@ HTML_PAGE = r"""<!DOCTYPE html>
       }
       window.addEventListener("resize", draw);
 
-      async function load(url) {
-        if (abortCtrl) abortCtrl.abort();
-        abortCtrl = new AbortController();
+      function setPeaks(newPeaks, dur) {
+        loadSeq++;
+        peaks = newPeaks;
+        decodedDuration = dur || 0;
+        hoverRatio = null;
+        setOverlay(false);
+        draw();
+        if (audio && !audio.paused && !audio.ended) startLoop();
+      }
+
+      function showLoading(msg = "正在加载音频并绘制波形...") {
+        loadSeq++;
+        peaks = null;
+        decodedDuration = 0;
+        hoverRatio = null;
+        setOverlay(true, msg, true);
+        draw();
+      }
+
+      async function loadFromBuffer(buf, onDecoded = null) {
         const seq = ++loadSeq;
         peaks = null;
         decodedDuration = 0;
@@ -2019,12 +2040,21 @@ HTML_PAGE = r"""<!DOCTYPE html>
         setOverlay(true, "正在绘制波形...", true);
         draw();
 
-        try {
-          const resp = await fetch(url, { signal: abortCtrl.signal });
-          if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-          const buf = await resp.arrayBuffer();
+        // Fast path (<0.3ms): direct PCM WAV peak extraction without decodeAudioData!
+        const wavRes = tryExtractWavPeaks(buf, 260);
+        if (wavRes) {
           if (seq !== loadSeq) return;
+          peaks = wavRes.peaks;
+          decodedDuration = wavRes.duration || 0;
+          setOverlay(false);
+          draw();
+          if (audio && !audio.paused && !audio.ended) startLoop();
+          if (onDecoded) onDecoded(peaks, decodedDuration);
+          return;
+        }
 
+        // Fallback for compressed audio (FLAC / MP3 / OGG) using Web Audio API
+        try {
           const ctx = getSharedAudioCtx();
           if (!ctx) {
             setOverlay(true, "当前浏览器不支持 Web Audio 波形", false);
@@ -2033,7 +2063,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
           const audioBuf = await ctx.decodeAudioData(buf.slice(0));
           if (seq !== loadSeq) return;
 
-          decodedDuration = audioBuf.duration || 0;
+          const dur = audioBuf.duration || 0;
           const ch0 = audioBuf.getChannelData(0);
           const numBars = 260;
           const blockSize = Math.max(1, Math.floor(ch0.length / numBars));
@@ -2043,8 +2073,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
             const start = i * blockSize;
             const end = Math.min(ch0.length, start + blockSize);
             let peak = 0;
-            // Stride sampling for very long audio to keep decoding <5ms
-            const stride = Math.max(1, Math.floor((end - start) / 256));
+            const stride = Math.max(1, Math.floor((end - start) / 128));
             for (let j = start; j < end; j += stride) {
               const v = Math.abs(ch0[j]);
               if (v > peak) peak = v;
@@ -2053,15 +2082,14 @@ HTML_PAGE = r"""<!DOCTYPE html>
             if (peak > maxVal) maxVal = peak;
           }
           const norm = maxVal > 1e-4 ? maxVal : 1;
-          for (let i = 0; i < numBars; i++) {
-            rawPeaks[i] = rawPeaks[i] / norm;
-          }
+          for (let i = 0; i < numBars; i++) rawPeaks[i] /= norm;
           peaks = rawPeaks;
+          decodedDuration = dur;
           setOverlay(false);
           draw();
           if (audio && !audio.paused && !audio.ended) startLoop();
+          if (onDecoded) onDecoded(peaks, decodedDuration);
         } catch (err) {
-          if (err && err.name === "AbortError") return;
           if (seq !== loadSeq) return;
           setOverlay(true, "暂不支持该音频波形预览", false);
         }
@@ -2078,7 +2106,153 @@ HTML_PAGE = r"""<!DOCTYPE html>
         draw();
       }
 
-      return { load, clear, draw };
+      return { setPeaks, showLoading, loadFromBuffer, clear, draw };
+    }
+
+    // Zero-decode fast PCM WAV peak extractor (<0.3ms for typical ASR utterances)
+    function tryExtractWavPeaks(buf, numBars = 260) {
+      if (!buf || buf.byteLength < 44) return null;
+      const view = new DataView(buf);
+      // "RIFF" ... "WAVE"
+      if (view.getUint32(0, false) !== 0x52494646 || view.getUint32(8, false) !== 0x57415645) {
+        return null;
+      }
+      let offset = 12;
+      let audioFormat = 0, numChannels = 0, sampleRate = 0, bitsPerSample = 0;
+      let dataOffset = -1, dataSize = 0;
+      while (offset + 8 <= buf.byteLength) {
+        const chunkId = view.getUint32(offset, false);
+        const chunkSize = view.getUint32(offset + 4, true);
+        offset += 8;
+        if (chunkId === 0x666d7420) { // "fmt "
+          if (offset + 16 > buf.byteLength) return null;
+          audioFormat = view.getUint16(offset, true);
+          numChannels = view.getUint16(offset + 2, true);
+          sampleRate = view.getUint32(offset + 4, true);
+          bitsPerSample = view.getUint16(offset + 14, true);
+        } else if (chunkId === 0x64617461) { // "data"
+          dataOffset = offset;
+          dataSize = Math.min(chunkSize, buf.byteLength - offset);
+          break;
+        }
+        offset += chunkSize + (chunkSize & 1);
+      }
+      if (dataOffset < 0 || dataSize <= 0 || numChannels <= 0 || sampleRate <= 0) return null;
+      if (!((audioFormat === 1 && (bitsPerSample === 16 || bitsPerSample === 8)) || (audioFormat === 3 && bitsPerSample === 32))) {
+        return null;
+      }
+      const bytesPerSample = bitsPerSample >> 3;
+      const frameStride = bytesPerSample * numChannels;
+      const totalFrames = Math.floor(dataSize / frameStride);
+      if (totalFrames <= 0) return null;
+
+      const duration = totalFrames / sampleRate;
+      const rawPeaks = new Float32Array(numBars);
+      const framesPerBar = Math.max(1, totalFrames / numBars);
+      let maxVal = 0;
+
+      for (let i = 0; i < numBars; i++) {
+        const fStart = Math.floor(i * framesPerBar);
+        const fEnd = Math.min(totalFrames, Math.max(fStart + 1, Math.floor((i + 1) * framesPerBar)));
+        const step = Math.max(1, Math.floor((fEnd - fStart) / 96));
+        let peak = 0;
+        for (let f = fStart; f < fEnd; f += step) {
+          const bytePos = dataOffset + f * frameStride;
+          let v = 0;
+          if (audioFormat === 1 && bitsPerSample === 16) {
+            v = Math.abs(view.getInt16(bytePos, true)) / 32768;
+          } else if (audioFormat === 1 && bitsPerSample === 8) {
+            v = Math.abs(view.getUint8(bytePos) - 128) / 128;
+          } else if (audioFormat === 3 && bitsPerSample === 32) {
+            v = Math.abs(view.getFloat32(bytePos, true));
+          }
+          if (v > peak) peak = v;
+        }
+        rawPeaks[i] = peak;
+        if (peak > maxVal) maxVal = peak;
+      }
+      const norm = maxVal > 1e-4 ? maxVal : 1;
+      for (let i = 0; i < numBars; i++) rawPeaks[i] /= norm;
+      return { peaks: rawPeaks, duration };
+    }
+
+    // Frontend LRU audio + waveform cache (0ms instant replay, single-fetch shared with <audio>)
+    const AUDIO_CACHE_MAX = 32;
+    const audioAssetCache = new Map(); // url -> { blobUrl, peaks, duration }
+    function getCachedAudioAsset(url) {
+      const hit = audioAssetCache.get(url);
+      if (hit) {
+        audioAssetCache.delete(url);
+        audioAssetCache.set(url, hit);
+      }
+      return hit || null;
+    }
+    function putCachedAudioAsset(url, entry) {
+      if (audioAssetCache.has(url)) audioAssetCache.delete(url);
+      audioAssetCache.set(url, entry);
+      while (audioAssetCache.size > AUDIO_CACHE_MAX) {
+        const oldestKey = audioAssetCache.keys().next().value;
+        const oldestVal = audioAssetCache.get(oldestKey);
+        audioAssetCache.delete(oldestKey);
+        if (oldestVal && oldestVal.blobUrl) {
+          try { URL.revokeObjectURL(oldestVal.blobUrl); } catch (_) {}
+        }
+      }
+    }
+
+    const evalAudioFetchRef = { ctrl: null };
+    const dsAudioFetchRef = { ctrl: null };
+
+    async function fetchAudioOnceAndPlay({ url, audioEl, waveCtrl, fetchRef, isStillCurrent, onError }) {
+      if (fetchRef.ctrl) {
+        fetchRef.ctrl.abort();
+        fetchRef.ctrl = null;
+      }
+      const cached = getCachedAudioAsset(url);
+      if (cached) {
+        if (cached.peaks) waveCtrl.setPeaks(cached.peaks, cached.duration);
+        audioEl.src = cached.blobUrl;
+        audioEl.load();
+        audioEl.play().catch(() => {});
+        return;
+      }
+
+      const ctrl = new AbortController();
+      fetchRef.ctrl = ctrl;
+      waveCtrl.showLoading("正在下载音频...");
+
+      try {
+        const resp = await fetch(url, { signal: ctrl.signal });
+        if (!resp.ok) {
+          let msg = resp.statusText;
+          try {
+            const j = await resp.json();
+            if (j && j.error) msg = j.error;
+          } catch (_) {}
+          throw new Error(msg);
+        }
+        const contentType = resp.headers.get("Content-Type") || "audio/wav";
+        const buf = await resp.arrayBuffer();
+        if (!isStillCurrent()) return;
+
+        const blobUrl = URL.createObjectURL(new Blob([buf], { type: contentType }));
+        const cacheEntry = { blobUrl, peaks: null, duration: 0 };
+        putCachedAudioAsset(url, cacheEntry);
+
+        audioEl.src = blobUrl;
+        audioEl.load();
+        audioEl.play().catch(() => {});
+
+        waveCtrl.loadFromBuffer(buf, (peaks, duration) => {
+          cacheEntry.peaks = peaks;
+          cacheEntry.duration = duration;
+        });
+      } catch (err) {
+        if (err && err.name === "AbortError") return;
+        if (!isStillCurrent()) return;
+        waveCtrl.clear();
+        if (onError) onError(err.message || String(err));
+      }
     }
 
     const evalWave = createWaveformController({
@@ -2363,25 +2537,29 @@ HTML_PAGE = r"""<!DOCTYPE html>
       bar.classList.add("active");
       setPlayerStatus("loading", "正在加载音频...");
 
-      player.onerror = async () => {
+      player.onerror = () => {
         if (currentPlayingId !== id) return;
-        setPlayerStatus("error", "加载失败");
-        try {
-          const r = await fetch(url);
-          if (!r.ok) {
-            const j = await r.json().catch(() => ({}));
-            errEl.textContent = "音频加载失败：" + (j.error || r.statusText);
-            errEl.style.display = "block";
-          }
-        } catch (e) {}
+        setPlayerStatus("error", "播放失败");
       };
-      player.src = url;
-      player.load();
-      player.play().catch(() => {});
-      evalWave.load(url);
+      fetchAudioOnceAndPlay({
+        url,
+        audioEl: player,
+        waveCtrl: evalWave,
+        fetchRef: evalAudioFetchRef,
+        isStillCurrent: () => currentPlayingId === id,
+        onError: msg => {
+          setPlayerStatus("error", "加载失败");
+          errEl.textContent = "音频加载失败：" + msg;
+          errEl.style.display = "block";
+        },
+      });
     }
 
     function closePlayer() {
+      if (evalAudioFetchRef.ctrl) {
+        evalAudioFetchRef.ctrl.abort();
+        evalAudioFetchRef.ctrl = null;
+      }
       const player = document.getElementById("audioPlayer");
       player.pause();
       player.removeAttribute("src");
@@ -3000,25 +3178,29 @@ HTML_PAGE = r"""<!DOCTYPE html>
       bar.classList.add("active");
       setDsPlayerStatus("loading", "正在加载音频...");
 
-      player.onerror = async () => {
+      player.onerror = () => {
         if (dsPlayingRowIdx !== item.row_idx) return;
-        setDsPlayerStatus("error", "加载失败");
-        try {
-          const r = await fetch(url);
-          if (!r.ok) {
-            const j = await r.json().catch(() => ({}));
-            errEl.textContent = "音频加载失败：" + (j.error || r.statusText);
-            errEl.style.display = "block";
-          }
-        } catch (e) {}
+        setDsPlayerStatus("error", "播放失败");
       };
-      player.src = url;
-      player.load();
-      player.play().catch(() => {});
-      dsWave.load(url);
+      fetchAudioOnceAndPlay({
+        url,
+        audioEl: player,
+        waveCtrl: dsWave,
+        fetchRef: dsAudioFetchRef,
+        isStillCurrent: () => dsPlayingRowIdx === item.row_idx,
+        onError: msg => {
+          setDsPlayerStatus("error", "加载失败");
+          errEl.textContent = "音频加载失败：" + msg;
+          errEl.style.display = "block";
+        },
+      });
     }
 
     function dsClosePlayer() {
+      if (dsAudioFetchRef.ctrl) {
+        dsAudioFetchRef.ctrl.abort();
+        dsAudioFetchRef.ctrl = null;
+      }
       const player = document.getElementById("dsAudioPlayer");
       if (player) {
         player.pause();
@@ -3085,6 +3267,7 @@ def make_handler(manager: Optional[EvalRunManager], ds_explorer: DatasetExplorer
             content_type: str,
             status: int = HTTPStatus.OK,
             compress: bool = False,
+            compress_level: int = 5,
             extra_headers: Optional[Sequence[Tuple[str, str]]] = None,
         ) -> None:
             use_gzip = (
@@ -3093,7 +3276,7 @@ def make_handler(manager: Optional[EvalRunManager], ds_explorer: DatasetExplorer
                 and "gzip" in self.headers.get("Accept-Encoding", "").lower()
             )
             if use_gzip:
-                body = gzip.compress(body, compresslevel=5)
+                body = gzip.compress(body, compresslevel=compress_level)
 
             self.send_response(status)
             self.send_header("Content-Type", content_type)
@@ -3230,7 +3413,14 @@ def make_handler(manager: Optional[EvalRunManager], ds_explorer: DatasetExplorer
                 if download:
                     safe_name = urllib.parse.quote(fname)
                     headers.append(("Content-Disposition", f"attachment; filename*=UTF-8''{safe_name}"))
-                self._send_bytes(data, content_type=mime, status=HTTPStatus.OK, extra_headers=headers)
+                self._send_bytes(
+                    data,
+                    content_type=mime,
+                    status=HTTPStatus.OK,
+                    compress=(not download and mime == "audio/wav"),
+                    compress_level=1,
+                    extra_headers=headers,
+                )
                 return
 
             if parsed.path == "/api/runs":
@@ -3325,6 +3515,8 @@ def make_handler(manager: Optional[EvalRunManager], ds_explorer: DatasetExplorer
                     data,
                     content_type=mime,
                     status=HTTPStatus.OK,
+                    compress=(not download and mime == "audio/wav"),
+                    compress_level=1,
                     extra_headers=headers,
                 )
                 return
