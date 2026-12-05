@@ -796,6 +796,30 @@ class DatasetExplorerManager:
         with self._lock:
             return list(self._datasets.values())
 
+    @staticmethod
+    def _scan_local_parquet_layout(path: Path) -> Optional[Tuple[List[str], Dict[str, List[str]]]]:
+        """Detect <subset>/<split>/*.parquet directory layout (e.g., librispeech_asr/clean/test/0000.parquet)."""
+        if not path.is_dir():
+            return None
+        skip_names = {"wav", "wavs", "audio", "audios", "flac", "mp3", "clips"}
+        subsets: List[str] = []
+        splits_by_subset: Dict[str, List[str]] = {}
+        for sub1 in sorted(path.iterdir()):
+            if not sub1.is_dir() or sub1.name.startswith(".") or sub1.name.lower() in skip_names:
+                continue
+            sp_list: List[str] = []
+            for sub2 in sorted(sub1.iterdir()):
+                if not sub2.is_dir() or sub2.name.startswith(".") or sub2.name.lower() in skip_names:
+                    continue
+                if any(sub2.glob("*.parquet")) or any(sub2.glob("*.arrow")):
+                    sp_list.append(sub2.name)
+            if sp_list:
+                subsets.append(sub1.name)
+                splits_by_subset[sub1.name] = sp_list
+        if subsets:
+            return subsets, splits_by_subset
+        return None
+
     def get_dataset_info(self, ds_id: str) -> Dict[str, Any]:
         with self._lock:
             meta = self._datasets.get(ds_id)
@@ -853,9 +877,12 @@ class DatasetExplorerManager:
                 }
             else:
                 load_path = str(path)
+                local_layout = self._scan_local_parquet_layout(path)
                 if path.is_file() and path.suffix.lower() in {".parquet", ".arrow"}:
                     subsets = ["default"]
                     splits_by_subset = {"default": ["train"]}
+                elif local_layout is not None:
+                    subsets, splits_by_subset = local_layout
                 else:
                     try:
                         subsets = list(datasets.get_dataset_config_names(load_path))
@@ -907,10 +934,19 @@ class DatasetExplorerManager:
             fmt = "parquet" if path.suffix.lower() == ".parquet" else "arrow"
             ds = datasets.load_dataset(fmt, data_files=str(path), split=split)
         else:
-            kwargs: Dict[str, Any] = {"split": split}
-            if subset and subset != "default":
-                kwargs["name"] = subset
-            ds = datasets.load_dataset(str(path), **kwargs)
+            # Direct parquet/arrow split-dir fast path (e.g., librispeech_asr/clean/train.100/*.parquet)
+            split_dir = path / subset / split
+            direct_parquets = sorted(str(f) for f in split_dir.glob("*.parquet")) if split_dir.is_dir() else []
+            direct_arrows = sorted(str(f) for f in split_dir.glob("*.arrow")) if (split_dir.is_dir() and not direct_parquets) else []
+            if direct_parquets:
+                ds = datasets.load_dataset("parquet", data_files=direct_parquets, split="train")
+            elif direct_arrows:
+                ds = datasets.load_dataset("arrow", data_files=direct_arrows, split="train")
+            else:
+                kwargs: Dict[str, Any] = {"split": split}
+                if subset and subset != "default":
+                    kwargs["name"] = subset
+                ds = datasets.load_dataset(str(path), **kwargs)
 
         features = getattr(ds, "features", None)
         audio_col: Optional[str] = None
