@@ -735,12 +735,22 @@ class DatasetExplorerManager:
                     return True
         return False
 
-    def _register_path(self, discovered: Dict[str, Dict[str, Any]], raw_path: Path, label_prefix: str = "") -> None:
+    def _register_path(
+        self,
+        discovered: Dict[str, Dict[str, Any]],
+        raw_path: Path,
+        seen_roots: Optional[set] = None,
+    ) -> None:
         p = raw_path.resolve()
         if not p.exists():
             return
+        if seen_roots is not None:
+            if p in seen_roots:
+                return
+            seen_roots.add(p)
+
         if p.is_file() and p.suffix.lower() in {".jsonl", ".json"}:
-            ds_id = f"{label_prefix}{p.parent.name}/{p.name}" if label_prefix else f"{p.parent.name}/{p.name}"
+            ds_id = f"{p.parent.name}/{p.name}"
             discovered[ds_id] = {"id": ds_id, "name": ds_id, "kind": "jsonl_file", "path": str(p)}
             return
         if p.is_file() and p.suffix.lower() in {".parquet", ".arrow"}:
@@ -750,41 +760,45 @@ class DatasetExplorerManager:
         if not p.is_dir():
             return
 
-        name = f"{label_prefix}{p.name}" if label_prefix else p.name
+        # Each dataset directory maps 1-to-1 to a single clean entry named `p.name`
+        name = p.name
         if self._is_hf_dataset_dir(p):
             discovered[name] = {"id": name, "name": name, "kind": "hf", "path": str(p)}
+            return
         if any(p.glob("*.jsonl")):
-            key = f"{name} (jsonl)" if name in discovered else name
-            discovered[key] = {"id": key, "name": key, "kind": "jsonl_dir", "path": str(p)}
-        elif (p / "manifests").is_dir() and any((p / "manifests").glob("*.jsonl")):
-            key = f"{name}/manifests"
-            discovered[key] = {"id": key, "name": key, "kind": "jsonl_dir", "path": str(p / "manifests")}
-        else:
-            # Also check 1-level nested manifests dir (e.g., AISHELL-1_full/data_aishell/manifests/*.jsonl)
-            for sub in sorted(p.iterdir()):
-                if sub.is_dir() and not sub.name.startswith("."):
-                    if (sub / "manifests").is_dir() and any((sub / "manifests").glob("*.jsonl")):
-                        key = f"{name}/{sub.name}/manifests"
-                        discovered[key] = {"id": key, "name": key, "kind": "jsonl_dir", "path": str(sub / "manifests")}
-                    elif any(sub.glob("*.jsonl")):
-                        key = f"{name}/{sub.name}"
-                        discovered[key] = {"id": key, "name": key, "kind": "jsonl_dir", "path": str(sub)}
+            discovered[name] = {"id": name, "name": name, "kind": "jsonl_dir", "path": str(p)}
+            return
+        if (p / "manifests").is_dir() and any((p / "manifests").glob("*.jsonl")):
+            discovered[name] = {"id": name, "name": name, "kind": "jsonl_dir", "path": str(p / "manifests")}
+            return
+        # Check 1-level nested manifests dir (e.g., AISHELL-1_full/data_aishell/manifests/*.jsonl)
+        for sub in sorted(p.iterdir()):
+            if sub.is_dir() and not sub.name.startswith("."):
+                if (sub / "manifests").is_dir() and any((sub / "manifests").glob("*.jsonl")):
+                    discovered[name] = {"id": name, "name": name, "kind": "jsonl_dir", "path": str(sub / "manifests")}
+                    return
+                if any(sub.glob("*.jsonl")):
+                    discovered[name] = {"id": name, "name": name, "kind": "jsonl_dir", "path": str(sub)}
+                    return
 
     def refresh_datasets(self) -> List[Dict[str, Any]]:
         discovered: Dict[str, Dict[str, Any]] = {}
+        seen_roots: set = set()
         if self.datasets_dir is not None and self.datasets_dir.is_dir():
-            # Also check if datasets_dir itself is a dataset
-            self._register_path(discovered, self.datasets_dir)
+            # Strictly 1-to-1 with direct child directories under --datasets_dir
             for child in sorted(self.datasets_dir.iterdir()):
-                if child.name.startswith("."):
+                if child.name.startswith(".") or not child.is_dir():
                     continue
-                self._register_path(discovered, child)
+                self._register_path(discovered, child, seen_roots=seen_roots)
+            # Only treat datasets_dir itself as a dataset if it has no child datasets
+            if not discovered:
+                self._register_path(discovered, self.datasets_dir, seen_roots=seen_roots)
 
         for raw in self.extra_paths:
             path_part = raw.split(":")[0] if (":" in raw and not Path(raw).exists()) else raw
             p = Path(path_part)
             if p.exists():
-                self._register_path(discovered, p)
+                self._register_path(discovered, p, seen_roots=seen_roots)
 
         with self._lock:
             self._datasets = dict(sorted(discovered.items(), key=lambda kv: kv[0].lower()))
