@@ -10,20 +10,20 @@ Supports:
 
 Examples:
     # 1. Browse ALL eval runs under outputs/ (with both Chinese & English audio datasets loaded)
-    python scripts/listen_eval_demo.py \
+    python scripts/listen_demo.py \
       --outputs_dir outputs/ \
       --eval_data /lizhou/data/AISHELL-1 /lizhou/data/librispeech_asr:clean:test \
       --port 7860
 
     # 2. Browse ALL eval runs under outputs/ using eval YAML configs
-    python scripts/listen_eval_demo.py \
+    python scripts/listen_demo.py \
       --outputs_dir outputs/ \
       --data_cfg configs/eval/zh_aishell.yaml \
       --override data.eval.path=/lizhou/data/AISHELL-1 \
       --port 7860
 
     # 3. Single eval_results.jsonl mode (still supported)
-    python scripts/listen_eval_demo.py \
+    python scripts/listen_demo.py \
       --eval_results outputs/canary_ft_zh_v3/eval_results.jsonl \
       --eval_data /lizhou/data/AISHELL-1 \
       --port 7860
@@ -36,6 +36,7 @@ import gzip
 import io
 import json
 import mimetypes
+import random
 import re
 import sys
 import threading
@@ -660,6 +661,741 @@ class EvalRunManager:
         return self.audio_resolver.get_audio_bytes(sample_id, audio_path_hint=audio_path_hint)
 
 
+class DatasetExplorerManager:
+    """True lazy-loading explorer for raw HF Parquet/Arrow, JSONL, and Kaldi audio datasets.
+
+    - Zero dataset loading at startup: only discovers dataset paths.
+    - Subsets (e.g. ``en``, ``clean``) and splits (e.g. ``train``, ``validation``, ``test``)
+      are inspected via lightweight metadata APIs on demand.
+    - Browsing, tag/label filtering (e.g. ``language=en``, ``gender=FEMALE``), and keyword
+      search all stream/chunk lazily from ``cursor`` and stop immediately once ``limit``
+      matches are found, never decoding audio bytes until the user clicks Play.
+    """
+
+    _TEXT_PRIORITY = (
+        "raw_text",
+        "raw_transcription",
+        "text",
+        "transcription",
+        "target",
+        "sentence",
+    )
+    _ID_PRIORITY = ("audio_id", "id", "WavPath", "utt_id", "file", "audio_path")
+    _SKIP_TAG_COLS = {"audio", "audio_path", "audio_filepath", "path", "file", "num_samples"}
+
+    def __init__(
+        self,
+        *,
+        datasets_dir: Optional[Path] = None,
+        extra_paths: Sequence[str] = (),
+        audio_root: str = "",
+        audio_cache_size: int = 128,
+    ) -> None:
+        self.datasets_dir = datasets_dir
+        self.extra_paths = list(extra_paths)
+        self.audio_root = Path(audio_root) if audio_root else None
+
+        self._lock = threading.Lock()
+        # ds_id -> {"id", "name", "kind", "path"}
+        self._datasets: Dict[str, Dict[str, Any]] = {}
+        # ds_id -> {"subsets": [...], "splits_by_subset": {subset: [...]}}
+        self._info_cache: Dict[str, Dict[str, Any]] = {}
+        # (ds_id, subset, split) -> {"ds", "total", "audio_col", "id_col", "text_col", "tag_cols", "tag_values", "non_audio_cols"}
+        self._hf_split_cache: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+        # jsonl_path_str -> {"mtime", "offsets": [byte_offset_every_stride], "stride", "total": Optional[int], "tag_cols", "tag_values"}
+        self._jsonl_meta_cache: Dict[str, Dict[str, Any]] = {}
+        self._audio_cache: "OrderedDict[Tuple[str, str, str, int], Tuple[bytes, str, str]]" = OrderedDict()
+        self._audio_cache_size = max(0, int(audio_cache_size))
+
+        self.refresh_datasets()
+
+    @staticmethod
+    def _is_hf_dataset_dir(p: Path) -> bool:
+        if not p.is_dir():
+            return False
+        if (p / "dataset_dict.json").is_file() or (p / "dataset_info.json").is_file():
+            return True
+        if any(p.glob("*.parquet")) or any(p.glob("*.arrow")):
+            return True
+        for sub in p.iterdir():
+            if sub.is_dir() and not sub.name.startswith("."):
+                if any(sub.glob("*.parquet")) or any(sub.glob("*.arrow")):
+                    return True
+                if (sub / "dataset_info.json").is_file():
+                    return True
+        return False
+
+    def _register_path(self, discovered: Dict[str, Dict[str, Any]], raw_path: Path, label_prefix: str = "") -> None:
+        p = raw_path.resolve()
+        if not p.exists():
+            return
+        if p.is_file() and p.suffix.lower() in {".jsonl", ".json"}:
+            ds_id = f"{label_prefix}{p.parent.name}/{p.name}" if label_prefix else f"{p.parent.name}/{p.name}"
+            discovered[ds_id] = {"id": ds_id, "name": ds_id, "kind": "jsonl_file", "path": str(p)}
+            return
+        if p.is_file() and p.suffix.lower() in {".parquet", ".arrow"}:
+            ds_id = f"{p.parent.name}/{p.name}"
+            discovered[ds_id] = {"id": ds_id, "name": ds_id, "kind": "hf", "path": str(p)}
+            return
+        if not p.is_dir():
+            return
+
+        name = f"{label_prefix}{p.name}" if label_prefix else p.name
+        if self._is_hf_dataset_dir(p):
+            discovered[name] = {"id": name, "name": name, "kind": "hf", "path": str(p)}
+        if any(p.glob("*.jsonl")):
+            key = f"{name} (jsonl)" if name in discovered else name
+            discovered[key] = {"id": key, "name": key, "kind": "jsonl_dir", "path": str(p)}
+        elif (p / "manifests").is_dir() and any((p / "manifests").glob("*.jsonl")):
+            key = f"{name}/manifests"
+            discovered[key] = {"id": key, "name": key, "kind": "jsonl_dir", "path": str(p / "manifests")}
+
+    def refresh_datasets(self) -> List[Dict[str, Any]]:
+        discovered: Dict[str, Dict[str, Any]] = {}
+        if self.datasets_dir is not None and self.datasets_dir.is_dir():
+            # Also check if datasets_dir itself is a dataset
+            self._register_path(discovered, self.datasets_dir)
+            for child in sorted(self.datasets_dir.iterdir()):
+                if child.name.startswith("."):
+                    continue
+                self._register_path(discovered, child)
+
+        for raw in self.extra_paths:
+            path_part = raw.split(":")[0] if (":" in raw and not Path(raw).exists()) else raw
+            p = Path(path_part)
+            if p.exists():
+                self._register_path(discovered, p)
+
+        with self._lock:
+            self._datasets = dict(sorted(discovered.items(), key=lambda kv: kv[0].lower()))
+            self._info_cache.clear()
+        print(f"[DatasetExplorer] Discovered {len(self._datasets)} dataset(s) (lazy, zero preloading).")
+        return self.list_datasets()
+
+    def list_datasets(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            return list(self._datasets.values())
+
+    def get_dataset_info(self, ds_id: str) -> Dict[str, Any]:
+        with self._lock:
+            meta = self._datasets.get(ds_id)
+            cached = self._info_cache.get(ds_id)
+        if meta is None:
+            raise FileNotFoundError(f"Unknown dataset '{ds_id}'.")
+        if cached is not None:
+            return cached
+
+        kind = meta["kind"]
+        path = Path(meta["path"])
+        info: Dict[str, Any]
+
+        if kind == "jsonl_file":
+            info = {
+                "id": ds_id,
+                "name": meta["name"],
+                "kind": kind,
+                "path": str(path),
+                "subsets": ["default"],
+                "splits_by_subset": {"default": [path.stem]},
+            }
+        elif kind == "jsonl_dir":
+            splits = [p.stem for p in sorted(path.glob("*.jsonl"))]
+            info = {
+                "id": ds_id,
+                "name": meta["name"],
+                "kind": kind,
+                "path": str(path),
+                "subsets": ["default"],
+                "splits_by_subset": {"default": splits},
+            }
+        else:
+            import datasets
+
+            if (path / "dataset_dict.json").is_file():
+                dd_meta = json.loads((path / "dataset_dict.json").read_text(encoding="utf-8"))
+                splits = list(dd_meta.get("splits", []))
+                info = {
+                    "id": ds_id,
+                    "name": meta["name"],
+                    "kind": "hf_disk",
+                    "path": str(path),
+                    "subsets": ["default"],
+                    "splits_by_subset": {"default": splits or ["train"]},
+                }
+            elif (path / "dataset_info.json").is_file():
+                info = {
+                    "id": ds_id,
+                    "name": meta["name"],
+                    "kind": "hf_disk",
+                    "path": str(path),
+                    "subsets": ["default"],
+                    "splits_by_subset": {"default": ["default"]},
+                }
+            else:
+                load_path = str(path)
+                if path.is_file() and path.suffix.lower() in {".parquet", ".arrow"}:
+                    subsets = ["default"]
+                    splits_by_subset = {"default": ["train"]}
+                else:
+                    try:
+                        subsets = list(datasets.get_dataset_config_names(load_path))
+                    except Exception:
+                        subsets = ["default"]
+                    if not subsets:
+                        subsets = ["default"]
+                    splits_by_subset: Dict[str, List[str]] = {}
+                    for sub in subsets:
+                        try:
+                            sp = list(
+                                datasets.get_dataset_split_names(
+                                    load_path,
+                                    config_name=None if sub == "default" else sub,
+                                )
+                            )
+                            if sp:
+                                splits_by_subset[sub] = sp
+                        except Exception:
+                            splits_by_subset[sub] = ["train"]
+                info = {
+                    "id": ds_id,
+                    "name": meta["name"],
+                    "kind": "hf",
+                    "path": str(path),
+                    "subsets": subsets,
+                    "splits_by_subset": splits_by_subset,
+                }
+
+        with self._lock:
+            self._info_cache[ds_id] = info
+        return info
+
+    def _get_hf_split(self, ds_id: str, subset: str, split: str) -> Dict[str, Any]:
+        key = (ds_id, subset, split)
+        with self._lock:
+            cached = self._hf_split_cache.get(key)
+        if cached is not None:
+            return cached
+
+        info = self.get_dataset_info(ds_id)
+        path = Path(info["path"])
+        import datasets
+
+        if info["kind"] == "hf_disk":
+            loaded = datasets.load_from_disk(str(path))
+            ds = loaded[split] if isinstance(loaded, datasets.DatasetDict) else loaded
+        elif path.is_file() and path.suffix.lower() in {".parquet", ".arrow"}:
+            fmt = "parquet" if path.suffix.lower() == ".parquet" else "arrow"
+            ds = datasets.load_dataset(fmt, data_files=str(path), split=split)
+        else:
+            kwargs: Dict[str, Any] = {"split": split}
+            if subset and subset != "default":
+                kwargs["name"] = subset
+            ds = datasets.load_dataset(str(path), **kwargs)
+
+        features = getattr(ds, "features", None)
+        audio_col: Optional[str] = None
+        if features and hasattr(ds, "cast_column"):
+            for col_name, feat in list(features.items()):
+                if isinstance(feat, datasets.Audio):
+                    ds = ds.cast_column(col_name, datasets.Audio(decode=False))
+                    if audio_col is None:
+                        audio_col = col_name
+
+        col_names = list(getattr(ds, "column_names", []) or [])
+        if audio_col is None and "audio" in col_names:
+            audio_col = "audio"
+
+        id_col = next((c for c in self._ID_PRIORITY if c in col_names), None)
+        text_col = next((c for c in self._TEXT_PRIORITY if c in col_names), None)
+        non_audio_cols = [c for c in col_names if c != audio_col]
+
+        # Detect tag/label columns and sample unique values from first 2,000 rows only (lazy!)
+        tag_cols = [
+            c
+            for c in non_audio_cols
+            if c not in self._SKIP_TAG_COLS
+            and c != id_col
+            and c not in self._TEXT_PRIORITY
+        ]
+        tag_values: Dict[str, List[str]] = {}
+        sample_n = min(len(ds), 2000)
+        if sample_n > 0 and tag_cols:
+            sample_table = ds.select(range(sample_n))
+            for col in tag_cols:
+                vals = sample_table[col]
+                uniq: List[str] = []
+                seen = set()
+                for v in vals:
+                    if v is None:
+                        continue
+                    sv = str(v).strip()
+                    if sv and sv not in seen:
+                        seen.add(sv)
+                        uniq.append(sv)
+                        if len(uniq) >= 50:
+                            break
+                if uniq:
+                    tag_values[col] = sorted(uniq)
+
+        entry = {
+            "ds": ds,
+            "total": len(ds),
+            "audio_col": audio_col,
+            "id_col": id_col,
+            "text_col": text_col,
+            "non_audio_cols": non_audio_cols,
+            "tag_cols": tag_cols,
+            "tag_values": tag_values,
+        }
+        with self._lock:
+            self._hf_split_cache[key] = entry
+        return entry
+
+    def _resolve_jsonl_path(self, ds_id: str, split: str) -> Path:
+        info = self.get_dataset_info(ds_id)
+        p = Path(info["path"])
+        if info["kind"] == "jsonl_file":
+            return p
+        candidate = p / f"{split}.jsonl"
+        if not candidate.is_file():
+            raise FileNotFoundError(f"JSONL split not found: {candidate}")
+        return candidate
+
+    def _get_jsonl_meta(self, path: Path) -> Dict[str, Any]:
+        key = str(path)
+        mtime = path.stat().st_mtime
+        with self._lock:
+            cached = self._jsonl_meta_cache.get(key)
+        if cached is not None and cached["mtime"] == mtime:
+            return cached
+
+        # Sample only first 500 lines to inspect schema/tags lazily (takes <2ms)
+        tag_cols_set = set()
+        tag_values: Dict[str, List[str]] = {}
+        seen_per_col: Dict[str, set] = {}
+        with path.open("rb") as f:
+            for idx in range(500):
+                raw = f.readline()
+                if not raw:
+                    break
+                line = raw.decode("utf-8", errors="ignore").strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                if isinstance(obj, dict):
+                    for k, v in obj.items():
+                        if k in self._SKIP_TAG_COLS or k in self._TEXT_PRIORITY or k in self._ID_PRIORITY or k == "duration":
+                            continue
+                        if isinstance(v, (str, int, float, bool)):
+                            tag_cols_set.add(k)
+                            s = seen_per_col.setdefault(k, set())
+                            sv = str(v).strip()
+                            if sv and sv not in s and len(s) < 50:
+                                s.add(sv)
+                                tag_values.setdefault(k, []).append(sv)
+        for k in tag_values:
+            tag_values[k].sort()
+
+        meta = {
+            "mtime": mtime,
+            "file_size": path.stat().st_size,
+            "tag_cols": sorted(tag_cols_set),
+            "tag_values": tag_values,
+        }
+        with self._lock:
+            self._jsonl_meta_cache[key] = meta
+        return meta
+
+    def _format_row_item(
+        self,
+        *,
+        row_idx: int,
+        row: Mapping[str, Any],
+        id_col: Optional[str],
+        text_col: Optional[str],
+        tag_cols: Sequence[str],
+    ) -> Dict[str, Any]:
+        sample_id = str(row.get(id_col)) if (id_col and row.get(id_col) is not None) else f"row_{row_idx}"
+        text = str(row.get(text_col) or "") if text_col else ""
+        if not text:
+            for c in self._TEXT_PRIORITY:
+                if row.get(c):
+                    text = str(row[c])
+                    break
+        alt_texts: Dict[str, str] = {}
+        for c in self._TEXT_PRIORITY:
+            if c != text_col and row.get(c):
+                val = str(row[c])
+                if val != text:
+                    alt_texts[c] = val
+
+        tags: Dict[str, Any] = {}
+        for c in tag_cols:
+            v = row.get(c)
+            if v is not None and str(v).strip() != "":
+                tags[c] = v
+
+        dur = row.get("duration")
+        if dur is None and row.get("num_samples"):
+            try:
+                dur = round(float(row["num_samples"]) / 16000.0, 2)
+            except Exception:
+                dur = None
+
+        return {
+            "row_idx": int(row_idx),
+            "id": sample_id,
+            "text": text,
+            "alt_texts": alt_texts,
+            "duration": float(dur) if dur is not None else None,
+            "tags": tags,
+        }
+
+    def query_items(
+        self,
+        *,
+        ds_id: str,
+        subset: str = "default",
+        split: str = "train",
+        cursor: int = 0,
+        limit: int = 20,
+        query: str = "",
+        tag_col: str = "",
+        tag_val: str = "",
+        random_sample: bool = False,
+        max_scan: int = 25000,
+    ) -> Dict[str, Any]:
+        info = self.get_dataset_info(ds_id)
+        limit = max(1, min(100, int(limit)))
+        cursor = max(0, int(cursor))
+        q = query.strip().lower()
+        t_col = tag_col.strip()
+        t_val = tag_val.strip().lower()
+
+        if info["kind"] in {"jsonl_file", "jsonl_dir"}:
+            return self._query_jsonl_items(
+                ds_id=ds_id,
+                subset=subset,
+                split=split,
+                cursor=cursor,
+                limit=limit,
+                q=q,
+                t_col=t_col,
+                t_val=t_val,
+                random_sample=random_sample,
+                max_scan=max_scan,
+            )
+
+        entry = self._get_hf_split(ds_id, subset, split)
+        ds = entry["ds"]
+        total = entry["total"]
+        id_col = entry["id_col"]
+        text_col = entry["text_col"]
+        tag_cols = entry["tag_cols"]
+        non_audio_cols = entry["non_audio_cols"]
+
+        # Drop audio column from projection so Arrow never touches audio bytes during browse/search!
+        meta_ds = ds.select_columns(non_audio_cols) if non_audio_cols else ds
+
+        items: List[Dict[str, Any]] = []
+        scanned_to = cursor
+
+        if random_sample and total > 0 and not q and not (t_col and t_val):
+            k = min(limit, total)
+            chosen = sorted(random.sample(range(total), k))
+            batch = meta_ds.select(chosen)
+            for idx_pos, row_idx in enumerate(chosen):
+                items.append(
+                    self._format_row_item(
+                        row_idx=row_idx,
+                        row=batch[idx_pos],
+                        id_col=id_col,
+                        text_col=text_col,
+                        tag_cols=tag_cols,
+                    )
+                )
+            scanned_to = total
+            next_cursor = 0
+            has_more = True
+        elif not q and not (t_col and t_val):
+            end = min(total, cursor + limit)
+            if cursor < end:
+                batch = meta_ds.select(range(cursor, end))
+                for offset in range(end - cursor):
+                    items.append(
+                        self._format_row_item(
+                            row_idx=cursor + offset,
+                            row=batch[offset],
+                            id_col=id_col,
+                            text_col=text_col,
+                            tag_cols=tag_cols,
+                        )
+                    )
+            scanned_to = end
+            next_cursor = end
+            has_more = end < total
+        else:
+            # True lazy chunked search starting from cursor, stopping as soon as `limit` matches found
+            scan_limit = min(total, cursor + max_scan)
+            chunk_size = 2048
+            pos = cursor
+            while pos < scan_limit and len(items) < limit:
+                chunk_end = min(scan_limit, pos + chunk_size)
+                chunk_cols = meta_ds[pos:chunk_end]
+                n_chunk = chunk_end - pos
+                for local_i in range(n_chunk):
+                    if t_col and t_val:
+                        cell = chunk_cols.get(t_col, [None] * n_chunk)[local_i]
+                        if cell is None or t_val not in str(cell).lower():
+                            continue
+                    if q:
+                        matched = False
+                        for col_vals in chunk_cols.values():
+                            v = col_vals[local_i]
+                            if v is not None and q in str(v).lower():
+                                matched = True
+                                break
+                        if not matched:
+                            continue
+                    row_dict = {c: chunk_cols[c][local_i] for c in chunk_cols}
+                    items.append(
+                        self._format_row_item(
+                            row_idx=pos + local_i,
+                            row=row_dict,
+                            id_col=id_col,
+                            text_col=text_col,
+                            tag_cols=tag_cols,
+                        )
+                    )
+                    if len(items) >= limit:
+                        pos = pos + local_i + 1
+                        break
+                else:
+                    pos = chunk_end
+            scanned_to = pos
+            next_cursor = pos
+            has_more = pos < total
+
+        return {
+            "ds_id": ds_id,
+            "subset": subset,
+            "split": split,
+            "total_rows": total,
+            "cursor": cursor,
+            "next_cursor": next_cursor,
+            "scanned_to": scanned_to,
+            "has_more": has_more,
+            "tag_cols": tag_cols,
+            "tag_values": entry["tag_values"],
+            "items": items,
+        }
+
+    def _query_jsonl_items(
+        self,
+        *,
+        ds_id: str,
+        subset: str,
+        split: str,
+        cursor: int,
+        limit: int,
+        q: str,
+        t_col: str,
+        t_val: str,
+        random_sample: bool,
+        max_scan: int,
+    ) -> Dict[str, Any]:
+        path = self._resolve_jsonl_path(ds_id, split)
+        meta = self._get_jsonl_meta(path)
+        tag_cols = meta["tag_cols"]
+        items: List[Dict[str, Any]] = []
+        scanned_to = cursor
+        has_more = False
+
+        if random_sample and not q and not (t_col and t_val) and meta["file_size"] > 0:
+            # O(1) random line sampling via random byte offsets
+            seen_offsets = set()
+            with path.open("rb") as f:
+                for _ in range(limit * 4):
+                    if len(items) >= limit:
+                        break
+                    pos = random.randint(0, max(0, meta["file_size"] - 1))
+                    f.seek(pos)
+                    if pos > 0:
+                        f.readline()  # align to next full line
+                    line_offset = f.tell()
+                    raw = f.readline()
+                    if not raw or line_offset in seen_offsets:
+                        continue
+                    seen_offsets.add(line_offset)
+                    try:
+                        obj = json.loads(raw.decode("utf-8"))
+                    except Exception:
+                        continue
+                    # Use byte offset as row_idx for O(1) audio seek later!
+                    items.append(
+                        self._format_row_item(
+                            row_idx=line_offset,
+                            row=obj,
+                            id_col="id",
+                            text_col="text" if "text" in obj else "target",
+                            tag_cols=tag_cols,
+                        )
+                    )
+            return {
+                "ds_id": ds_id,
+                "subset": subset,
+                "split": split,
+                "total_rows": None,
+                "cursor": 0,
+                "next_cursor": 0,
+                "scanned_to": len(items),
+                "has_more": True,
+                "tag_cols": tag_cols,
+                "tag_values": meta["tag_values"],
+                "items": items,
+            }
+
+        # Cursor is byte offset for JSONL -> instant O(1) seek with zero full-file scan!
+        scanned_lines = 0
+        with path.open("rb") as f:
+            f.seek(cursor)
+            while scanned_lines < max_scan and len(items) < limit:
+                line_offset = f.tell()
+                raw = f.readline()
+                if not raw:
+                    break
+                scanned_lines += 1
+                line = raw.decode("utf-8", errors="ignore").strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                if t_col and t_val:
+                    cell = obj.get(t_col)
+                    if cell is None or t_val not in str(cell).lower():
+                        continue
+                if q:
+                    if not any(q in str(v).lower() for v in obj.values() if v is not None):
+                        continue
+                items.append(
+                    self._format_row_item(
+                        row_idx=line_offset,
+                        row=obj,
+                        id_col="id",
+                        text_col="text" if "text" in obj else "target",
+                        tag_cols=tag_cols,
+                    )
+                )
+            next_cursor = f.tell()
+            has_more = next_cursor < meta["file_size"]
+
+        return {
+            "ds_id": ds_id,
+            "subset": subset,
+            "split": split,
+            "total_rows": None,
+            "cursor": cursor,
+            "next_cursor": next_cursor,
+            "scanned_to": scanned_lines,
+            "has_more": has_more,
+            "tag_cols": tag_cols,
+            "tag_values": meta["tag_values"],
+            "items": items,
+        }
+
+    def get_audio_bytes(
+        self,
+        *,
+        ds_id: str,
+        subset: str = "default",
+        split: str = "train",
+        row_idx: int,
+    ) -> Tuple[bytes, str, str]:
+        cache_key = (ds_id, subset, split, int(row_idx))
+        with self._lock:
+            cached = self._audio_cache.get(cache_key)
+            if cached is not None:
+                self._audio_cache.move_to_end(cache_key)
+                return cached
+
+        info = self.get_dataset_info(ds_id)
+        result: Optional[Tuple[bytes, str, str]] = None
+
+        if info["kind"] in {"jsonl_file", "jsonl_dir"}:
+            path = self._resolve_jsonl_path(ds_id, split)
+            with path.open("rb") as f:
+                f.seek(int(row_idx))
+                raw = f.readline()
+            if not raw:
+                raise FileNotFoundError(f"JSONL offset {row_idx} out of bounds in {path}")
+            obj = json.loads(raw.decode("utf-8"))
+            audio_raw = obj.get("audio_path") or obj.get("audio_filepath") or obj.get("audio")
+            if not audio_raw:
+                raise FileNotFoundError(f"No audio_path field in JSONL row at offset {row_idx}")
+            ap = Path(str(audio_raw))
+            if not ap.is_file() and self.audio_root is not None:
+                ap = self.audio_root / ap
+            if not ap.is_file():
+                raise FileNotFoundError(f"Audio file not found: {ap}")
+            data = ap.read_bytes()
+            mime, _ = _detect_audio_mime_and_ext(data, ap.name)
+            result = (data, mime, ap.name)
+        else:
+            entry = self._get_hf_split(ds_id, subset, split)
+            ds = entry["ds"]
+            audio_col = entry["audio_col"]
+            if audio_col is None:
+                raise FileNotFoundError(f"No audio column in dataset '{ds_id}'.")
+            if not (0 <= row_idx < len(ds)):
+                raise FileNotFoundError(f"Row index {row_idx} out of range (len={len(ds)}).")
+            audio_val = ds[row_idx].get(audio_col)
+            if isinstance(audio_val, Mapping):
+                raw_bytes = audio_val.get("bytes")
+                hint_path = audio_val.get("path")
+                if raw_bytes is not None:
+                    data = bytes(raw_bytes)
+                    mime, ext = _detect_audio_mime_and_ext(data, hint_path)
+                    fname = Path(hint_path).name if hint_path else f"row_{row_idx}{ext}"
+                    result = (data, mime, fname)
+                elif hint_path and Path(str(hint_path)).is_file():
+                    ap = Path(str(hint_path))
+                    data = ap.read_bytes()
+                    mime, _ = _detect_audio_mime_and_ext(data, ap.name)
+                    result = (data, mime, ap.name)
+                elif audio_val.get("array") is not None:
+                    import soundfile as sf
+
+                    buf = io.BytesIO()
+                    sf.write(
+                        buf,
+                        audio_val["array"],
+                        int(audio_val.get("sampling_rate", 16000)),
+                        format="WAV",
+                    )
+                    result = (buf.getvalue(), "audio/wav", f"row_{row_idx}.wav")
+            elif isinstance(audio_val, (str, Path)) and Path(str(audio_val)).is_file():
+                ap = Path(str(audio_val))
+                data = ap.read_bytes()
+                mime, _ = _detect_audio_mime_and_ext(data, ap.name)
+                result = (data, mime, ap.name)
+
+        if result is None:
+            raise FileNotFoundError(f"Unable to load audio for {ds_id}/{subset}/{split} row {row_idx}.")
+
+        if self._audio_cache_size > 0:
+            with self._lock:
+                self._audio_cache[cache_key] = result
+                self._audio_cache.move_to_end(cache_key)
+                while len(self._audio_cache) > self._audio_cache_size:
+                    self._audio_cache.popitem(last=False)
+        return result
+
+
 HTML_PAGE = r"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -804,68 +1540,152 @@ HTML_PAGE = r"""<!DOCTYPE html>
     .empty { text-align: center; padding: 48px; color: var(--muted); }
     a.dl { color: var(--muted); font-size: 12px; text-decoration: none; border: 1px solid var(--border); padding: 4px 8px; border-radius: 6px; }
     a.dl:hover { color: var(--text); border-color: var(--text); }
+    .tab-bar {
+      display: flex; gap: 8px; margin-bottom: 16px; border-bottom: 1px solid var(--border);
+      padding-bottom: 10px;
+    }
+    .tab-btn {
+      background: #172033; color: var(--muted); border: 1px solid var(--border);
+      border-radius: 8px; padding: 9px 18px; font-size: 14px; font-weight: 600; cursor: pointer;
+    }
+    .tab-btn:hover { color: var(--text); border-color: #475569; }
+    .tab-btn.active {
+      background: var(--accent); color: #0f172a; border-color: var(--accent);
+    }
+    .tab-panel { display: none; }
+    .tab-panel.active { display: block; }
+    .ds-tags { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+    .ds-tag-pill {
+      font-size: 11px; padding: 2px 8px; border-radius: 999px;
+      background: rgba(56,189,248,0.12); color: #7dd3fc; border: 1px solid rgba(56,189,248,0.25);
+      cursor: pointer;
+    }
+    .ds-tag-pill:hover { background: rgba(56,189,248,0.25); }
+    .load-more-wrap {
+      display: flex; justify-content: center; align-items: center; gap: 14px;
+      margin-top: 18px; font-size: 13px; color: var(--muted);
+    }
   </style>
 </head>
 <body>
   <div class="container">
     <header>
       <div>
-        <h1>🎧 ASR 评测结果浏览器 & 音频试听器</h1>
-        <div class="meta" id="summaryMeta">正在加载评测目录...</div>
+        <h1>🎧 ASR 数据集 & 评测结果音频试听器</h1>
+        <div class="meta" id="summaryMeta">就绪</div>
       </div>
       <div class="meta" id="countMeta"></div>
     </header>
 
-    <div class="run-bar">
-      <label for="runSelect">评测结果目录</label>
-      <div class="run-filter-wrap">
-        <input id="runFilterInput" type="text" placeholder="搜索筛选目录（空格分隔多关键词）..." autocomplete="off" />
-        <button id="runFilterClear" class="run-filter-clear" type="button" title="清空筛选 (Esc)" onclick="clearRunFilter()">×</button>
+    <div class="tab-bar">
+      <button id="tabBtnDataset" class="tab-btn active" type="button" onclick="switchTab('dataset')">📂 数据集浏览器（懒加载试听）</button>
+      <button id="tabBtnEval" class="tab-btn" type="button" onclick="switchTab('eval')">📊 评测结果对比 & 试听</button>
+    </div>
+
+    <!-- ===================== 第一栏：Dataset 懒加载浏览器 ===================== -->
+    <div id="tabPanelDataset" class="tab-panel active">
+      <div class="run-bar">
+        <label for="dsSelect">数据集</label>
+        <select id="dsSelect" style="min-width:220px; flex:1;"></select>
+        <label for="dsSubsetSelect">子集 / 语种</label>
+        <select id="dsSubsetSelect" style="min-width:120px;"></select>
+        <label for="dsSplitSelect">分片 (Split)</label>
+        <select id="dsSplitSelect" style="min-width:120px;"></select>
+        <button class="secondary" type="button" onclick="loadDatasetList(true)">🔄 刷新</button>
       </div>
-      <select id="runSelect"></select>
-      <span id="runFilterCount" class="run-count"></span>
-      <button id="refreshRunsBtn" class="secondary" onclick="loadRuns(true)">🔄 刷新目录</button>
-    </div>
 
-    <div id="statsStrip" class="stats-strip"></div>
+      <div class="controls">
+        <select id="dsTagColSelect" style="min-width:140px;">
+          <option value="">全部标签列</option>
+        </select>
+        <input id="dsTagValInput" type="text" list="dsTagValDatalist" placeholder="标签值筛选（如 en / FEMALE / accent）..." style="min-width:180px;" />
+        <datalist id="dsTagValDatalist"></datalist>
+        <input id="dsQueryInput" type="text" placeholder="关键词懒加载搜索（文本 / ID），回车搜索..." style="flex:1; min-width:220px;" />
+        <button type="button" onclick="dsSearch(true, false)">🔍 搜索</button>
+        <button class="secondary" type="button" onclick="dsSearch(true, true)">🎲 随机 20 条</button>
+        <button class="secondary" type="button" onclick="dsReset()">重置</button>
+      </div>
 
-    <div class="controls">
-      <input id="searchInput" type="text" placeholder="输入样本 ID（如 BAC009S0770W0259）、参考文本或预测文本，回车搜索..." />
-      <select id="sortSelect">
-        <option value="score_desc">错误率从高到低 (Badcases 优先)</option>
-        <option value="score_asc">错误率从低到高 (最好优先)</option>
-        <option value="id_asc">按样本 ID 排序</option>
-        <option value="dur_desc">按音频时长从长到短</option>
-      </select>
-      <button onclick="doSearch(1)">搜索</button>
-      <button class="secondary" onclick="resetSearch()">重置</button>
-    </div>
-
-    <div id="playerBar" class="player-bar">
-      <div class="player-head">
-        <div class="player-title">
-          <span class="id-text" id="playerId"></span>
-          <span id="playerStatus" class="player-status"></span>
+      <div id="dsPlayerBar" class="player-bar">
+        <div class="player-head">
+          <div class="player-title">
+            <span class="id-text" id="dsPlayerId"></span>
+            <span id="dsPlayerStatus" class="player-status"></span>
+          </div>
+          <div style="display:flex; gap:8px; align-items:center;">
+            <a id="dsPlayerDownload" class="dl" href="#" download>下载音频</a>
+            <button class="secondary" style="padding:4px 10px; font-size:12px;" onclick="dsClosePlayer()">关闭</button>
+          </div>
         </div>
-        <div style="display:flex; gap:8px; align-items:center;">
-          <a id="playerDownload" class="dl" href="#" download>下载音频</a>
-          <button class="secondary" style="padding:4px 10px; font-size:12px;" onclick="closePlayer()">关闭</button>
+        <div class="player-texts">
+          <div><span class="label">TXT:</span><span id="dsPlayerText" class="ref-val"></span></div>
+          <div id="dsPlayerTags" class="ds-tags"></div>
         </div>
+        <audio id="dsAudioPlayer" controls preload="auto"></audio>
+        <div id="dsPlayerErr" class="player-err"></div>
       </div>
-      <div class="player-texts">
-        <div><span class="label">REF:</span><span id="playerRef" class="ref-val"></span></div>
-        <div><span class="label">PRD:</span><span id="playerPred" class="pred-val"></span></div>
+
+      <div id="dsLoading" class="loading-banner">
+        <span class="spinner"></span>
+        <span id="dsLoadingText">正在懒加载数据...</span>
       </div>
-      <audio id="audioPlayer" controls preload="auto"></audio>
-      <div id="playerErr" class="player-err"></div>
+      <div id="dsList" class="list"></div>
+      <div id="dsLoadMoreWrap" class="load-more-wrap"></div>
     </div>
 
-    <div id="listLoading" class="loading-banner">
-      <span class="spinner"></span>
-      <span id="listLoadingText">正在加载评测结果...</span>
+    <!-- ===================== 第二栏：评测结果浏览器（与原版完全一致） ===================== -->
+    <div id="tabPanelEval" class="tab-panel">
+      <div class="run-bar">
+        <label for="runSelect">评测结果目录</label>
+        <div class="run-filter-wrap">
+          <input id="runFilterInput" type="text" placeholder="搜索筛选目录（空格分隔多关键词）..." autocomplete="off" />
+          <button id="runFilterClear" class="run-filter-clear" type="button" title="清空筛选 (Esc)" onclick="clearRunFilter()">×</button>
+        </div>
+        <select id="runSelect"></select>
+        <span id="runFilterCount" class="run-count"></span>
+        <button id="refreshRunsBtn" class="secondary" onclick="loadRuns(true)">🔄 刷新目录</button>
+      </div>
+
+      <div id="statsStrip" class="stats-strip"></div>
+
+      <div class="controls">
+        <input id="searchInput" type="text" placeholder="输入样本 ID（如 BAC009S0770W0259）、参考文本或预测文本，回车搜索..." />
+        <select id="sortSelect">
+          <option value="score_desc">错误率从高到低 (Badcases 优先)</option>
+          <option value="score_asc">错误率从低到高 (最好优先)</option>
+          <option value="id_asc">按样本 ID 排序</option>
+          <option value="dur_desc">按音频时长从长到短</option>
+        </select>
+        <button onclick="doSearch(1)">搜索</button>
+        <button class="secondary" onclick="resetSearch()">重置</button>
+      </div>
+
+      <div id="playerBar" class="player-bar">
+        <div class="player-head">
+          <div class="player-title">
+            <span class="id-text" id="playerId"></span>
+            <span id="playerStatus" class="player-status"></span>
+          </div>
+          <div style="display:flex; gap:8px; align-items:center;">
+            <a id="playerDownload" class="dl" href="#" download>下载音频</a>
+            <button class="secondary" style="padding:4px 10px; font-size:12px;" onclick="closePlayer()">关闭</button>
+          </div>
+        </div>
+        <div class="player-texts">
+          <div><span class="label">REF:</span><span id="playerRef" class="ref-val"></span></div>
+          <div><span class="label">PRD:</span><span id="playerPred" class="pred-val"></span></div>
+        </div>
+        <audio id="audioPlayer" controls preload="auto"></audio>
+        <div id="playerErr" class="player-err"></div>
+      </div>
+
+      <div id="listLoading" class="loading-banner">
+        <span class="spinner"></span>
+        <span id="listLoadingText">正在加载评测结果...</span>
+      </div>
+      <div id="list" class="list"></div>
+      <div id="pagination" class="pagination"></div>
     </div>
-    <div id="list" class="list"></div>
-    <div id="pagination" class="pagination"></div>
   </div>
 
   <script>
@@ -1312,14 +2132,313 @@ HTML_PAGE = r"""<!DOCTYPE html>
     document.getElementById("sortSelect").addEventListener("change", () => doSearch(1));
 
     bindAudioEvents();
-    loadRuns(false);
+
+    // ===================== Tab Switcher & Tab 1: Dataset Explorer =====================
+    let activeTab = "dataset";
+    let evalInitialized = false;
+    let dsInitialized = false;
+    let dsListAll = [];
+    let dsCurrentInfo = null;
+    let dsCurrentItems = [];
+    let dsNextCursor = 0;
+    let dsHasMore = false;
+    let dsTotalRows = null;
+    let dsTagValuesMap = {};
+    let dsPlayingRowIdx = null;
+    let dsSearchController = null;
+
+    function switchTab(tab) {
+      activeTab = tab;
+      document.getElementById("tabBtnDataset").classList.toggle("active", tab === "dataset");
+      document.getElementById("tabBtnEval").classList.toggle("active", tab === "eval");
+      document.getElementById("tabPanelDataset").classList.toggle("active", tab === "dataset");
+      document.getElementById("tabPanelEval").classList.toggle("active", tab === "eval");
+      if (tab === "eval") {
+        dsClosePlayer();
+        if (!evalInitialized) {
+          evalInitialized = true;
+          loadRuns(false);
+        }
+      } else {
+        closePlayer();
+        if (!dsInitialized) {
+          dsInitialized = true;
+          loadDatasetList(false);
+        }
+      }
+    }
+
+    function setDsLoading(show, text = "正在懒加载数据...") {
+      const el = document.getElementById("dsLoading");
+      document.getElementById("dsLoadingText").textContent = text;
+      el.classList.toggle("active", show);
+    }
+
+    async function loadDatasetList(refresh = false) {
+      setDsLoading(true, "正在扫描数据集列表...");
+      try {
+        const resp = await fetch(`/api/ds/list${refresh ? "?refresh=1" : ""}`);
+        const data = await resp.json();
+        dsListAll = data.datasets || [];
+        const sel = document.getElementById("dsSelect");
+        if (!dsListAll.length) {
+          sel.innerHTML = '<option value="">未发现数据集（请传 --datasets_dir /lizhou/data 或 --eval_data）</option>';
+          document.getElementById("dsSubsetSelect").innerHTML = "";
+          document.getElementById("dsSplitSelect").innerHTML = "";
+          document.getElementById("dsList").innerHTML =
+            '<div class="empty">当前未配置数据集目录。启动时加上 <code>--datasets_dir /lizhou/data</code> 即可在此懒加载浏览全部数据集。</div>';
+          document.getElementById("dsLoadMoreWrap").innerHTML = "";
+          setDsLoading(false);
+          if (!refresh && !evalInitialized) {
+            // Auto-switch to Tab 2 if no datasets configured
+            switchTab("eval");
+          }
+          return;
+        }
+        const prev = sel.value;
+        sel.innerHTML = dsListAll.map(d => `<option value="${esc(d.id)}">${esc(d.name)} [${esc(d.kind)}]</option>`).join("");
+        sel.value = (prev && dsListAll.some(d => d.id === prev)) ? prev : dsListAll[0].id;
+        await onDatasetChanged();
+      } catch (err) {
+        setDsLoading(false);
+        document.getElementById("dsList").innerHTML = `<div class="empty">加载数据集列表失败：${esc(err.message)}</div>`;
+      }
+    }
+
+    async function onDatasetChanged() {
+      const dsId = document.getElementById("dsSelect").value;
+      if (!dsId) return;
+      dsClosePlayer();
+      setDsLoading(true, `正在读取 ${dsId} 元信息...`);
+      try {
+        const resp = await fetch(`/api/ds/info?ds=${encodeURIComponent(dsId)}`);
+        const info = await resp.json();
+        if (info.error) throw new Error(info.error);
+        dsCurrentInfo = info;
+        const subSel = document.getElementById("dsSubsetSelect");
+        const subsets = info.subsets || ["default"];
+        subSel.innerHTML = subsets.map(s => `<option value="${esc(s)}">${esc(s)}</option>`).join("");
+        subSel.value = subsets[0];
+        populateSplitsForSubset();
+        await dsSearch(true, false);
+      } catch (err) {
+        setDsLoading(false);
+        document.getElementById("dsList").innerHTML = `<div class="empty">读取数据集元信息失败：${esc(err.message)}</div>`;
+      }
+    }
+
+    function populateSplitsForSubset() {
+      if (!dsCurrentInfo) return;
+      const subset = document.getElementById("dsSubsetSelect").value || "default";
+      const splits = (dsCurrentInfo.splits_by_subset && dsCurrentInfo.splits_by_subset[subset]) || ["train"];
+      const spSel = document.getElementById("dsSplitSelect");
+      spSel.innerHTML = splits.map(s => `<option value="${esc(s)}">${esc(s)}</option>`).join("");
+      spSel.value = splits[0];
+    }
+
+    function updateTagDatalist() {
+      const col = document.getElementById("dsTagColSelect").value;
+      const dl = document.getElementById("dsTagValDatalist");
+      const vals = (col && dsTagValuesMap[col]) ? dsTagValuesMap[col] : [];
+      dl.innerHTML = vals.map(v => `<option value="${esc(v)}"></option>`).join("");
+    }
+
+    function populateTagColumns(tagCols, tagValues) {
+      dsTagValuesMap = tagValues || {};
+      const sel = document.getElementById("dsTagColSelect");
+      const prev = sel.value;
+      const opts = ['<option value="">标签列（可选）</option>']
+        .concat((tagCols || []).map(c => `<option value="${esc(c)}">${esc(c)}</option>`));
+      sel.innerHTML = opts.join("");
+      if (prev && (tagCols || []).includes(prev)) {
+        sel.value = prev;
+      }
+      updateTagDatalist();
+    }
+
+    function filterByTagPill(col, val) {
+      document.getElementById("dsTagColSelect").value = col;
+      updateTagDatalist();
+      document.getElementById("dsTagValInput").value = val;
+      dsSearch(true, false);
+    }
+
+    function dsReset() {
+      document.getElementById("dsTagColSelect").value = "";
+      document.getElementById("dsTagValInput").value = "";
+      document.getElementById("dsQueryInput").value = "";
+      updateTagDatalist();
+      dsSearch(true, false);
+    }
+
+    async function dsSearch(reset = true, randomMode = false) {
+      const dsId = document.getElementById("dsSelect").value;
+      const subset = document.getElementById("dsSubsetSelect").value || "default";
+      const split = document.getElementById("dsSplitSelect").value || "train";
+      if (!dsId) return;
+
+      if (dsSearchController) dsSearchController.abort();
+      dsSearchController = new AbortController();
+
+      const cursor = reset ? 0 : dsNextCursor;
+      const q = document.getElementById("dsQueryInput").value;
+      const tagCol = document.getElementById("dsTagColSelect").value;
+      const tagVal = document.getElementById("dsTagValInput").value;
+
+      setDsLoading(true, randomMode ? "正在随机抽样 20 条..." : (reset ? "正在懒加载前 20 条..." : "正在继续向后懒加载..."));
+      try {
+        const url = `/api/ds/items?ds=${encodeURIComponent(dsId)}&subset=${encodeURIComponent(subset)}&split=${encodeURIComponent(split)}&cursor=${cursor}&limit=20&q=${encodeURIComponent(q)}&tag_col=${encodeURIComponent(tagCol)}&tag_val=${encodeURIComponent(tagVal)}&random=${randomMode ? "1" : "0"}`;
+        const resp = await fetch(url, { signal: dsSearchController.signal });
+        const data = await resp.json();
+        if (data.error) throw new Error(data.error);
+
+        populateTagColumns(data.tag_cols || [], data.tag_values || {});
+        if (reset) {
+          dsCurrentItems = data.items || [];
+        } else {
+          dsCurrentItems = dsCurrentItems.concat(data.items || []);
+        }
+        dsNextCursor = data.next_cursor || 0;
+        dsHasMore = Boolean(data.has_more);
+        dsTotalRows = data.total_rows;
+
+        document.getElementById("summaryMeta").textContent =
+          `数据集: ${dsId} / ${subset} / ${split}` + (dsTotalRows !== null ? ` (共 ${dsTotalRows.toLocaleString()} 条)` : "");
+        document.getElementById("countMeta").textContent =
+          `当前已加载 ${dsCurrentItems.length} 条` + (dsTotalRows !== null ? ` | 已扫描至第 ${data.scanned_to} 行` : "");
+
+        renderDsItems(dsId, subset, split, randomMode);
+      } catch (err) {
+        if (err && err.name === "AbortError") return;
+        document.getElementById("dsList").innerHTML = `<div class="empty">加载失败：${esc(err.message)}</div>`;
+      } finally {
+        setDsLoading(false);
+      }
+    }
+
+    function renderDsItems(dsId, subset, split, randomMode) {
+      const listEl = document.getElementById("dsList");
+      const moreEl = document.getElementById("dsLoadMoreWrap");
+      if (!dsCurrentItems.length) {
+        listEl.innerHTML = '<div class="empty">当前扫描窗口内未命中匹配样本；可点击下方继续向后懒加载，或修改筛选条件。</div>';
+      } else {
+        listEl.innerHTML = dsCurrentItems.map((item, idx) => {
+          const isPlaying = item.row_idx === dsPlayingRowIdx ? " playing" : "";
+          const durHtml = item.duration !== null && item.duration !== undefined
+            ? `<span class="badge dur">${Number(item.duration).toFixed(2)}s</span>` : "";
+          const audioUrl = `/api/ds/audio?ds=${encodeURIComponent(dsId)}&subset=${encodeURIComponent(subset)}&split=${encodeURIComponent(split)}&idx=${item.row_idx}`;
+          const tagsHtml = Object.entries(item.tags || {}).map(([k, v]) =>
+            `<span class="ds-tag-pill" title="点击按此标签筛选" onclick='filterByTagPill(${JSON.stringify(k)}, ${JSON.stringify(String(v))})'>${esc(k)}: ${esc(v)}</span>`
+          ).join("");
+          const altHtml = Object.entries(item.alt_texts || {}).map(([k, v]) =>
+            `<div class="text-row" style="font-size:12px; color:var(--muted);"><span class="tag" style="width:auto; margin-right:6px;">${esc(k)}</span>${esc(v)}</div>`
+          ).join("");
+          return `
+            <div class="item${isPlaying}" data-ds-idx="${item.row_idx}">
+              <div class="item-top">
+                <span class="id-text">#${item.row_idx}  ${esc(item.id)}</span>
+                <div class="badges">
+                  ${durHtml}
+                  <button type="button" style="padding:4px 10px; font-size:12px;"
+                    onclick="dsPlayItem(${idx})">▶ 试听</button>
+                  <a class="dl" href="${audioUrl}&download=1" download>下载</a>
+                </div>
+              </div>
+              <div class="text-row"><span class="tag">TXT</span><span class="ref-val">${esc(item.text || "(无文本)")}</span></div>
+              ${altHtml}
+              ${tagsHtml ? `<div class="ds-tags">${tagsHtml}</div>` : ""}
+            </div>`;
+        }).join("");
+      }
+
+      if (randomMode) {
+        moreEl.innerHTML = `<button class="secondary" type="button" onclick="dsSearch(true, true)">🎲 再随机抽 20 条</button>`;
+      } else if (dsHasMore) {
+        moreEl.innerHTML = `
+          <button type="button" onclick="dsSearch(false, false)">⬇️ 继续向后懒加载 20 条</button>
+          <span>已展示 ${dsCurrentItems.length} 条${dsTotalRows !== null ? ` / 总计 ${dsTotalRows.toLocaleString()} 条` : ""}</span>`;
+      } else {
+        moreEl.innerHTML = dsCurrentItems.length ? `<span>已到达末尾（共展示 ${dsCurrentItems.length} 条）</span>` : "";
+      }
+    }
+
+    function dsPlayItem(localListIdx) {
+      const item = dsCurrentItems[localListIdx];
+      if (!item) return;
+      const dsId = document.getElementById("dsSelect").value;
+      const subset = document.getElementById("dsSubsetSelect").value || "default";
+      const split = document.getElementById("dsSplitSelect").value || "train";
+      dsPlayingRowIdx = item.row_idx;
+
+      const bar = document.getElementById("dsPlayerBar");
+      const player = document.getElementById("dsAudioPlayer");
+      const errEl = document.getElementById("dsPlayerErr");
+      const statusEl = document.getElementById("dsPlayerStatus");
+      errEl.style.display = "none";
+      statusEl.textContent = "加载中...";
+
+      const url = `/api/ds/audio?ds=${encodeURIComponent(dsId)}&subset=${encodeURIComponent(subset)}&split=${encodeURIComponent(split)}&idx=${item.row_idx}`;
+      document.getElementById("dsPlayerId").textContent = `[${dsId}/${subset}/${split} #${item.row_idx}]  ${item.id}`;
+      document.getElementById("dsPlayerText").textContent = item.text || "(无文本)";
+      document.getElementById("dsPlayerTags").innerHTML = Object.entries(item.tags || {}).map(([k, v]) =>
+        `<span class="ds-tag-pill">${esc(k)}: ${esc(v)}</span>`
+      ).join("");
+      document.getElementById("dsPlayerDownload").href = url + "&download=1";
+      bar.classList.add("active");
+
+      player.oncanplay = () => { statusEl.textContent = "已就绪"; };
+      player.onplaying = () => { statusEl.textContent = "播放中"; };
+      player.onpause = () => { statusEl.textContent = "已暂停"; };
+      player.onerror = async () => {
+        statusEl.textContent = "加载失败";
+        try {
+          const r = await fetch(url);
+          if (!r.ok) {
+            const j = await r.json().catch(() => ({}));
+            errEl.textContent = "音频加载失败：" + (j.error || r.statusText);
+            errEl.style.display = "block";
+          }
+        } catch (e) {}
+      };
+      player.src = url;
+      player.play().catch(() => {});
+      document.querySelectorAll("#dsList .item").forEach(el => {
+        el.classList.toggle("playing", Number(el.dataset.dsIdx) === item.row_idx);
+      });
+    }
+
+    function dsClosePlayer() {
+      const player = document.getElementById("dsAudioPlayer");
+      if (player) player.pause();
+      const bar = document.getElementById("dsPlayerBar");
+      if (bar) bar.classList.remove("active");
+      dsPlayingRowIdx = null;
+    }
+
+    document.getElementById("dsSelect").addEventListener("change", () => onDatasetChanged());
+    document.getElementById("dsSubsetSelect").addEventListener("change", () => {
+      populateSplitsForSubset();
+      dsSearch(true, false);
+    });
+    document.getElementById("dsSplitSelect").addEventListener("change", () => dsSearch(true, false));
+    document.getElementById("dsTagColSelect").addEventListener("change", () => updateTagDatalist());
+    document.getElementById("dsTagValInput").addEventListener("keydown", e => {
+      if (e.key === "Enter") dsSearch(true, false);
+    });
+    document.getElementById("dsQueryInput").addEventListener("keydown", e => {
+      if (e.key === "Enter") dsSearch(true, false);
+    });
+
+    // Initialize Tab 1 (auto-falls back to Tab 2 if no datasets discovered)
+    dsInitialized = true;
+    loadDatasetList(false);
   </script>
 </body>
 </html>
 """
 
 
-def make_handler(manager: EvalRunManager):
+def make_handler(manager: Optional[EvalRunManager], ds_explorer: DatasetExplorerManager):
     class Handler(BaseHTTPRequestHandler):
         # HTTP/1.1 enables persistent Keep-Alive connections, avoiding repeated
         # SSH tunnel channel setups on every API call and audio Range request.
@@ -1384,7 +2503,115 @@ def make_handler(manager: EvalRunManager):
 
             qs = urllib.parse.parse_qs(parsed.query)
 
+            if parsed.path == "/api/ds/list":
+                refresh = qs.get("refresh", ["0"])[0] == "1"
+                datasets_list = ds_explorer.refresh_datasets() if refresh else ds_explorer.list_datasets()
+                self._send_json({"datasets": datasets_list})
+                return
+
+            if parsed.path == "/api/ds/info":
+                ds_id = qs.get("ds", [""])[0]
+                if not ds_id:
+                    self._send_json({"error": "Missing 'ds' query parameter."}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                try:
+                    self._send_json(ds_explorer.get_dataset_info(ds_id))
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, status=HTTPStatus.NOT_FOUND)
+                return
+
+            if parsed.path == "/api/ds/items":
+                ds_id = qs.get("ds", [""])[0]
+                subset = qs.get("subset", ["default"])[0] or "default"
+                split = qs.get("split", ["train"])[0] or "train"
+                cursor = int(qs.get("cursor", ["0"])[0])
+                limit = int(qs.get("limit", ["20"])[0])
+                q = qs.get("q", [""])[0]
+                tag_col = qs.get("tag_col", [""])[0]
+                tag_val = qs.get("tag_val", [""])[0]
+                random_sample = qs.get("random", ["0"])[0] == "1"
+                if not ds_id:
+                    self._send_json({"error": "Missing 'ds' query parameter."}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                try:
+                    res = ds_explorer.query_items(
+                        ds_id=ds_id,
+                        subset=subset,
+                        split=split,
+                        cursor=cursor,
+                        limit=limit,
+                        query=q,
+                        tag_col=tag_col,
+                        tag_val=tag_val,
+                        random_sample=random_sample,
+                    )
+                    self._send_json(res)
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                return
+
+            if parsed.path == "/api/ds/audio":
+                ds_id = qs.get("ds", [""])[0]
+                subset = qs.get("subset", ["default"])[0] or "default"
+                split = qs.get("split", ["train"])[0] or "train"
+                row_idx_raw = qs.get("idx", [""])[0]
+                download = qs.get("download", ["0"])[0] == "1"
+                if not ds_id or not row_idx_raw:
+                    self._send_json({"error": "Missing 'ds' or 'idx' parameter."}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                try:
+                    data, mime, fname = ds_explorer.get_audio_bytes(
+                        ds_id=ds_id,
+                        subset=subset,
+                        split=split,
+                        row_idx=int(row_idx_raw),
+                    )
+                except FileNotFoundError as exc:
+                    self._send_json({"error": str(exc)}, status=HTTPStatus.NOT_FOUND)
+                    return
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+                    return
+
+                total = len(data)
+                cache_header = ("Cache-Control", "private, max-age=3600")
+                range_header = self.headers.get("Range")
+                if range_header and range_header.startswith("bytes=") and not download:
+                    range_spec = range_header[len("bytes=") :].split(",")[0].strip()
+                    start_s, _, end_s = range_spec.partition("-")
+                    start = int(start_s) if start_s else 0
+                    end = int(end_s) if end_s else total - 1
+                    end = min(end, total - 1)
+                    if start > end or start >= total:
+                        self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                        self.send_header("Content-Range", f"bytes */{total}")
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    chunk = data[start : end + 1]
+                    self._send_bytes(
+                        chunk,
+                        content_type=mime,
+                        status=HTTPStatus.PARTIAL_CONTENT,
+                        extra_headers=[
+                            ("Accept-Ranges", "bytes"),
+                            ("Content-Range", f"bytes {start}-{end}/{total}"),
+                            cache_header,
+                        ],
+                    )
+                    return
+
+                headers: List[Tuple[str, str]] = [("Accept-Ranges", "bytes"), cache_header]
+                if download:
+                    safe_name = urllib.parse.quote(fname)
+                    headers.append(("Content-Disposition", f"attachment; filename*=UTF-8''{safe_name}"))
+                self._send_bytes(data, content_type=mime, status=HTTPStatus.OK, extra_headers=headers)
+                return
+
             if parsed.path == "/api/runs":
+                if manager is None:
+                    self._send_json({"runs": []})
+                    return
                 refresh = qs.get("refresh", ["0"])[0] == "1"
                 q = qs.get("q", [""])[0]
                 if refresh:
@@ -1394,6 +2621,9 @@ def make_handler(manager: EvalRunManager):
                 return
 
             if parsed.path == "/api/records":
+                if manager is None:
+                    self._send_json({"error": "No evaluation outputs_dir configured."}, status=HTTPStatus.NOT_FOUND)
+                    return
                 run_id = qs.get("run", [""])[0] or None
                 q = qs.get("q", [""])[0]
                 sort_by = qs.get("sort", ["score_desc"])[0]
@@ -1416,6 +2646,9 @@ def make_handler(manager: EvalRunManager):
                 return
 
             if parsed.path == "/api/audio":
+                if manager is None:
+                    self._send_json({"error": "No evaluation outputs_dir configured."}, status=HTTPStatus.NOT_FOUND)
+                    return
                 run_id = qs.get("run", [""])[0] or None
                 sample_id = qs.get("id", [""])[0]
                 download = qs.get("download", ["0"])[0] == "1"
@@ -1481,6 +2714,18 @@ def parse_args() -> argparse.Namespace:
         description="Interactive Web UI to browse multiple eval output directories and listen to audio."
     )
     parser.add_argument(
+        "--datasets_dir",
+        type=str,
+        default=None,
+        help="Optional root directory of raw datasets to browse lazily in Tab 1 (e.g. /lizhou/data).",
+    )
+    parser.add_argument(
+        "--browse_data",
+        nargs="+",
+        default=[],
+        help="Optional explicit dataset path(s) (HF dir / JSONL dir / JSONL file) to browse lazily in Tab 1.",
+    )
+    parser.add_argument(
         "--outputs_dir",
         type=str,
         default=None,
@@ -1535,18 +2780,21 @@ def main() -> None:
         default_dir = Path("outputs")
         if default_dir.is_dir():
             outputs_dir = default_dir
-        else:
-            raise ValueError("Please provide --outputs_dir <dir> or --eval_results <file>.")
 
     ds_specs: List[Dict[str, Any]] = []
+    extra_browse_paths: List[str] = list(args.browse_data or [])
     for cfg_path in args.data_cfg:
         cfg = load_config(data_cfg=cfg_path, overrides=args.override)
         raw_spec = cfg.get("data", {}).get("eval") or cfg.get("data", {}).get("val")
         if raw_spec is not None:
             ds_specs.append(dict(raw_spec))
+            p_cand = raw_spec.get("path") or raw_spec.get("manifest_path") or raw_spec.get("data_dir")
+            if p_cand:
+                extra_browse_paths.append(str(p_cand))
 
     fmap = _parse_field_map(args.field_map)
     for raw_src in args.eval_data:
+        extra_browse_paths.append(raw_src)
         ds_specs.append(
             _parse_eval_data_arg(
                 raw_src,
@@ -1557,14 +2805,28 @@ def main() -> None:
             )
         )
 
-    audio_resolver = MultiAudioResolver(ds_specs=ds_specs, audio_root=args.audio_root)
-    manager = EvalRunManager(
-        outputs_dir=outputs_dir,
-        eval_results_path=eval_results_path,
-        audio_resolver=audio_resolver,
+    datasets_dir = Path(args.datasets_dir) if args.datasets_dir else None
+    ds_explorer = DatasetExplorerManager(
+        datasets_dir=datasets_dir,
+        extra_paths=extra_browse_paths,
+        audio_root=args.audio_root,
     )
 
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(manager))
+    manager: Optional[EvalRunManager] = None
+    if outputs_dir is not None or eval_results_path is not None:
+        audio_resolver = MultiAudioResolver(ds_specs=ds_specs, audio_root=args.audio_root)
+        manager = EvalRunManager(
+            outputs_dir=outputs_dir,
+            eval_results_path=eval_results_path,
+            audio_resolver=audio_resolver,
+        )
+
+    if manager is None and not ds_explorer.list_datasets():
+        raise ValueError(
+            "Please provide at least one of --datasets_dir, --browse_data, --outputs_dir, or --eval_results."
+        )
+
+    server = ThreadingHTTPServer((args.host, args.port), make_handler(manager, ds_explorer))
     print("=" * 72)
     print(f"Audio Eval Browser running at: http://127.0.0.1:{args.port}")
     print(f"If on remote Linux server, forward port locally via:")
