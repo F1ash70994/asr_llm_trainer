@@ -1138,12 +1138,12 @@ class DatasetExplorerManager:
             next_cursor = end
             has_more = end < total
         else:
-            # True lazy chunked search starting from cursor, stopping as soon as `limit` matches found
-            scan_limit = min(total, cursor + max_scan)
-            chunk_size = 2048
+            # Global lazy chunked search starting from cursor: scans until `limit` matches are found
+            # or the end of the dataset is reached (no artificial max_scan cutoff).
+            chunk_size = 4096
             pos = cursor
-            while pos < scan_limit and len(items) < limit:
-                chunk_end = min(scan_limit, pos + chunk_size)
+            while pos < total and len(items) < limit:
+                chunk_end = min(total, pos + chunk_size)
                 chunk_cols = meta_ds[pos:chunk_end]
                 n_chunk = chunk_end - pos
                 for local_i in range(n_chunk):
@@ -1258,11 +1258,11 @@ class DatasetExplorerManager:
                 "items": items,
             }
 
-        # Cursor is byte offset for JSONL -> instant O(1) seek with zero full-file scan!
+        # Cursor is byte offset for JSONL -> instant O(1) seek, then scan globally until `limit` matches or EOF!
         scanned_lines = 0
         with path.open("rb") as f:
             f.seek(cursor)
-            while scanned_lines < max_scan and len(items) < limit:
+            while len(items) < limit:
                 line_offset = f.tell()
                 raw = f.readline()
                 if not raw:
@@ -1271,6 +1271,13 @@ class DatasetExplorerManager:
                 line = raw.decode("utf-8", errors="ignore").strip()
                 if not line:
                     continue
+                # Fast pre-filter before json.loads when no \u escapes are present
+                if (q or (t_col and t_val)) and "\\u" not in line:
+                    low_line = line.lower()
+                    if q and q not in low_line:
+                        continue
+                    if t_col and t_val and t_val not in low_line:
+                        continue
                 try:
                     obj = json.loads(line)
                 except Exception:
@@ -1591,7 +1598,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <select id="dsSubsetSelect" style="min-width:120px;"></select>
         <label for="dsSplitSelect">分片 (Split)</label>
         <select id="dsSplitSelect" style="min-width:120px;"></select>
-        <button class="secondary" type="button" onclick="loadDatasetList(true)">🔄 刷新</button>
+        <button id="dsRefreshBtn" class="secondary" type="button" onclick="loadDatasetList(true)">🔄 刷新</button>
       </div>
 
       <div class="controls">
@@ -1879,7 +1886,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     }
 
     function syncPlayButtons() {
-      document.querySelectorAll(".item").forEach(el => {
+      document.querySelectorAll("#list .item").forEach(el => {
         const isCurrent = el.dataset.id === currentPlayingId;
         el.classList.toggle("playing", isCurrent);
         const btn = el.querySelector(".play-btn");
@@ -2145,7 +2152,14 @@ HTML_PAGE = r"""<!DOCTYPE html>
     let dsTotalRows = null;
     let dsTagValuesMap = {};
     let dsPlayingRowIdx = null;
+    let dsAudioLoadState = "idle"; // "idle" | "loading" | "playing" | "ready" | "error"
+    let dsAudioLoadStartMs = 0;
+    let dsInfoController = null;
     let dsSearchController = null;
+    let dsSearchSeq = 0;
+    let dsIsAppending = false;
+    let dsRandomMode = false;
+    let dsScrollObserver = null;
 
     function switchTab(tab) {
       activeTab = tab;
@@ -2168,14 +2182,102 @@ HTML_PAGE = r"""<!DOCTYPE html>
       }
     }
 
-    function setDsLoading(show, text = "正在懒加载数据...") {
-      const el = document.getElementById("dsLoading");
-      document.getElementById("dsLoadingText").textContent = text;
-      el.classList.toggle("active", show);
+    function setDsLoading(isLoading, message = "正在懒加载数据...") {
+      const banner = document.getElementById("dsLoading");
+      const textEl = document.getElementById("dsLoadingText");
+      const listEl = document.getElementById("dsList");
+      if (textEl) textEl.textContent = message;
+      if (banner) banner.classList.toggle("visible", isLoading);
+      if (listEl) listEl.classList.toggle("loading", isLoading);
+    }
+
+    function setDsPlayerStatus(state, text = "") {
+      dsAudioLoadState = state;
+      const el = document.getElementById("dsPlayerStatus");
+      if (el) {
+        if (!text || state === "idle") {
+          el.className = "player-status";
+          el.innerHTML = "";
+        } else if (state === "loading") {
+          el.className = "player-status visible loading";
+          el.innerHTML = `<span class="spinner"></span><span>${esc(text)}</span>`;
+        } else if (state === "playing" || state === "ready") {
+          el.className = "player-status visible ready";
+          el.textContent = text;
+        } else {
+          el.className = "player-status visible error";
+          el.textContent = text;
+        }
+      }
+      syncDsPlayButtons();
+    }
+
+    function syncDsPlayButtons() {
+      document.querySelectorAll("#dsList .item").forEach(el => {
+        const isCurrent = dsPlayingRowIdx !== null && Number(el.dataset.dsIdx) === dsPlayingRowIdx;
+        el.classList.toggle("playing", isCurrent);
+        const btn = el.querySelector(".play-btn");
+        if (!btn) return;
+        btn.classList.remove("loading", "playing");
+        if (isCurrent && dsAudioLoadState === "loading") {
+          btn.classList.add("loading");
+          btn.innerHTML = '<span class="spinner"></span> 加载中...';
+        } else if (isCurrent && dsAudioLoadState === "playing") {
+          btn.classList.add("playing");
+          btn.textContent = "🔊 播放中";
+        } else {
+          btn.textContent = "▶ 试听";
+        }
+      });
+    }
+
+    function bindDsAudioEvents() {
+      const player = document.getElementById("dsAudioPlayer");
+      player.addEventListener("loadstart", () => {
+        if (dsPlayingRowIdx === null) return;
+        setDsPlayerStatus("loading", "正在加载音频...");
+      });
+      player.addEventListener("waiting", () => {
+        if (dsPlayingRowIdx === null) return;
+        setDsPlayerStatus("loading", "正在缓冲音频...");
+      });
+      player.addEventListener("canplay", () => {
+        if (dsPlayingRowIdx === null) return;
+        const elapsed = dsAudioLoadStartMs ? ((performance.now() - dsAudioLoadStartMs) / 1000).toFixed(2) : null;
+        if (player.paused) {
+          setDsPlayerStatus("ready", elapsed ? `已就绪 (${elapsed}s)` : "已就绪");
+        } else {
+          setDsPlayerStatus("playing", elapsed ? `播放中 (${elapsed}s)` : "播放中");
+        }
+      });
+      player.addEventListener("playing", () => {
+        if (dsPlayingRowIdx === null) return;
+        const elapsed = dsAudioLoadStartMs ? ((performance.now() - dsAudioLoadStartMs) / 1000).toFixed(2) : null;
+        dsAudioLoadStartMs = 0;
+        setDsPlayerStatus("playing", elapsed ? `播放中 (${elapsed}s)` : "播放中");
+      });
+      player.addEventListener("pause", () => {
+        if (dsPlayingRowIdx === null || dsAudioLoadState === "loading" || dsAudioLoadState === "error") return;
+        setDsPlayerStatus("ready", "已暂停");
+      });
+      player.addEventListener("ended", () => {
+        if (dsPlayingRowIdx === null) return;
+        setDsPlayerStatus("ready", "播放完成");
+      });
+    }
+
+    function getDsDisplayName(dsId) {
+      const found = dsListAll.find(d => d.id === dsId);
+      return found ? found.name : dsId;
     }
 
     async function loadDatasetList(refresh = false) {
-      setDsLoading(true, "正在扫描数据集列表...");
+      const btn = document.getElementById("dsRefreshBtn");
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "⏳ 刷新中...";
+      }
+      setDsLoading(true, refresh ? "正在刷新数据集列表..." : "正在扫描数据集列表...");
       try {
         const resp = await fetch(`/api/ds/list${refresh ? "?refresh=1" : ""}`);
         const data = await resp.json();
@@ -2202,17 +2304,45 @@ HTML_PAGE = r"""<!DOCTYPE html>
       } catch (err) {
         setDsLoading(false);
         document.getElementById("dsList").innerHTML = `<div class="empty">加载数据集列表失败：${esc(err.message)}</div>`;
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = "🔄 刷新";
+        }
       }
     }
 
     async function onDatasetChanged() {
       const dsId = document.getElementById("dsSelect").value;
       if (!dsId) return;
+      const dsName = getDsDisplayName(dsId);
+
+      // Abort any previous in-flight dataset info or items request
+      if (dsInfoController) dsInfoController.abort();
+      if (dsSearchController) dsSearchController.abort();
+      dsIsAppending = false;
+      dsHasMore = false;
+      const infoCtrl = new AbortController();
+      dsInfoController = infoCtrl;
+      const seq = ++dsSearchSeq;
+
       dsClosePlayer();
-      setDsLoading(true, `正在读取 ${dsId} 元信息...`);
+      // Reset filters from previous dataset so the new dataset displays immediately
+      document.getElementById("dsTagColSelect").innerHTML = '<option value="">标签列（可选）</option>';
+      document.getElementById("dsTagValInput").value = "";
+      document.getElementById("dsQueryInput").value = "";
+      dsTagValuesMap = {};
+      updateTagDatalist();
+
+      document.getElementById("dsLoadMoreWrap").innerHTML = "";
+      document.getElementById("summaryMeta").textContent = `正在切换数据集: ${dsName} ...`;
+      document.getElementById("countMeta").textContent = "";
+      setDsLoading(true, `正在加载数据集 [${dsName}] 的元信息与音频列表...`);
+
       try {
-        const resp = await fetch(`/api/ds/info?ds=${encodeURIComponent(dsId)}`);
+        const resp = await fetch(`/api/ds/info?ds=${encodeURIComponent(dsId)}`, { signal: infoCtrl.signal });
         const info = await resp.json();
+        if (seq !== dsSearchSeq) return;
         if (info.error) throw new Error(info.error);
         dsCurrentInfo = info;
         const subSel = document.getElementById("dsSubsetSelect");
@@ -2222,8 +2352,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
         populateSplitsForSubset();
         await dsSearch(true, false);
       } catch (err) {
-        setDsLoading(false);
-        document.getElementById("dsList").innerHTML = `<div class="empty">读取数据集元信息失败：${esc(err.message)}</div>`;
+        if (err && err.name === "AbortError") return;
+        if (seq === dsSearchSeq) {
+          setDsLoading(false);
+          document.getElementById("summaryMeta").textContent = `加载失败: ${dsName}`;
+          document.getElementById("dsList").innerHTML = `<div class="empty">读取数据集元信息失败：${esc(err.message)}</div>`;
+        }
       }
     }
 
@@ -2271,126 +2405,219 @@ HTML_PAGE = r"""<!DOCTYPE html>
       dsSearch(true, false);
     }
 
+    function buildDsItemHtml(item, idx, dsId, subset, split) {
+      const isPlaying = dsPlayingRowIdx !== null && item.row_idx === dsPlayingRowIdx ? " playing" : "";
+      const durHtml = item.duration !== null && item.duration !== undefined
+        ? `<span class="badge dur">${Number(item.duration).toFixed(2)}s</span>` : "";
+      const audioUrl = `/api/ds/audio?ds=${encodeURIComponent(dsId)}&subset=${encodeURIComponent(subset)}&split=${encodeURIComponent(split)}&idx=${item.row_idx}`;
+      const tagsHtml = Object.entries(item.tags || {}).map(([k, v]) =>
+        `<span class="ds-tag-pill" title="点击按此标签筛选" onclick='filterByTagPill(${JSON.stringify(k)}, ${JSON.stringify(String(v))})'>${esc(k)}: ${esc(v)}</span>`
+      ).join("");
+      const altHtml = Object.entries(item.alt_texts || {}).map(([k, v]) =>
+        `<div class="text-row" style="font-size:12px; color:var(--muted);"><span class="tag" style="width:auto; margin-right:6px;">${esc(k)}</span>${esc(v)}</div>`
+      ).join("");
+      return `
+        <div class="item${isPlaying}" data-ds-idx="${item.row_idx}">
+          <div class="item-top">
+            <span class="id-text">#${item.row_idx}  ${esc(item.id)}</span>
+            <div class="badges">
+              ${durHtml}
+              <button type="button" class="play-btn"
+                onclick="dsPlayItem(${idx})">▶ 试听</button>
+              <a class="dl" href="${audioUrl}&download=1" download>下载</a>
+            </div>
+          </div>
+          <div class="text-row"><span class="tag">TXT</span><span class="ref-val">${esc(item.text || "(无文本)")}</span></div>
+          ${altHtml}
+          ${tagsHtml ? `<div class="ds-tags">${tagsHtml}</div>` : ""}
+        </div>`;
+    }
+
+    function updateDsFooter(randomMode) {
+      const moreEl = document.getElementById("dsLoadMoreWrap");
+      if (randomMode) {
+        moreEl.innerHTML = `<button id="dsLoadMoreBtn" class="secondary" type="button" onclick="dsSearch(true, true)">🎲 再随机抽 20 条</button>`;
+      } else if (dsHasMore) {
+        moreEl.innerHTML = `
+          <button id="dsLoadMoreBtn" class="secondary" type="button" onclick="dsSearch(false, false)">⬇️ 下滑自动加载 / 手动继续搜索下一批</button>
+          <span>已展示 ${dsCurrentItems.length} 条${dsTotalRows !== null ? ` / 数据集共 ${dsTotalRows.toLocaleString()} 条` : ""}</span>`;
+      } else {
+        moreEl.innerHTML = dsCurrentItems.length
+          ? `<span>已全局扫描完毕（共匹配展示 ${dsCurrentItems.length} 条）</span>`
+          : "";
+      }
+    }
+
     async function dsSearch(reset = true, randomMode = false) {
       const dsId = document.getElementById("dsSelect").value;
       const subset = document.getElementById("dsSubsetSelect").value || "default";
       const split = document.getElementById("dsSplitSelect").value || "train";
-      if (!dsId) return;
+      if (!dsId) {
+        setDsLoading(false);
+        return;
+      }
+      if (!reset && (dsIsAppending || !dsHasMore)) {
+        return;
+      }
+      const dsName = getDsDisplayName(dsId);
 
-      if (dsSearchController) dsSearchController.abort();
-      dsSearchController = new AbortController();
+      if (reset) {
+        if (dsSearchController) dsSearchController.abort();
+        dsIsAppending = false;
+        dsRandomMode = randomMode;
+      } else {
+        dsIsAppending = true;
+      }
+
+      const controller = new AbortController();
+      dsSearchController = controller;
+      const seq = ++dsSearchSeq;
 
       const cursor = reset ? 0 : dsNextCursor;
       const q = document.getElementById("dsQueryInput").value;
       const tagCol = document.getElementById("dsTagColSelect").value;
       const tagVal = document.getElementById("dsTagValInput").value;
+      const isFiltering = Boolean(q.trim() || (tagCol && tagVal.trim()));
 
-      setDsLoading(true, randomMode ? "正在随机抽样 20 条..." : (reset ? "正在懒加载前 20 条..." : "正在继续向后懒加载..."));
+      if (reset) {
+        document.getElementById("summaryMeta").textContent = `正在加载 [${dsName} / ${subset} / ${split}] ...`;
+        const loadingMsg = randomMode
+          ? `正在从 [${dsName} / ${subset} / ${split}] 随机抽样 20 条...`
+          : (isFiltering
+              ? `正在全局搜索 [${dsName} / ${subset} / ${split}] 匹配样本...`
+              : `正在懒加载 [${dsName} / ${subset} / ${split}] 的音频列表...`);
+        setDsLoading(true, loadingMsg);
+      } else {
+        // Append mode: do NOT dim or disturb already-rendered items; show compact spinner at bottom
+        const moreEl = document.getElementById("dsLoadMoreWrap");
+        moreEl.innerHTML = `
+          <span class="spinner"></span>
+          <span>正在从已完成位置继续向后${isFiltering ? "搜索" : "加载"}下一批...</span>`;
+      }
+
+      let data;
       try {
         const url = `/api/ds/items?ds=${encodeURIComponent(dsId)}&subset=${encodeURIComponent(subset)}&split=${encodeURIComponent(split)}&cursor=${cursor}&limit=20&q=${encodeURIComponent(q)}&tag_col=${encodeURIComponent(tagCol)}&tag_val=${encodeURIComponent(tagVal)}&random=${randomMode ? "1" : "0"}`;
-        const resp = await fetch(url, { signal: dsSearchController.signal });
-        const data = await resp.json();
-        if (data.error) throw new Error(data.error);
-
-        populateTagColumns(data.tag_cols || [], data.tag_values || {});
-        if (reset) {
-          dsCurrentItems = data.items || [];
-        } else {
-          dsCurrentItems = dsCurrentItems.concat(data.items || []);
-        }
-        dsNextCursor = data.next_cursor || 0;
-        dsHasMore = Boolean(data.has_more);
-        dsTotalRows = data.total_rows;
-
-        document.getElementById("summaryMeta").textContent =
-          `数据集: ${dsId} / ${subset} / ${split}` + (dsTotalRows !== null ? ` (共 ${dsTotalRows.toLocaleString()} 条)` : "");
-        document.getElementById("countMeta").textContent =
-          `当前已加载 ${dsCurrentItems.length} 条` + (dsTotalRows !== null ? ` | 已扫描至第 ${data.scanned_to} 行` : "");
-
-        renderDsItems(dsId, subset, split, randomMode);
+        const resp = await fetch(url, { signal: controller.signal });
+        data = await resp.json();
       } catch (err) {
         if (err && err.name === "AbortError") return;
-        document.getElementById("dsList").innerHTML = `<div class="empty">加载失败：${esc(err.message)}</div>`;
-      } finally {
-        setDsLoading(false);
+        if (seq === dsSearchSeq) {
+          dsIsAppending = false;
+          if (reset) {
+            setDsLoading(false);
+            document.getElementById("summaryMeta").textContent = `加载失败: ${dsName}`;
+            document.getElementById("dsList").innerHTML = `<div class="empty">加载失败：${esc(err.message || err)}</div>`;
+          } else {
+            document.getElementById("dsLoadMoreWrap").innerHTML = `
+              <button id="dsLoadMoreBtn" class="secondary" type="button" onclick="dsSearch(false, false)">⚠️ 继续加载失败，点击重试</button>
+              <span style="color:var(--err);">${esc(err.message || err)}</span>`;
+          }
+        }
+        return;
       }
+
+      if (seq !== dsSearchSeq) return;
+      dsIsAppending = false;
+      if (reset) setDsLoading(false);
+
+      if (data.error) {
+        if (reset) {
+          document.getElementById("dsList").innerHTML = `<div class="empty">${esc(data.error)}</div>`;
+        } else {
+          document.getElementById("dsLoadMoreWrap").innerHTML = `<span style="color:var(--err);">${esc(data.error)}</span>`;
+        }
+        return;
+      }
+
+      populateTagColumns(data.tag_cols || [], data.tag_values || {});
+      const newItems = data.items || [];
+      const prevLen = reset ? 0 : dsCurrentItems.length;
+      if (reset) {
+        dsCurrentItems = newItems;
+      } else {
+        dsCurrentItems = dsCurrentItems.concat(newItems);
+      }
+      dsNextCursor = data.next_cursor || 0;
+      dsHasMore = Boolean(data.has_more);
+      dsTotalRows = data.total_rows;
+
+      document.getElementById("summaryMeta").textContent =
+        `数据集: ${dsName} / ${subset} / ${split}` + (dsTotalRows !== null ? ` (共 ${dsTotalRows.toLocaleString()} 条)` : "");
+      document.getElementById("countMeta").textContent =
+        `当前已展示 ${dsCurrentItems.length} 条` + (dsTotalRows !== null ? ` | 已扫描至第 ${data.scanned_to} 行` : "");
+
+      const listEl = document.getElementById("dsList");
+      if (reset) {
+        if (!dsCurrentItems.length) {
+          listEl.innerHTML = '<div class="empty">已全局扫描完毕，未找到匹配样本，请修改筛选条件或关键词。</div>';
+        } else {
+          listEl.innerHTML = dsCurrentItems
+            .map((item, idx) => buildDsItemHtml(item, idx, dsId, subset, split))
+            .join("");
+          syncDsPlayButtons();
+        }
+      } else if (newItems.length) {
+        // Seamlessly append new items without re-rendering existing items
+        const appendHtml = newItems
+          .map((item, offset) => buildDsItemHtml(item, prevLen + offset, dsId, subset, split))
+          .join("");
+        listEl.insertAdjacentHTML("beforeend", appendHtml);
+        syncDsPlayButtons();
+      }
+      updateDsFooter(randomMode);
     }
 
-    function renderDsItems(dsId, subset, split, randomMode) {
-      const listEl = document.getElementById("dsList");
-      const moreEl = document.getElementById("dsLoadMoreWrap");
-      if (!dsCurrentItems.length) {
-        listEl.innerHTML = '<div class="empty">当前扫描窗口内未命中匹配样本；可点击下方继续向后懒加载，或修改筛选条件。</div>';
-      } else {
-        listEl.innerHTML = dsCurrentItems.map((item, idx) => {
-          const isPlaying = item.row_idx === dsPlayingRowIdx ? " playing" : "";
-          const durHtml = item.duration !== null && item.duration !== undefined
-            ? `<span class="badge dur">${Number(item.duration).toFixed(2)}s</span>` : "";
-          const audioUrl = `/api/ds/audio?ds=${encodeURIComponent(dsId)}&subset=${encodeURIComponent(subset)}&split=${encodeURIComponent(split)}&idx=${item.row_idx}`;
-          const tagsHtml = Object.entries(item.tags || {}).map(([k, v]) =>
-            `<span class="ds-tag-pill" title="点击按此标签筛选" onclick='filterByTagPill(${JSON.stringify(k)}, ${JSON.stringify(String(v))})'>${esc(k)}: ${esc(v)}</span>`
-          ).join("");
-          const altHtml = Object.entries(item.alt_texts || {}).map(([k, v]) =>
-            `<div class="text-row" style="font-size:12px; color:var(--muted);"><span class="tag" style="width:auto; margin-right:6px;">${esc(k)}</span>${esc(v)}</div>`
-          ).join("");
-          return `
-            <div class="item${isPlaying}" data-ds-idx="${item.row_idx}">
-              <div class="item-top">
-                <span class="id-text">#${item.row_idx}  ${esc(item.id)}</span>
-                <div class="badges">
-                  ${durHtml}
-                  <button type="button" style="padding:4px 10px; font-size:12px;"
-                    onclick="dsPlayItem(${idx})">▶ 试听</button>
-                  <a class="dl" href="${audioUrl}&download=1" download>下载</a>
-                </div>
-              </div>
-              <div class="text-row"><span class="tag">TXT</span><span class="ref-val">${esc(item.text || "(无文本)")}</span></div>
-              ${altHtml}
-              ${tagsHtml ? `<div class="ds-tags">${tagsHtml}</div>` : ""}
-            </div>`;
-        }).join("");
-      }
-
-      if (randomMode) {
-        moreEl.innerHTML = `<button class="secondary" type="button" onclick="dsSearch(true, true)">🎲 再随机抽 20 条</button>`;
-      } else if (dsHasMore) {
-        moreEl.innerHTML = `
-          <button type="button" onclick="dsSearch(false, false)">⬇️ 继续向后懒加载 20 条</button>
-          <span>已展示 ${dsCurrentItems.length} 条${dsTotalRows !== null ? ` / 总计 ${dsTotalRows.toLocaleString()} 条` : ""}</span>`;
-      } else {
-        moreEl.innerHTML = dsCurrentItems.length ? `<span>已到达末尾（共展示 ${dsCurrentItems.length} 条）</span>` : "";
-      }
+    function initDsInfiniteScroll() {
+      const sentinel = document.getElementById("dsLoadMoreWrap");
+      if (!sentinel || typeof IntersectionObserver === "undefined") return;
+      if (dsScrollObserver) dsScrollObserver.disconnect();
+      dsScrollObserver = new IntersectionObserver(entries => {
+        for (const entry of entries) {
+          if (
+            entry.isIntersecting &&
+            activeTab === "dataset" &&
+            !dsRandomMode &&
+            dsHasMore &&
+            !dsIsAppending &&
+            dsCurrentItems.length > 0
+          ) {
+            dsSearch(false, false);
+          }
+        }
+      }, { rootMargin: "240px 0px" });
+      dsScrollObserver.observe(sentinel);
     }
 
     function dsPlayItem(localListIdx) {
       const item = dsCurrentItems[localListIdx];
       if (!item) return;
       const dsId = document.getElementById("dsSelect").value;
+      const dsName = getDsDisplayName(dsId);
       const subset = document.getElementById("dsSubsetSelect").value || "default";
       const split = document.getElementById("dsSplitSelect").value || "train";
       dsPlayingRowIdx = item.row_idx;
+      dsAudioLoadStartMs = performance.now();
 
       const bar = document.getElementById("dsPlayerBar");
       const player = document.getElementById("dsAudioPlayer");
       const errEl = document.getElementById("dsPlayerErr");
-      const statusEl = document.getElementById("dsPlayerStatus");
       errEl.style.display = "none";
-      statusEl.textContent = "加载中...";
+      errEl.textContent = "";
 
       const url = `/api/ds/audio?ds=${encodeURIComponent(dsId)}&subset=${encodeURIComponent(subset)}&split=${encodeURIComponent(split)}&idx=${item.row_idx}`;
-      document.getElementById("dsPlayerId").textContent = `[${dsId}/${subset}/${split} #${item.row_idx}]  ${item.id}`;
+      document.getElementById("dsPlayerId").textContent = `[${dsName}/${subset}/${split} #${item.row_idx}]  ${item.id}`;
       document.getElementById("dsPlayerText").textContent = item.text || "(无文本)";
       document.getElementById("dsPlayerTags").innerHTML = Object.entries(item.tags || {}).map(([k, v]) =>
         `<span class="ds-tag-pill">${esc(k)}: ${esc(v)}</span>`
       ).join("");
       document.getElementById("dsPlayerDownload").href = url + "&download=1";
       bar.classList.add("active");
+      setDsPlayerStatus("loading", "正在加载音频...");
 
-      player.oncanplay = () => { statusEl.textContent = "已就绪"; };
-      player.onplaying = () => { statusEl.textContent = "播放中"; };
-      player.onpause = () => { statusEl.textContent = "已暂停"; };
       player.onerror = async () => {
-        statusEl.textContent = "加载失败";
+        if (dsPlayingRowIdx !== item.row_idx) return;
+        setDsPlayerStatus("error", "加载失败");
         try {
           const r = await fetch(url);
           if (!r.ok) {
@@ -2401,26 +2628,37 @@ HTML_PAGE = r"""<!DOCTYPE html>
         } catch (e) {}
       };
       player.src = url;
+      player.load();
       player.play().catch(() => {});
-      document.querySelectorAll("#dsList .item").forEach(el => {
-        el.classList.toggle("playing", Number(el.dataset.dsIdx) === item.row_idx);
-      });
     }
 
     function dsClosePlayer() {
       const player = document.getElementById("dsAudioPlayer");
-      if (player) player.pause();
+      if (player) {
+        player.pause();
+        player.removeAttribute("src");
+        player.load();
+      }
       const bar = document.getElementById("dsPlayerBar");
       if (bar) bar.classList.remove("active");
       dsPlayingRowIdx = null;
+      dsAudioLoadStartMs = 0;
+      setDsPlayerStatus("idle", "");
     }
+
+    bindDsAudioEvents();
+    initDsInfiniteScroll();
 
     document.getElementById("dsSelect").addEventListener("change", () => onDatasetChanged());
     document.getElementById("dsSubsetSelect").addEventListener("change", () => {
+      dsClosePlayer();
       populateSplitsForSubset();
       dsSearch(true, false);
     });
-    document.getElementById("dsSplitSelect").addEventListener("change", () => dsSearch(true, false));
+    document.getElementById("dsSplitSelect").addEventListener("change", () => {
+      dsClosePlayer();
+      dsSearch(true, false);
+    });
     document.getElementById("dsTagColSelect").addEventListener("change", () => updateTagDatalist());
     document.getElementById("dsTagValInput").addEventListener("keydown", e => {
       if (e.key === "Enter") dsSearch(true, false);
