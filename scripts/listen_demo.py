@@ -717,11 +717,21 @@ class DatasetExplorerManager:
             return True
         if any(p.glob("*.parquet")) or any(p.glob("*.arrow")):
             return True
-        for sub in p.iterdir():
-            if sub.is_dir() and not sub.name.startswith("."):
-                if any(sub.glob("*.parquet")) or any(sub.glob("*.arrow")):
+        # Check up to 3 directory levels (e.g., librispeech_asr/clean/data/*.parquet)
+        skip_names = {"wav", "wavs", "audio", "audios", "flac", "mp3", "clips"}
+        for sub1 in p.iterdir():
+            if not sub1.is_dir() or sub1.name.startswith(".") or sub1.name.lower() in skip_names:
+                continue
+            if any(sub1.glob("*.parquet")) or any(sub1.glob("*.arrow")):
+                return True
+            if (sub1 / "dataset_info.json").is_file() or (sub1 / "dataset_dict.json").is_file():
+                return True
+            for sub2 in sub1.iterdir():
+                if not sub2.is_dir() or sub2.name.startswith(".") or sub2.name.lower() in skip_names:
+                    continue
+                if any(sub2.glob("*.parquet")) or any(sub2.glob("*.arrow")):
                     return True
-                if (sub / "dataset_info.json").is_file():
+                if (sub2 / "dataset_info.json").is_file():
                     return True
         return False
 
@@ -749,6 +759,16 @@ class DatasetExplorerManager:
         elif (p / "manifests").is_dir() and any((p / "manifests").glob("*.jsonl")):
             key = f"{name}/manifests"
             discovered[key] = {"id": key, "name": key, "kind": "jsonl_dir", "path": str(p / "manifests")}
+        else:
+            # Also check 1-level nested manifests dir (e.g., AISHELL-1_full/data_aishell/manifests/*.jsonl)
+            for sub in sorted(p.iterdir()):
+                if sub.is_dir() and not sub.name.startswith("."):
+                    if (sub / "manifests").is_dir() and any((sub / "manifests").glob("*.jsonl")):
+                        key = f"{name}/{sub.name}/manifests"
+                        discovered[key] = {"id": key, "name": key, "kind": "jsonl_dir", "path": str(sub / "manifests")}
+                    elif any(sub.glob("*.jsonl")):
+                        key = f"{name}/{sub.name}"
+                        discovered[key] = {"id": key, "name": key, "kind": "jsonl_dir", "path": str(sub)}
 
     def refresh_datasets(self) -> List[Dict[str, Any]]:
         discovered: Dict[str, Dict[str, Any]] = {}
@@ -1498,6 +1518,25 @@ HTML_PAGE = r"""<!DOCTYPE html>
     .player-texts .label { color: var(--muted); font-size: 12px; margin-right: 6px; }
     .player-err { color: #f87171; font-size: 12px; margin-top: 6px; display: none; }
     audio { width: 100%; height: 38px; }
+    .wave-wrap {
+      position: relative; width: 100%; height: 74px; margin-bottom: 8px;
+      background: #070d1a; border: 1px solid #1e293b; border-radius: 8px;
+      overflow: hidden; cursor: pointer; user-select: none;
+    }
+    .wave-wrap:hover { border-color: #334155; }
+    .wave-canvas { width: 100%; height: 100%; display: block; }
+    .wave-overlay {
+      position: absolute; inset: 0; display: none; align-items: center; justify-content: center;
+      gap: 8px; font-size: 12px; color: var(--muted); background: rgba(7,13,26,0.65);
+      pointer-events: none;
+    }
+    .wave-overlay.visible { display: flex; }
+    .wave-time {
+      position: absolute; top: 5px; right: 8px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px; color: #cbd5e1; background: rgba(15,23,42,0.82);
+      padding: 2px 7px; border-radius: 999px; border: 1px solid rgba(56,189,248,0.25);
+      pointer-events: none;
+    }
     .spinner {
       display: inline-block; width: 13px; height: 13px;
       border: 2px solid rgba(56,189,248,0.28); border-top-color: var(--accent);
@@ -1628,6 +1667,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <div><span class="label">TXT:</span><span id="dsPlayerText" class="ref-val"></span></div>
           <div id="dsPlayerTags" class="ds-tags"></div>
         </div>
+        <div class="wave-wrap" id="dsWaveWrap" title="点击或拖动波形可跳转播放进度">
+          <canvas class="wave-canvas" id="dsWaveCanvas"></canvas>
+          <div class="wave-overlay" id="dsWaveOverlay"><span class="spinner"></span><span>正在绘制波形...</span></div>
+          <div class="wave-time" id="dsWaveTime">0:00.00 / 0:00.00</div>
+        </div>
         <audio id="dsAudioPlayer" controls preload="auto"></audio>
         <div id="dsPlayerErr" class="player-err"></div>
       </div>
@@ -1682,6 +1726,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <div><span class="label">REF:</span><span id="playerRef" class="ref-val"></span></div>
           <div><span class="label">PRD:</span><span id="playerPred" class="pred-val"></span></div>
         </div>
+        <div class="wave-wrap" id="evalWaveWrap" title="点击或拖动波形可跳转播放进度">
+          <canvas class="wave-canvas" id="evalWaveCanvas"></canvas>
+          <div class="wave-overlay" id="evalWaveOverlay"><span class="spinner"></span><span>正在绘制波形...</span></div>
+          <div class="wave-time" id="evalWaveTime">0:00.00 / 0:00.00</div>
+        </div>
         <audio id="audioPlayer" controls preload="auto"></audio>
         <div id="playerErr" class="player-err"></div>
       </div>
@@ -1712,6 +1761,290 @@ HTML_PAGE = r"""<!DOCTYPE html>
         "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
       }[s]));
     }
+
+    // ===================== Shared Audio Waveform Viewer (Web Audio API + Canvas) =====================
+    let sharedAudioCtx = null;
+    function getSharedAudioCtx() {
+      if (!sharedAudioCtx) {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (AC) sharedAudioCtx = new AC();
+      }
+      return sharedAudioCtx;
+    }
+
+    function formatWaveTime(sec) {
+      if (!Number.isFinite(sec) || sec < 0) return "0:00.00";
+      const m = Math.floor(sec / 60);
+      const s = sec - m * 60;
+      return `${m}:${s < 10 ? "0" : ""}${s.toFixed(2)}`;
+    }
+
+    function createWaveformController({ wrapId, canvasId, overlayId, timeId, audioId }) {
+      const wrap = document.getElementById(wrapId);
+      const canvas = document.getElementById(canvasId);
+      const overlay = document.getElementById(overlayId);
+      const timeEl = document.getElementById(timeId);
+      const audio = document.getElementById(audioId);
+
+      let peaks = null; // Float32Array of normalized [0..1] bar heights
+      let decodedDuration = 0;
+      let loadSeq = 0;
+      let abortCtrl = null;
+      let rafId = null;
+      let hoverRatio = null;
+      let isDragging = false;
+
+      function setOverlay(show, text = "正在绘制波形...", withSpinner = true) {
+        if (!overlay) return;
+        overlay.classList.toggle("visible", show);
+        if (show) {
+          overlay.innerHTML = withSpinner
+            ? `<span class="spinner"></span><span>${esc(text)}</span>`
+            : `<span>${esc(text)}</span>`;
+        }
+      }
+
+      function getDuration() {
+        const ad = audio && Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : 0;
+        return ad || decodedDuration || 0;
+      }
+
+      function updateTimeBadge() {
+        if (!timeEl) return;
+        const dur = getDuration();
+        const cur = (hoverRatio !== null && dur > 0) ? hoverRatio * dur : (audio ? audio.currentTime : 0);
+        const prefix = hoverRatio !== null ? "⌖ " : "";
+        timeEl.textContent = `${prefix}${formatWaveTime(cur)} / ${formatWaveTime(dur)}`;
+      }
+
+      function draw() {
+        if (!canvas || !wrap) return;
+        const rect = wrap.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return;
+        const dpr = window.devicePixelRatio || 1;
+        const w = Math.floor(rect.width * dpr);
+        const h = Math.floor(rect.height * dpr);
+        if (canvas.width !== w || canvas.height !== h) {
+          canvas.width = w;
+          canvas.height = h;
+        }
+        const ctx = canvas.getContext("2d");
+        ctx.clearRect(0, 0, w, h);
+
+        // Center baseline
+        const midY = h / 2;
+        ctx.strokeStyle = "rgba(148, 163, 184, 0.18)";
+        ctx.lineWidth = Math.max(1, dpr);
+        ctx.beginPath();
+        ctx.moveTo(0, midY);
+        ctx.lineTo(w, midY);
+        ctx.stroke();
+
+        const dur = getDuration();
+        const cur = audio ? (audio.currentTime || 0) : 0;
+        const progress = dur > 0 ? Math.max(0, Math.min(1, cur / dur)) : 0;
+
+        if (peaks && peaks.length) {
+          const n = peaks.length;
+          const step = w / n;
+          const barW = Math.max(1.2 * dpr, step * 0.68);
+          const maxBarH = h * 0.84;
+
+          for (let i = 0; i < n; i++) {
+            const x = i * step + (step - barW) / 2;
+            const barRatio = (i + 0.5) / n;
+            const amp = peaks[i];
+            const barH = Math.max(2 * dpr, amp * maxBarH);
+            const y = midY - barH / 2;
+            if (barRatio <= progress) {
+              ctx.fillStyle = "#38bdf8";
+            } else if (hoverRatio !== null && barRatio <= hoverRatio) {
+              ctx.fillStyle = "rgba(125, 211, 252, 0.42)";
+            } else {
+              ctx.fillStyle = "#334155";
+            }
+            ctx.fillRect(x, y, barW, barH);
+          }
+        }
+
+        // Playhead line
+        if (dur > 0) {
+          const px = progress * w;
+          ctx.strokeStyle = "#e0f2fe";
+          ctx.lineWidth = Math.max(1.5, 1.5 * dpr);
+          ctx.beginPath();
+          ctx.moveTo(px, 0);
+          ctx.lineTo(px, h);
+          ctx.stroke();
+        }
+
+        // Hover guideline
+        if (hoverRatio !== null) {
+          const hx = hoverRatio * w;
+          ctx.strokeStyle = "rgba(253, 230, 138, 0.65)";
+          ctx.lineWidth = Math.max(1, dpr);
+          ctx.beginPath();
+          ctx.moveTo(hx, 0);
+          ctx.lineTo(hx, h);
+          ctx.stroke();
+        }
+        updateTimeBadge();
+      }
+
+      function stopLoop() {
+        if (rafId !== null) {
+          cancelAnimationFrame(rafId);
+          rafId = null;
+        }
+      }
+
+      function startLoop() {
+        stopLoop();
+        const tick = () => {
+          draw();
+          if (audio && !audio.paused && !audio.ended) {
+            rafId = requestAnimationFrame(tick);
+          } else {
+            rafId = null;
+          }
+        };
+        rafId = requestAnimationFrame(tick);
+      }
+
+      function seekFromClientX(clientX) {
+        const dur = getDuration();
+        if (!wrap || !audio || dur <= 0) return;
+        const rect = wrap.getBoundingClientRect();
+        const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+        audio.currentTime = ratio * dur;
+        draw();
+      }
+
+      if (wrap) {
+        wrap.addEventListener("pointerdown", e => {
+          isDragging = true;
+          try { wrap.setPointerCapture(e.pointerId); } catch (_) {}
+          seekFromClientX(e.clientX);
+        });
+        wrap.addEventListener("pointermove", e => {
+          const rect = wrap.getBoundingClientRect();
+          if (rect.width > 0) {
+            hoverRatio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+          }
+          if (isDragging) {
+            seekFromClientX(e.clientX);
+          } else {
+            draw();
+          }
+        });
+        wrap.addEventListener("pointerup", e => {
+          isDragging = false;
+          try { wrap.releasePointerCapture(e.pointerId); } catch (_) {}
+        });
+        wrap.addEventListener("pointerleave", () => {
+          isDragging = false;
+          hoverRatio = null;
+          draw();
+        });
+      }
+
+      if (audio) {
+        audio.addEventListener("play", startLoop);
+        audio.addEventListener("playing", startLoop);
+        audio.addEventListener("pause", () => { stopLoop(); draw(); });
+        audio.addEventListener("ended", () => { stopLoop(); draw(); });
+        audio.addEventListener("timeupdate", draw);
+        audio.addEventListener("seeked", draw);
+        audio.addEventListener("loadedmetadata", draw);
+      }
+      window.addEventListener("resize", draw);
+
+      async function load(url) {
+        if (abortCtrl) abortCtrl.abort();
+        abortCtrl = new AbortController();
+        const seq = ++loadSeq;
+        peaks = null;
+        decodedDuration = 0;
+        hoverRatio = null;
+        setOverlay(true, "正在绘制波形...", true);
+        draw();
+
+        try {
+          const resp = await fetch(url, { signal: abortCtrl.signal });
+          if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+          const buf = await resp.arrayBuffer();
+          if (seq !== loadSeq) return;
+
+          const ctx = getSharedAudioCtx();
+          if (!ctx) {
+            setOverlay(true, "当前浏览器不支持 Web Audio 波形", false);
+            return;
+          }
+          const audioBuf = await ctx.decodeAudioData(buf.slice(0));
+          if (seq !== loadSeq) return;
+
+          decodedDuration = audioBuf.duration || 0;
+          const ch0 = audioBuf.getChannelData(0);
+          const numBars = 260;
+          const blockSize = Math.max(1, Math.floor(ch0.length / numBars));
+          const rawPeaks = new Float32Array(numBars);
+          let maxVal = 0;
+          for (let i = 0; i < numBars; i++) {
+            const start = i * blockSize;
+            const end = Math.min(ch0.length, start + blockSize);
+            let peak = 0;
+            // Stride sampling for very long audio to keep decoding <5ms
+            const stride = Math.max(1, Math.floor((end - start) / 256));
+            for (let j = start; j < end; j += stride) {
+              const v = Math.abs(ch0[j]);
+              if (v > peak) peak = v;
+            }
+            rawPeaks[i] = peak;
+            if (peak > maxVal) maxVal = peak;
+          }
+          const norm = maxVal > 1e-4 ? maxVal : 1;
+          for (let i = 0; i < numBars; i++) {
+            rawPeaks[i] = rawPeaks[i] / norm;
+          }
+          peaks = rawPeaks;
+          setOverlay(false);
+          draw();
+          if (audio && !audio.paused && !audio.ended) startLoop();
+        } catch (err) {
+          if (err && err.name === "AbortError") return;
+          if (seq !== loadSeq) return;
+          setOverlay(true, "暂不支持该音频波形预览", false);
+        }
+      }
+
+      function clear() {
+        loadSeq++;
+        if (abortCtrl) abortCtrl.abort();
+        stopLoop();
+        peaks = null;
+        decodedDuration = 0;
+        hoverRatio = null;
+        setOverlay(false);
+        draw();
+      }
+
+      return { load, clear, draw };
+    }
+
+    const evalWave = createWaveformController({
+      wrapId: "evalWaveWrap",
+      canvasId: "evalWaveCanvas",
+      overlayId: "evalWaveOverlay",
+      timeId: "evalWaveTime",
+      audioId: "audioPlayer",
+    });
+    const dsWave = createWaveformController({
+      wrapId: "dsWaveWrap",
+      canvasId: "dsWaveCanvas",
+      overlayId: "dsWaveOverlay",
+      timeId: "dsWaveTime",
+      audioId: "dsAudioPlayer",
+    });
 
     function scoreClass(score) {
       if (score <= 0.1) return "good";
@@ -1995,6 +2328,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       player.src = url;
       player.load();
       player.play().catch(() => {});
+      evalWave.load(url);
     }
 
     function closePlayer() {
@@ -2002,6 +2336,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       player.pause();
       player.removeAttribute("src");
       player.load();
+      evalWave.clear();
       document.getElementById("playerBar").classList.remove("active");
       currentPlayingId = null;
       audioLoadStartMs = 0;
@@ -2630,6 +2965,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       player.src = url;
       player.load();
       player.play().catch(() => {});
+      dsWave.load(url);
     }
 
     function dsClosePlayer() {
@@ -2639,6 +2975,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         player.removeAttribute("src");
         player.load();
       }
+      dsWave.clear();
       const bar = document.getElementById("dsPlayerBar");
       if (bar) bar.classList.remove("active");
       dsPlayingRowIdx = null;
