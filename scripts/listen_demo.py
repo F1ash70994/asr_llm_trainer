@@ -1916,6 +1916,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     let currentRunId = "";
     let currentPage = 1;
     let totalPages = 1;
+    let currentEvalItems = [];
     let currentPlayingId = null;
     let audioLoadState = "idle"; // "idle" | "loading" | "playing" | "ready" | "error"
     let audioLoadStartMs = 0;
@@ -2648,6 +2649,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
       });
     }
 
+    function playEvalItemByIdx(idx) {
+      const item = currentEvalItems[idx];
+      if (!item) return;
+      playItem(item.id, item.reference || "", item.prediction || "");
+    }
+
     function playItem(id, refText, predText) {
       currentPlayingId = id;
       audioLoadStartMs = performance.now();
@@ -2752,11 +2759,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
       document.getElementById("countMeta").textContent = `匹配 ${data.total} / 共 ${data.total_all} 条`;
       renderStats(data.summary);
 
+      currentEvalItems = data.items || [];
       const listEl = document.getElementById("list");
-      if (!data.items.length) {
+      if (!currentEvalItems.length) {
         listEl.innerHTML = '<div class="empty">未找到匹配的样本，请检查 ID 或关键字。</div>';
       } else {
-        listEl.innerHTML = data.items.map(item => {
+        listEl.innerHTML = currentEvalItems.map((item, idx) => {
           const score = Number(item.sample_score || 0);
           const dur = Number(item.duration || 0).toFixed(2);
           const isPlaying = item.id === currentPlayingId ? " playing" : "";
@@ -2768,8 +2776,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
                 <div class="badges">
                   <span class="badge ${scoreClass(score)}">Score ${(score * 100).toFixed(1)}%</span>
                   <span class="badge dur">${dur}s</span>
-                  <button class="play-btn"
-                    onclick='playItem(${JSON.stringify(item.id)}, ${JSON.stringify(item.reference || "")}, ${JSON.stringify(item.prediction || "")})'>
+                  <button type="button" class="play-btn" onclick="playEvalItemByIdx(${idx})">
                     ▶ 试听
                   </button>
                   <a class="dl" href="${audioUrl}&download=1" download>下载</a>
@@ -3102,7 +3109,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         ? `<span class="badge dur">${Number(item.duration).toFixed(2)}s</span>` : "";
       const audioUrl = `/api/ds/audio?ds=${encodeURIComponent(dsId)}&subset=${encodeURIComponent(subset)}&split=${encodeURIComponent(split)}&idx=${item.row_idx}`;
       const tagsHtml = Object.entries(item.tags || {}).map(([k, v]) =>
-        `<span class="ds-tag-pill" title="点击按此标签筛选" onclick='filterByTagPill(${JSON.stringify(k)}, ${JSON.stringify(String(v))})'>${esc(k)}: ${esc(v)}</span>`
+        `<span class="ds-tag-pill" title="点击按此标签筛选" data-tag-col="${esc(k)}" data-tag-val="${esc(String(v))}" onclick="filterByTagPill(this.dataset.tagCol, this.dataset.tagVal)">${esc(k)}: ${esc(v)}</span>`
       ).join("");
       const altHtml = Object.entries(item.alt_texts || {}).map(([k, v]) =>
         `<div class="text-row" style="font-size:12px; color:var(--muted);"><span class="tag" style="width:auto; margin-right:6px;">${esc(k)}</span>${esc(v)}</div>`
