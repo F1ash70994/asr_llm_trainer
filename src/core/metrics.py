@@ -217,7 +217,11 @@ def build_text_normalizer(
         return lambda text: str(whisper_norm(str(text or ""))).strip()
     if resolved == "whisper_zh":
         whisper_norm = _load_whisper_chinese_normalizer()
-        return lambda text: str(whisper_norm(str(text or ""))).strip()
+        # Strip word-segmentation spaces between CJK characters (e.g. AISHELL-1 references
+        # like "二十二  二零一五") BEFORE running Chinese ITN so REF and continuous PRD
+        # receive identical input while preserving spaces around Latin/English words.
+        cjk_space_re = re.compile(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])")
+        return lambda text: str(whisper_norm(cjk_space_re.sub("", str(text or "")))).strip()
     raise ValueError(f"Unsupported resolved text_normalizer: '{resolved}'.")
 
 
