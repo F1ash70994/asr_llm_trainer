@@ -60,6 +60,119 @@ _PREVIEW_CACHE_LOCK = threading.Lock()
 _PREVIEW_CACHE: "OrderedDict[Tuple[str, int], Tuple[bytes, str, Optional[str], Optional[float]]]" = OrderedDict()
 _PREVIEW_CACHE_MAX = 128
 
+# Disk-backed HTTP 206 streaming thresholds for large long-form audio files
+_STREAM_FILE_THRESHOLD_BYTES = 4 * 1024 * 1024  # > 4 MB streams directly from disk
+_STREAM_CHUNK_BYTES = 1024 * 1024  # 1 MB per open-ended Range response for fast first-byte playback
+
+
+def _parse_optional_float(val: Any) -> Optional[float]:
+    if val is None or val == "":
+        return None
+    try:
+        out = float(val)
+        return out if out >= 0.0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _extract_segment_spec(row: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+    """Detect optional timestamped segment metadata (start/end/channel) on a row.
+
+    Only returns a spec when the row explicitly carries start + end (or start + duration)
+    timestamps (e.g. MagicData-RAMC, AISHELL-4, AliMeeting). Datasets without timestamps
+    return ``None`` so their behavior and UI stay 100% unchanged.
+    """
+    start = None
+    for k in ("start", "start_time", "offset", "seg_start"):
+        if k in row and row[k] not in (None, ""):
+            start = _parse_optional_float(row[k])
+            if start is not None:
+                break
+    if start is None:
+        return None
+
+    end = None
+    for k in ("end", "end_time", "seg_end"):
+        if k in row and row[k] not in (None, ""):
+            end = _parse_optional_float(row[k])
+            if end is not None:
+                break
+    if end is None:
+        dur = _parse_optional_float(row.get("duration"))
+        if dur is not None and dur > 0:
+            end = start + dur
+    if end is None or end <= start:
+        return None
+
+    channel: Optional[int] = None
+    for k in ("channel", "channel_id", "ch"):
+        if k in row and row[k] not in (None, ""):
+            try:
+                channel = int(row[k])
+                break
+            except (TypeError, ValueError):
+                pass
+    return {"start": round(start, 3), "end": round(end, 3), "channel": channel}
+
+
+def _extract_segment_wav(
+    audio_path: Path,
+    start: float,
+    end: float,
+    channel: Optional[int] = None,
+) -> Tuple[bytes, str, str]:
+    """Seek directly into a long audio file and extract only [start, end] as 16-bit mono WAV."""
+    try:
+        import soundfile as sf
+
+        with sf.SoundFile(str(audio_path)) as f:
+            sr = int(f.samplerate)
+            total_frames = len(f)
+            start_frame = max(0, min(total_frames, int(round(start * sr))))
+            end_frame = max(start_frame, min(total_frames, int(round(end * sr))))
+            n_frames = max(1, end_frame - start_frame)
+            f.seek(start_frame)
+            audio = f.read(frames=n_frames, dtype="float32", always_2d=True)
+            ch_idx = 0 if channel is None else max(0, min(audio.shape[1] - 1, int(channel)))
+            mono = audio[:, ch_idx]
+            buf = io.BytesIO()
+            sf.write(buf, mono, sr, format="WAV", subtype="PCM_16")
+            fname = f"{audio_path.stem}_{start:.2f}_{end:.2f}.wav"
+            return buf.getvalue(), "audio/wav", fname
+    except ImportError:
+        # Pure-stdlib WAV fallback (also used in minimal test environments without soundfile)
+        import wave
+
+        if audio_path.suffix.lower() != ".wav":
+            raise ImportError("Segment slicing for non-WAV files requires `soundfile`.")
+        with wave.open(str(audio_path), "rb") as wf:
+            sr = wf.getframerate()
+            n_ch = wf.getnchannels()
+            sw = wf.getsampwidth()
+            total_frames = wf.getnframes()
+            start_frame = max(0, min(total_frames, int(round(start * sr))))
+            end_frame = max(start_frame, min(total_frames, int(round(end * sr))))
+            n_frames = max(1, end_frame - start_frame)
+            wf.setpos(start_frame)
+            raw = wf.readframes(n_frames)
+            out_ch = n_ch
+            if n_ch > 1:
+                ch_idx = 0 if channel is None else max(0, min(n_ch - 1, int(channel)))
+                frame_bytes = n_ch * sw
+                raw = b"".join(
+                    raw[i + ch_idx * sw : i + (ch_idx + 1) * sw]
+                    for i in range(0, len(raw), frame_bytes)
+                )
+                out_ch = 1
+            buf = io.BytesIO()
+            with wave.open(buf, "wb") as out_wf:
+                out_wf.setnchannels(out_ch)
+                out_wf.setsampwidth(sw)
+                out_wf.setframerate(sr)
+                out_wf.writeframes(raw)
+            fname = f"{audio_path.stem}_{start:.2f}_{end:.2f}.wav"
+            return buf.getvalue(), "audio/wav", fname
+
 
 def _prepare_preview_audio(
     cache_id: str,
@@ -1234,21 +1347,31 @@ class DatasetExplorerManager:
             if v is not None and str(v).strip() != "":
                 tags[c] = v
 
+        seg = _extract_segment_spec(row)
         dur = row.get("duration")
+        if dur is None and seg is not None:
+            dur = round(seg["end"] - seg["start"], 3)
         if dur is None and row.get("num_samples"):
             try:
                 dur = round(float(row["num_samples"]) / 16000.0, 2)
             except Exception:
                 dur = None
 
-        return {
+        out: Dict[str, Any] = {
             "row_idx": int(row_idx),
             "id": sample_id,
             "text": text,
             "alt_texts": alt_texts,
             "duration": float(dur) if dur is not None else None,
             "tags": tags,
+            "has_segment": seg is not None,
         }
+        if seg is not None:
+            out["start"] = seg["start"]
+            out["end"] = seg["end"]
+            if seg["channel"] is not None:
+                out["channel"] = seg["channel"]
+        return out
 
     def query_items(
         self,
@@ -1598,20 +1721,32 @@ class DatasetExplorerManager:
             f"Audio file '{raw_str}' not found under {p_dir} (or wav/audio/prefix subdirs)."
         )
 
-    def get_audio_bytes(
+    def get_audio_source(
         self,
         *,
         ds_id: str,
         subset: str = "default",
         split: str = "train",
         row_idx: int,
-    ) -> Tuple[bytes, str, str]:
-        cache_key = (ds_id, subset, split, int(row_idx))
+        mode: str = "auto",
+    ) -> Dict[str, Any]:
+        """Resolve audio for a dataset row as either in-memory bytes or a disk-streamed file.
+
+        - ``mode="segment"`` (or ``mode="auto"`` when row has ``start``/``end`` timestamps):
+          performs zero-copy seek into the source file and returns only ``[start, end]`` as mono WAV.
+        - ``mode="full"`` (or ``mode="auto"`` without timestamps):
+          if the backing disk file exceeds ``_STREAM_FILE_THRESHOLD_BYTES`` (4 MB), returns a
+          ``{"kind": "file", ...}`` descriptor for direct disk-backed HTTP 206 Range streaming
+          without loading the full file into memory.
+        """
+        norm_mode = mode if mode in {"auto", "segment", "full"} else "auto"
+        cache_key = (ds_id, subset, split, int(row_idx), norm_mode)
         with self._lock:
             cached = self._audio_cache.get(cache_key)
             if cached is not None:
                 self._audio_cache.move_to_end(cache_key)
-                return cached
+                data, mime, fname = cached
+                return {"kind": "bytes", "data": data, "mime": mime, "fname": fname}
 
         info = self.get_dataset_info(ds_id)
         result: Optional[Tuple[bytes, str, str]] = None
@@ -1625,9 +1760,25 @@ class DatasetExplorerManager:
                 raise FileNotFoundError(f"JSONL offset {row_idx} out of bounds in {path}")
             obj = json.loads(raw.decode("utf-8"))
             ap = self._resolve_jsonl_audio_path(ds_id, path, obj, row_idx)
-            data = ap.read_bytes()
-            mime, _ = _detect_audio_mime_and_ext(data, ap.name)
-            result = (data, mime, ap.name)
+            seg = _extract_segment_spec(obj)
+            if seg is not None and norm_mode in {"auto", "segment"}:
+                result = _extract_segment_wav(ap, seg["start"], seg["end"], seg.get("channel"))
+            else:
+                file_size = ap.stat().st_size
+                if file_size > _STREAM_FILE_THRESHOLD_BYTES or norm_mode == "full":
+                    with ap.open("rb") as af:
+                        head = af.read(64)
+                    mime, _ = _detect_audio_mime_and_ext(head, ap.name)
+                    return {
+                        "kind": "file",
+                        "path": ap,
+                        "size": file_size,
+                        "mime": mime,
+                        "fname": ap.name,
+                    }
+                data = ap.read_bytes()
+                mime, _ = _detect_audio_mime_and_ext(data, ap.name)
+                result = (data, mime, ap.name)
         else:
             entry = self._get_hf_split(ds_id, subset, split)
             ds = entry["ds"]
@@ -1651,6 +1802,18 @@ class DatasetExplorerManager:
                     result = (data, mime, fname)
                 elif hint_path and Path(str(hint_path)).is_file():
                     ap = Path(str(hint_path))
+                    file_size = ap.stat().st_size
+                    if file_size > _STREAM_FILE_THRESHOLD_BYTES:
+                        with ap.open("rb") as af:
+                            head = af.read(64)
+                        mime, _ = _detect_audio_mime_and_ext(head, ap.name)
+                        return {
+                            "kind": "file",
+                            "path": ap,
+                            "size": file_size,
+                            "mime": mime,
+                            "fname": ap.name,
+                        }
                     data = ap.read_bytes()
                     mime, _ = _detect_audio_mime_and_ext(data, ap.name)
                     result = (data, mime, ap.name)
@@ -1667,6 +1830,18 @@ class DatasetExplorerManager:
                     result = (buf.getvalue(), "audio/wav", f"row_{row_idx}.wav")
             elif isinstance(audio_val, (str, Path)) and Path(str(audio_val)).is_file():
                 ap = Path(str(audio_val))
+                file_size = ap.stat().st_size
+                if file_size > _STREAM_FILE_THRESHOLD_BYTES:
+                    with ap.open("rb") as af:
+                        head = af.read(64)
+                    mime, _ = _detect_audio_mime_and_ext(head, ap.name)
+                    return {
+                        "kind": "file",
+                        "path": ap,
+                        "size": file_size,
+                        "mime": mime,
+                        "fname": ap.name,
+                    }
                 data = ap.read_bytes()
                 mime, _ = _detect_audio_mime_and_ext(data, ap.name)
                 result = (data, mime, ap.name)
@@ -1674,13 +1849,30 @@ class DatasetExplorerManager:
         if result is None:
             raise FileNotFoundError(f"Unable to load audio for {ds_id}/{subset}/{split} row {row_idx}.")
 
-        if self._audio_cache_size > 0:
+        if self._audio_cache_size > 0 and len(result[0]) <= _STREAM_FILE_THRESHOLD_BYTES:
             with self._lock:
                 self._audio_cache[cache_key] = result
                 self._audio_cache.move_to_end(cache_key)
                 while len(self._audio_cache) > self._audio_cache_size:
                     self._audio_cache.popitem(last=False)
-        return result
+        data, mime, fname = result
+        return {"kind": "bytes", "data": data, "mime": mime, "fname": fname}
+
+    def get_audio_bytes(
+        self,
+        *,
+        ds_id: str,
+        subset: str = "default",
+        split: str = "train",
+        row_idx: int,
+        mode: str = "auto",
+    ) -> Tuple[bytes, str, str]:
+        src = self.get_audio_source(
+            ds_id=ds_id, subset=subset, split=split, row_idx=row_idx, mode=mode
+        )
+        if src["kind"] == "file":
+            return Path(src["path"]).read_bytes(), src["mime"], src["fname"]
+        return src["data"], src["mime"], src["fname"]
 
 
 HTML_PAGE = r"""<!DOCTYPE html>
@@ -1924,6 +2116,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
             <span id="dsPlayerStatus" class="player-status"></span>
           </div>
           <div style="display:flex; gap:8px; align-items:center;">
+            <button id="dsModeToggleBtn" class="secondary" style="display:none; padding:4px 10px; font-size:12px;" type="button" onclick="dsTogglePlayMode()"></button>
             <a id="dsPlayerDownload" class="dl" href="#" download>下载音频</a>
             <button class="secondary" style="padding:4px 10px; font-size:12px;" onclick="dsClosePlayer()">关闭</button>
           </div>
@@ -2235,12 +2428,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
         if (audio && !audio.paused && !audio.ended) startLoop();
       }
 
-      function showLoading(msg = "正在加载音频并绘制波形...") {
+      function showLoading(msg = "正在加载音频并绘制波形...", withSpinner = true) {
         loadSeq++;
         peaks = null;
         decodedDuration = 0;
         hoverRatio = null;
-        setOverlay(true, msg, true);
+        setOverlay(true, msg, withSpinner);
         draw();
       }
 
@@ -2415,6 +2608,35 @@ HTML_PAGE = r"""<!DOCTYPE html>
     const evalAudioFetchRef = { ctrl: null };
     const dsAudioFetchRef = { ctrl: null };
 
+    function playStreamDirectly({ url, audioEl, waveCtrl, fetchRef, seekTo = 0, isStillCurrent, onError }) {
+      if (fetchRef.ctrl) {
+        fetchRef.ctrl.abort();
+        fetchRef.ctrl = null;
+      }
+      if (waveCtrl) {
+        waveCtrl.clear();
+        const wrap = waveCtrl.wrap || null;
+        if (waveCtrl.showLoading) {
+          waveCtrl.showLoading("流式边下边播模式（长音频，可直接拖动下方进度条）", false);
+        }
+      }
+      if (seekTo > 0) {
+        const onMeta = () => {
+          audioEl.removeEventListener("loadedmetadata", onMeta);
+          if (!isStillCurrent()) return;
+          try {
+            if (Number.isFinite(audioEl.duration) && seekTo < audioEl.duration) {
+              audioEl.currentTime = seekTo;
+            }
+          } catch (_) {}
+        };
+        audioEl.addEventListener("loadedmetadata", onMeta);
+      }
+      audioEl.src = url;
+      audioEl.load();
+      audioEl.play().catch(() => {});
+    }
+
     async function fetchAudioOnceAndPlay({ url, audioEl, waveCtrl, fetchRef, isStillCurrent, onError }) {
       if (fetchRef.ctrl) {
         fetchRef.ctrl.abort();
@@ -2442,6 +2664,15 @@ HTML_PAGE = r"""<!DOCTYPE html>
             if (j && j.error) msg = j.error;
           } catch (_) {}
           throw new Error(msg);
+        }
+        const isStream = resp.headers.get("X-Audio-Stream") === "1";
+        const contentLen = parseInt(resp.headers.get("Content-Length") || "0", 10);
+        if (isStream || contentLen > 4 * 1024 * 1024) {
+          // Large file: abort full-buffer download immediately and hand off to native HTTP 206 streaming!
+          ctrl.abort();
+          if (!isStillCurrent()) return;
+          playStreamDirectly({ url, audioEl, waveCtrl, fetchRef, isStillCurrent, onError });
+          return;
         }
         const contentType = resp.headers.get("Content-Type") || "audio/wav";
         const peaksHeader = resp.headers.get("X-Wave-Peaks");
@@ -3025,7 +3256,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
           btn.classList.add("playing");
           btn.textContent = "🔊 播放中";
         } else {
-          btn.textContent = "▶ 试听";
+          btn.textContent = btn.dataset.idleLabel || "▶ 试听";
         }
       });
     }
@@ -3282,7 +3513,15 @@ HTML_PAGE = r"""<!DOCTYPE html>
       const isPlaying = dsPlayingRowIdx !== null && item.row_idx === dsPlayingRowIdx ? " playing" : "";
       const durHtml = item.duration !== null && item.duration !== undefined
         ? `<span class="badge dur">${Number(item.duration).toFixed(2)}s</span>` : "";
+      const hasSeg = Boolean(item.has_segment);
+      const segBadge = hasSeg
+        ? `<span class="badge" style="background:rgba(59,130,246,0.16); color:#93c5fd;">⏱ ${Number(item.start).toFixed(2)}s–${Number(item.end).toFixed(2)}s${item.channel !== undefined && item.channel !== null ? ` · ch${item.channel}` : ""}</span>`
+        : "";
       const audioUrl = `/api/ds/audio?ds=${encodeURIComponent(dsId)}&subset=${encodeURIComponent(subset)}&split=${encodeURIComponent(split)}&idx=${item.row_idx}`;
+      const playBtns = hasSeg
+        ? `<button type="button" class="play-btn" data-idle-label="▶ 听片段" onclick="dsPlayItem(${idx}, 'segment')">▶ 听片段</button>
+           <button type="button" class="secondary" style="padding:4px 10px; font-size:12px;" title="流式边下边播完整长音频，并自动定位到该时间戳" onclick="dsPlayItem(${idx}, 'full')">📻 听完整</button>`
+        : `<button type="button" class="play-btn" data-idle-label="▶ 试听" onclick="dsPlayItem(${idx})">▶ 试听</button>`;
       const tagsHtml = Object.entries(item.tags || {}).map(([k, v]) =>
         `<span class="ds-tag-pill" title="点击按此标签筛选" data-tag-col="${esc(k)}" data-tag-val="${esc(String(v))}" onclick="filterByTagPill(this.dataset.tagCol, this.dataset.tagVal)">${esc(k)}: ${esc(v)}</span>`
       ).join("");
@@ -3294,9 +3533,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <div class="item-top">
             <span class="id-text">#${item.row_idx}  ${esc(item.id)}</span>
             <div class="badges">
+              ${segBadge}
               ${durHtml}
-              <button type="button" class="play-btn"
-                onclick="dsPlayItem(${idx})">▶ 试听</button>
+              ${playBtns}
               <a class="dl" href="${audioUrl}&download=1" download>下载</a>
             </div>
           </div>
@@ -3462,42 +3701,92 @@ HTML_PAGE = r"""<!DOCTYPE html>
       dsScrollObserver.observe(sentinel);
     }
 
-    function dsPlayItem(localListIdx) {
+    let dsPlayingListIdx = null;
+    let dsPlayingMode = "auto"; // "auto" | "segment" | "full"
+
+    function dsTogglePlayMode() {
+      if (dsPlayingListIdx === null) return;
+      const nextMode = dsPlayingMode === "full" ? "segment" : "full";
+      dsPlayItem(dsPlayingListIdx, nextMode);
+    }
+
+    function dsPlayItem(localListIdx, mode = "auto") {
       const item = dsCurrentItems[localListIdx];
       if (!item) return;
       const dsId = document.getElementById("dsSelect").value;
       const dsName = getDsDisplayName(dsId);
       const subset = document.getElementById("dsSubsetSelect").value || "default";
       const split = document.getElementById("dsSplitSelect").value || "train";
+      const effectiveMode = item.has_segment
+        ? (mode === "full" ? "full" : "segment")
+        : "auto";
+      dsPlayingListIdx = localListIdx;
+      dsPlayingMode = effectiveMode;
       dsPlayingRowIdx = item.row_idx;
       dsAudioLoadStartMs = performance.now();
 
       const bar = document.getElementById("dsPlayerBar");
       const player = document.getElementById("dsAudioPlayer");
       const errEl = document.getElementById("dsPlayerErr");
+      const modeBtn = document.getElementById("dsModeToggleBtn");
       errEl.style.display = "none";
       errEl.textContent = "";
 
-      const url = `/api/ds/audio?ds=${encodeURIComponent(dsId)}&subset=${encodeURIComponent(subset)}&split=${encodeURIComponent(split)}&idx=${item.row_idx}`;
-      document.getElementById("dsPlayerId").textContent = `[${dsName}/${subset}/${split} #${item.row_idx}]  ${item.id}`;
+      const modeParam = effectiveMode !== "auto" ? `&mode=${effectiveMode}` : "";
+      const url = `/api/ds/audio?ds=${encodeURIComponent(dsId)}&subset=${encodeURIComponent(subset)}&split=${encodeURIComponent(split)}&idx=${item.row_idx}${modeParam}`;
+      const segSuffix = item.has_segment
+        ? (effectiveMode === "full"
+            ? `  [完整长音频 · 定位 ${Number(item.start).toFixed(2)}s]`
+            : `  [片段 ${Number(item.start).toFixed(2)}s–${Number(item.end).toFixed(2)}s]`)
+        : "";
+      document.getElementById("dsPlayerId").textContent = `[${dsName}/${subset}/${split} #${item.row_idx}]  ${item.id}${segSuffix}`;
       document.getElementById("dsPlayerText").textContent = item.text || "(无文本)";
       document.getElementById("dsPlayerTags").innerHTML = Object.entries(item.tags || {}).map(([k, v]) =>
         `<span class="ds-tag-pill">${esc(k)}: ${esc(v)}</span>`
       ).join("");
       document.getElementById("dsPlayerDownload").href = url + "&download=1";
+      if (modeBtn) {
+        if (item.has_segment) {
+          modeBtn.style.display = "inline-block";
+          modeBtn.textContent = effectiveMode === "full"
+            ? "⏱ 切回按时间戳听"
+            : "📻 切换听完整音频";
+        } else {
+          modeBtn.style.display = "none";
+        }
+      }
       bar.classList.add("active");
-      setDsPlayerStatus("loading", "正在加载音频...");
+      setDsPlayerStatus("loading", effectiveMode === "full" ? "正在流式缓冲完整音频..." : "正在加载音频...");
 
       player.onerror = () => {
         if (dsPlayingRowIdx !== item.row_idx) return;
         setDsPlayerStatus("error", "播放失败");
       };
+
+      // Use native HTTP 206 streaming immediately for full-mode long audio or >= 120s clips
+      if (effectiveMode === "full" || (!item.has_segment && item.duration !== null && Number(item.duration) >= 120)) {
+        playStreamDirectly({
+          url,
+          audioEl: player,
+          waveCtrl: dsWave,
+          fetchRef: dsAudioFetchRef,
+          seekTo: (item.has_segment && effectiveMode === "full" && Number(item.start) > 0) ? Number(item.start) : 0,
+          isStillCurrent: () => dsPlayingRowIdx === item.row_idx && dsPlayingMode === effectiveMode,
+          onError: msg => {
+            setDsPlayerStatus("error", "加载失败");
+            errEl.textContent = "音频加载失败：" + msg;
+            errEl.style.display = "block";
+          },
+        });
+        return;
+      }
+
       fetchAudioOnceAndPlay({
         url,
         audioEl: player,
         waveCtrl: dsWave,
         fetchRef: dsAudioFetchRef,
-        isStillCurrent: () => dsPlayingRowIdx === item.row_idx,
+        isStillCurrent: () => dsPlayingRowIdx === item.row_idx && dsPlayingMode === effectiveMode,
         onError: msg => {
           setDsPlayerStatus("error", "加载失败");
           errEl.textContent = "音频加载失败：" + msg;
@@ -3520,6 +3809,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
       dsWave.clear();
       const bar = document.getElementById("dsPlayerBar");
       if (bar) bar.classList.remove("active");
+      const modeBtn = document.getElementById("dsModeToggleBtn");
+      if (modeBtn) modeBtn.style.display = "none";
+      dsPlayingListIdx = null;
+      dsPlayingMode = "auto";
       dsPlayingRowIdx = null;
       dsAudioLoadStartMs = 0;
       setDsPlayerStatus("idle", "");
@@ -3635,6 +3928,77 @@ def make_handler(manager: Optional[EvalRunManager], ds_explorer: DatasetExplorer
                 compress=True,
             )
 
+        def _serve_file_stream(
+            self,
+            *,
+            file_path: Path,
+            file_size: int,
+            mime: str,
+            fname: str,
+            download: bool = False,
+        ) -> None:
+            """Stream a local audio file directly from disk using HTTP 206 Range without loading it into RAM."""
+            total = int(file_size)
+            cache_header = ("Cache-Control", "private, max-age=3600")
+            range_header = self.headers.get("Range")
+            if range_header and range_header.startswith("bytes=") and not download:
+                range_spec = range_header[len("bytes=") :].split(",")[0].strip()
+                start_s, _, end_s = range_spec.partition("-")
+                start = int(start_s) if start_s else 0
+                if end_s:
+                    end = min(int(end_s), total - 1)
+                else:
+                    # Cap open-ended Range requests to 1 MB chunks for rapid first-byte playback
+                    end = min(start + _STREAM_CHUNK_BYTES - 1, total - 1)
+                if start > end or start >= total:
+                    self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                    self.send_header("Content-Range", f"bytes */{total}")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                length = end - start + 1
+                self.send_response(HTTPStatus.PARTIAL_CONTENT)
+                self.send_header("Content-Type", mime)
+                self.send_header("Content-Length", str(length))
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+                self.send_header("X-Audio-Stream", "1")
+                self.send_header(cache_header[0], cache_header[1])
+                self.end_headers()
+                try:
+                    with file_path.open("rb") as af:
+                        af.seek(start)
+                        remaining = length
+                        while remaining > 0:
+                            chunk = af.read(min(65536, remaining))
+                            if not chunk:
+                                break
+                            self.wfile.write(chunk)
+                            remaining -= len(chunk)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    return
+                return
+
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(total))
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("X-Audio-Stream", "1")
+            self.send_header(cache_header[0], cache_header[1])
+            if download:
+                safe_name = urllib.parse.quote(fname)
+                self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{safe_name}")
+            self.end_headers()
+            try:
+                with file_path.open("rb") as af:
+                    while True:
+                        chunk = af.read(65536)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                return
+
         def do_GET(self) -> None:
             parsed = urllib.parse.urlsplit(self.path)
             if parsed.path in {"/", "/index.html"}:
@@ -3699,16 +4063,18 @@ def make_handler(manager: Optional[EvalRunManager], ds_explorer: DatasetExplorer
                 subset = qs.get("subset", ["default"])[0] or "default"
                 split = qs.get("split", ["train"])[0] or "train"
                 row_idx_raw = qs.get("idx", [""])[0]
+                mode = qs.get("mode", ["auto"])[0] or "auto"
                 download = qs.get("download", ["0"])[0] == "1"
                 if not ds_id or not row_idx_raw:
                     self._send_json({"error": "Missing 'ds' or 'idx' parameter."}, status=HTTPStatus.BAD_REQUEST)
                     return
                 try:
-                    data, mime, fname = ds_explorer.get_audio_bytes(
+                    src = ds_explorer.get_audio_source(
                         ds_id=ds_id,
                         subset=subset,
                         split=split,
                         row_idx=int(row_idx_raw),
+                        mode=mode,
                     )
                 except FileNotFoundError as exc:
                     self._send_json({"error": str(exc)}, status=HTTPStatus.NOT_FOUND)
@@ -3716,6 +4082,18 @@ def make_handler(manager: Optional[EvalRunManager], ds_explorer: DatasetExplorer
                 except Exception as exc:
                     self._send_json({"error": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
                     return
+
+                if src["kind"] == "file":
+                    self._serve_file_stream(
+                        file_path=src["path"],
+                        file_size=src["size"],
+                        mime=src["mime"],
+                        fname=src["fname"],
+                        download=download,
+                    )
+                    return
+
+                data, mime, fname = src["data"], src["mime"], src["fname"]
 
                 total = len(data)
                 cache_header = ("Cache-Control", "private, max-age=3600")
@@ -3753,7 +4131,7 @@ def make_handler(manager: Optional[EvalRunManager], ds_explorer: DatasetExplorer
                     return
 
                 out_bytes, out_mime, peaks_b64, dur_sec = _prepare_preview_audio(
-                    f"ds:{ds_id}:{subset}:{split}:{row_idx_raw}", data, mime
+                    f"ds:{ds_id}:{subset}:{split}:{row_idx_raw}:{mode}", data, mime
                 )
                 if peaks_b64:
                     headers.append(("X-Wave-Peaks", peaks_b64))
