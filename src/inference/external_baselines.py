@@ -73,18 +73,37 @@ class CocktailASR1Predictor(BaseExternalPredictor):
         device: Optional[torch.device] = None,
         dtype: str = "bfloat16",
         cot: bool = False,
+        device_map: Optional[str] = None,
         **_: Any,
     ) -> None:
         super().__init__(model_id=model_id, device=device, dtype=dtype)
         self.cot = bool(cot)
+        self.device_map = device_map
         from transformers import AutoModel
 
-        logger.info("Loading Xiaomi-CocktailASR-1 from '%s' (dtype=%s, cot=%s)...", model_id, self.dtype, self.cot)
-        self.model = AutoModel.from_pretrained(
-            model_id,
-            trust_remote_code=True,
-            torch_dtype=self.dtype,
-        ).to(self.device).eval()
+        load_kwargs: Dict[str, Any] = {
+            "trust_remote_code": True,
+            "torch_dtype": self.dtype,
+        }
+        if self.device_map and self.device.type == "cuda":
+            load_kwargs["device_map"] = self.device_map
+            logger.info(
+                "Loading Xiaomi-CocktailASR-1 from '%s' (dtype=%s, cot=%s, device_map=%s)...",
+                model_id,
+                self.dtype,
+                self.cot,
+                self.device_map,
+            )
+            self.model = AutoModel.from_pretrained(model_id, **load_kwargs).eval()
+        else:
+            logger.info(
+                "Loading Xiaomi-CocktailASR-1 from '%s' (dtype=%s, cot=%s, device=%s)...",
+                model_id,
+                self.dtype,
+                self.cot,
+                self.device,
+            )
+            self.model = AutoModel.from_pretrained(model_id, **load_kwargs).to(self.device).eval()
 
     @torch.inference_mode()
     def predict_batch(
@@ -103,7 +122,7 @@ class CocktailASR1Predictor(BaseExternalPredictor):
                 raise ValueError(f"Sample '{sample.id}' is missing mix_audio_path / audio_path.")
 
             if self.device.type == "cuda":
-                torch.cuda.synchronize(self.device)
+                torch.cuda.synchronize() if self.device_map else torch.cuda.synchronize(self.device)
             t0 = time.perf_counter()
 
             if ref_path:
@@ -112,7 +131,7 @@ class CocktailASR1Predictor(BaseExternalPredictor):
                 raw_out = self.model(str(mix_path), cot=use_cot)
 
             if self.device.type == "cuda":
-                torch.cuda.synchronize(self.device)
+                torch.cuda.synchronize() if self.device_map else torch.cuda.synchronize(self.device)
             elapsed = time.perf_counter() - t0
 
             raw_text = str(raw_out or "").strip()
@@ -313,6 +332,7 @@ def build_external_baseline_predictor(
     dtype: str = "bfloat16",
     cot: bool = False,
     language: Optional[str] = None,
+    device_map: Optional[str] = None,
 ) -> BaseExternalPredictor:
     """Instantiate a registered external baseline predictor."""
     key = baseline_type.strip().lower()
@@ -326,6 +346,7 @@ def build_external_baseline_predictor(
         "dtype": dtype,
         "cot": cot,
         "language": language,
+        "device_map": device_map,
     }
     if model_id:
         kwargs["model_id"] = model_id

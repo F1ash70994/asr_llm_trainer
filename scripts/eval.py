@@ -83,6 +83,12 @@ def parse_args() -> argparse.Namespace:
         help="Optional language hint for --baseline (e.g. 'en', 'zh', 'Chinese', 'English').",
     )
     parser.add_argument(
+        "--baseline_device_map",
+        type=str,
+        default=None,
+        help="Optional HF device_map for large external baselines when NPROC=1 (e.g. 'auto' to shard across 2x20GB GPUs).",
+    )
+    parser.add_argument(
         "--data_cfg",
         type=str,
         default=None,
@@ -200,6 +206,7 @@ def main() -> None:
                 dtype=args.baseline_dtype,
                 cot=args.baseline_cot,
                 language=args.baseline_language,
+                device_map=args.baseline_device_map,
             )
         else:
             predictor = AudioLLMPredictor.from_checkpoint(

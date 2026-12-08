@@ -33,8 +33,16 @@ fi
 
 if [[ "${NPROC}" -gt 1 ]]; then
   LAUNCH="torchrun --nproc_per_node=${NPROC}"
+  COCKTAIL_DEVICE_MAP="${COCKTAIL_DEVICE_MAP:-}"
 else
   LAUNCH="${PYTHON_BIN}"
+  # Default to HF device_map="auto" on NPROC=1 so 8.8B CocktailASR-1 shards cleanly across 2x20GB GPUs
+  COCKTAIL_DEVICE_MAP="${COCKTAIL_DEVICE_MAP:-auto}"
+fi
+
+COCKTAIL_EXTRA_ARGS=()
+if [[ -n "${COCKTAIL_DEVICE_MAP}" ]]; then
+  COCKTAIL_EXTRA_ARGS+=(--baseline_device_map "${COCKTAIL_DEVICE_MAP}")
 fi
 
 echo "=== [0/3] Pre-downloading Baseline Models (HF_HUB_ENABLE_HF_TRANSFER=${HF_HUB_ENABLE_HF_TRANSFER}) ==="
@@ -71,14 +79,14 @@ fi
 
 echo "=== [2/3] Evaluating Baselines on AISHELL-1 (ZH) ==="
 ${LAUNCH} scripts/eval.py \
-  --baseline cocktailasr1 --baseline_model_id "${COCKTAIL_MODEL}" \
+  --baseline cocktailasr1 --baseline_model_id "${COCKTAIL_MODEL}" ${COCKTAIL_EXTRA_ARGS[@]+"${COCKTAIL_EXTRA_ARGS[@]}"} \
   --data_cfg configs/eval/ts_asr_zh.yaml \
   --override data.eval.manifest_path=data/ts_eval_aishell/all_eval.jsonl \
   --batch_size "${BATCH_SIZE}" \
   --output_dir "${OUT_ROOT}/zh_cocktailasr1_std"
 
 ${LAUNCH} scripts/eval.py \
-  --baseline cocktailasr1 --baseline_model_id "${COCKTAIL_MODEL}" --baseline_cot \
+  --baseline cocktailasr1 --baseline_model_id "${COCKTAIL_MODEL}" ${COCKTAIL_EXTRA_ARGS[@]+"${COCKTAIL_EXTRA_ARGS[@]}"} --baseline_cot \
   --data_cfg configs/eval/ts_asr_zh.yaml \
   --override data.eval.manifest_path=data/ts_eval_aishell/all_eval.jsonl \
   --batch_size "${BATCH_SIZE}" \
@@ -93,14 +101,14 @@ ${LAUNCH} scripts/eval.py \
 
 echo "=== [3/3] Evaluating Baselines on LibriSpeech test-clean (EN) ==="
 ${LAUNCH} scripts/eval.py \
-  --baseline cocktailasr1 --baseline_model_id "${COCKTAIL_MODEL}" \
+  --baseline cocktailasr1 --baseline_model_id "${COCKTAIL_MODEL}" ${COCKTAIL_EXTRA_ARGS[@]+"${COCKTAIL_EXTRA_ARGS[@]}"} \
   --data_cfg configs/eval/ts_asr_en.yaml \
   --override data.eval.manifest_path=data/ts_eval_librispeech/all_eval.jsonl \
   --batch_size "${BATCH_SIZE}" \
   --output_dir "${OUT_ROOT}/en_cocktailasr1_std"
 
 ${LAUNCH} scripts/eval.py \
-  --baseline cocktailasr1 --baseline_model_id "${COCKTAIL_MODEL}" --baseline_cot \
+  --baseline cocktailasr1 --baseline_model_id "${COCKTAIL_MODEL}" ${COCKTAIL_EXTRA_ARGS[@]+"${COCKTAIL_EXTRA_ARGS[@]}"} --baseline_cot \
   --data_cfg configs/eval/ts_asr_en.yaml \
   --override data.eval.manifest_path=data/ts_eval_librispeech/all_eval.jsonl \
   --batch_size "${BATCH_SIZE}" \
