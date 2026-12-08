@@ -34,12 +34,17 @@ from __future__ import annotations
 import argparse
 import base64
 import gzip
+import hashlib
 import io
 import json
 import mimetypes
+import os
 import random
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import threading
 import urllib.parse
 from collections import OrderedDict
@@ -62,7 +67,90 @@ _PREVIEW_CACHE_MAX = 128
 
 # Disk-backed HTTP 206 streaming thresholds for large long-form audio files
 _STREAM_FILE_THRESHOLD_BYTES = 4 * 1024 * 1024  # > 4 MB streams directly from disk
-_STREAM_CHUNK_BYTES = 1024 * 1024  # 1 MB per open-ended Range response for fast first-byte playback
+_STREAM_TRANSCODE_DIR = Path(tempfile.gettempdir()) / "listen_demo_stream_cache"
+_STREAM_TRANSCODE_MAX_FILES = 30
+_STREAM_TRANSCODE_LOCKS_GUARD = threading.Lock()
+_STREAM_TRANSCODE_LOCKS: Dict[str, threading.Lock] = {}
+_FFMPEG_BIN: Optional[str] = shutil.which("ffmpeg")
+
+
+def _get_or_transcode_stream_mp3(
+    file_path: Path,
+    file_size: int,
+    mime: str,
+) -> Tuple[Path, int, str]:
+    """Transcode large uncompressed/lossless long audio (WAV/FLAC) to 16kHz mono 64kbps MP3
+    for smooth, stutter-free HTTP 206 streaming over SSH tunnels (4x-48x lower bitrate).
+
+    Cached on disk under /tmp/listen_demo_stream_cache with per-file locking and LRU eviction.
+    Falls back seamlessly to the original file if ffmpeg is unavailable or transcoding fails.
+    """
+    if not _FFMPEG_BIN or mime not in {"audio/wav", "audio/x-wav", "audio/flac"} or file_size <= 1024 * 1024:
+        return file_path, file_size, mime
+
+    try:
+        st = file_path.stat()
+        key_raw = f"{file_path.resolve()}|{st.st_mtime_ns}|{st.st_size}".encode("utf-8")
+        cache_key = hashlib.sha1(key_raw).hexdigest()
+        _STREAM_TRANSCODE_DIR.mkdir(parents=True, exist_ok=True)
+        out_path = _STREAM_TRANSCODE_DIR / f"{cache_key}.mp3"
+
+        if out_path.is_file() and out_path.stat().st_size > 0:
+            try:
+                os.utime(out_path, None)  # refresh LRU mtime
+            except OSError:
+                pass
+            return out_path, out_path.stat().st_size, "audio/mpeg"
+
+        with _STREAM_TRANSCODE_LOCKS_GUARD:
+            file_lock = _STREAM_TRANSCODE_LOCKS.setdefault(cache_key, threading.Lock())
+
+        with file_lock:
+            if out_path.is_file() and out_path.stat().st_size > 0:
+                return out_path, out_path.stat().st_size, "audio/mpeg"
+
+            tmp_path = _STREAM_TRANSCODE_DIR / f".{cache_key}.{os.getpid()}.tmp.mp3"
+            cmd = [
+                _FFMPEG_BIN,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-i",
+                str(file_path),
+                "-vn",
+                "-ac",
+                "1",
+                "-ar",
+                "16000",
+                "-b:a",
+                "64k",
+                "-f",
+                "mp3",
+                str(tmp_path),
+            ]
+            proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=180)
+            if proc.returncode == 0 and tmp_path.is_file() and tmp_path.stat().st_size > 0:
+                os.replace(tmp_path, out_path)
+                # Best-effort LRU cleanup
+                try:
+                    cached_files = sorted(
+                        (p for p in _STREAM_TRANSCODE_DIR.glob("*.mp3") if not p.name.startswith(".")),
+                        key=lambda p: p.stat().st_mtime,
+                    )
+                    while len(cached_files) > _STREAM_TRANSCODE_MAX_FILES:
+                        old = cached_files.pop(0)
+                        if old != out_path:
+                            old.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                return out_path, out_path.stat().st_size, "audio/mpeg"
+            else:
+                tmp_path.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+    return file_path, file_size, mime
 
 
 def _parse_optional_float(val: Any) -> Optional[float]:
@@ -2615,12 +2703,14 @@ HTML_PAGE = r"""<!DOCTYPE html>
       }
       if (waveCtrl) {
         waveCtrl.clear();
-        const wrap = waveCtrl.wrap || null;
         if (waveCtrl.showLoading) {
-          waveCtrl.showLoading("流式边下边播模式（长音频，可直接拖动下方进度条）", false);
+          waveCtrl.showLoading("流式边下边播模式（自动低码率压缩，可直接拖动进度条）", false);
         }
       }
+      audioEl.preload = "auto";
       if (seekTo > 0) {
+        // Wait for metadata and seek BEFORE calling play() so we don't waste bandwidth
+        // downloading & playing from 0s before jumping to seekTo.
         const onMeta = () => {
           audioEl.removeEventListener("loadedmetadata", onMeta);
           if (!isStillCurrent()) return;
@@ -2629,12 +2719,16 @@ HTML_PAGE = r"""<!DOCTYPE html>
               audioEl.currentTime = seekTo;
             }
           } catch (_) {}
+          audioEl.play().catch(() => {});
         };
         audioEl.addEventListener("loadedmetadata", onMeta);
+        audioEl.src = url;
+        audioEl.load();
+      } else {
+        audioEl.src = url;
+        audioEl.load();
+        audioEl.play().catch(() => {});
       }
-      audioEl.src = url;
-      audioEl.load();
-      audioEl.play().catch(() => {});
     }
 
     async function fetchAudioOnceAndPlay({ url, audioEl, waveCtrl, fetchRef, isStillCurrent, onError }) {
@@ -3937,7 +4031,16 @@ def make_handler(manager: Optional[EvalRunManager], ds_explorer: DatasetExplorer
             fname: str,
             download: bool = False,
         ) -> None:
-            """Stream a local audio file directly from disk using HTTP 206 Range without loading it into RAM."""
+            """Stream a local audio file directly from disk using continuous HTTP 206 Range.
+
+            - For preview playback (not download), large WAV/FLAC files are transcoded once to
+              16kHz mono 64kbps MP3 (8 KB/s) so playback stays stutter-free over SSH tunnels.
+            - Open-ended ``Range: bytes=start-`` streams continuously to EOF (TCP backpressure
+              handles pacing naturally without artificial 1 MB cutoffs that cause pauses).
+            """
+            if not download:
+                file_path, file_size, mime = _get_or_transcode_stream_mp3(file_path, int(file_size), mime)
+
             total = int(file_size)
             cache_header = ("Cache-Control", "private, max-age=3600")
             range_header = self.headers.get("Range")
@@ -3945,11 +4048,7 @@ def make_handler(manager: Optional[EvalRunManager], ds_explorer: DatasetExplorer
                 range_spec = range_header[len("bytes=") :].split(",")[0].strip()
                 start_s, _, end_s = range_spec.partition("-")
                 start = int(start_s) if start_s else 0
-                if end_s:
-                    end = min(int(end_s), total - 1)
-                else:
-                    # Cap open-ended Range requests to 1 MB chunks for rapid first-byte playback
-                    end = min(start + _STREAM_CHUNK_BYTES - 1, total - 1)
+                end = min(int(end_s), total - 1) if end_s else total - 1
                 if start > end or start >= total:
                     self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
                     self.send_header("Content-Range", f"bytes */{total}")
@@ -3969,11 +4068,15 @@ def make_handler(manager: Optional[EvalRunManager], ds_explorer: DatasetExplorer
                     with file_path.open("rb") as af:
                         af.seek(start)
                         remaining = length
+                        first_chunk = True
                         while remaining > 0:
                             chunk = af.read(min(65536, remaining))
                             if not chunk:
                                 break
                             self.wfile.write(chunk)
+                            if first_chunk:
+                                self.wfile.flush()
+                                first_chunk = False
                             remaining -= len(chunk)
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                     return
