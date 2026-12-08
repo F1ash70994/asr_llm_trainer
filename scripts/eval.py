@@ -40,13 +40,48 @@ from src.core.dist_utils import (
 from src.core.logger import TensorBoardLogger, setup_logging
 from src.data import build_dataset, infer_dataset_spec
 from src.evaluation.evaluator import DistributedEvaluator
+from src.inference.external_baselines import build_external_baseline_predictor
 from src.inference.predictor import AudioLLMPredictor
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Distributed Audio-LLM evaluation.")
     parser.add_argument("--base_cfg", type=str, default="configs/base.yaml")
-    parser.add_argument("--model_cfg", type=str, required=True, help="Model architecture YAML.")
+    parser.add_argument(
+        "--model_cfg",
+        type=str,
+        default=None,
+        help="Model architecture YAML (required unless --baseline is specified).",
+    )
+    parser.add_argument(
+        "--baseline",
+        type=str,
+        default=None,
+        help="Optional external baseline predictor: cocktailasr1 | whisper | qwen3_asr.",
+    )
+    parser.add_argument(
+        "--baseline_model_id",
+        type=str,
+        default=None,
+        help="Optional HuggingFace repo ID or local path for --baseline.",
+    )
+    parser.add_argument(
+        "--baseline_dtype",
+        type=str,
+        default="bfloat16",
+        help="Precision for --baseline (bfloat16 | float16 | float32).",
+    )
+    parser.add_argument(
+        "--baseline_cot",
+        action="store_true",
+        help="Enable CoT reasoning mode for external baselines that support it (e.g. cocktailasr1).",
+    )
+    parser.add_argument(
+        "--baseline_language",
+        type=str,
+        default=None,
+        help="Optional language hint for --baseline (e.g. 'en', 'zh', 'Chinese', 'English').",
+    )
     parser.add_argument(
         "--data_cfg",
         type=str,
@@ -145,6 +180,9 @@ def main() -> None:
         setup_logging()
         configure_cuda_backend(tf32=True, cudnn_benchmark=False)
 
+        if not args.baseline and not args.model_cfg:
+            raise ValueError("Provide either --model_cfg (for AudioLLM) or --baseline (for external baseline).")
+
         cfg = load_config(
             base_cfg=args.base_cfg if Path(args.base_cfg).is_file() else None,
             model_cfg=args.model_cfg,
@@ -155,11 +193,20 @@ def main() -> None:
             None if args.enable_thinking is None else (args.enable_thinking == "true")
         )
 
-        predictor = AudioLLMPredictor.from_checkpoint(
-            cfg=cfg,
-            ckpt_dir=args.ckpt,
-            enable_thinking=thinking_override,
-        )
+        if args.baseline:
+            predictor = build_external_baseline_predictor(
+                args.baseline,
+                model_id=args.baseline_model_id,
+                dtype=args.baseline_dtype,
+                cot=args.baseline_cot,
+                language=args.baseline_language,
+            )
+        else:
+            predictor = AudioLLMPredictor.from_checkpoint(
+                cfg=cfg,
+                ckpt_dir=args.ckpt,
+                enable_thinking=thinking_override,
+            )
 
         fallback_prompt = args.default_prompt or cfg.get("prompt", {}).get(
             "default_user_prompt", "Transcribe the audio accurately."
@@ -196,6 +243,13 @@ def main() -> None:
             or ds_spec_normalizer
             or eval_cfg.get("text_normalizer", "default")
         )
+
+        if args.baseline and str(ds_spec.get("name", "")).lower() in {
+            "ts_asr",
+            "cocktail_ts_asr",
+            "ts_asr_offline",
+        }:
+            ds_spec.setdefault("skip_feature_extraction", True)
 
         dataset = build_dataset(
             ds_spec,

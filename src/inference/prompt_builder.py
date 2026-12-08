@@ -8,16 +8,20 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from src.core.constants import AUDIO_TOKEN_INDEX, IGNORE_INDEX
 
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>\s*", flags=re.DOTALL)
+_ANSWER_BLOCK_RE = re.compile(r"<answer>(.*?)</answer>", flags=re.DOTALL)
 
 
 def strip_thinking(text: str) -> str:
-    """Remove Qwen3 ``<think>...</think>`` reasoning blocks from generated text."""
-    if "<think>" not in text:
-        return text.strip()
-    cleaned = _THINK_BLOCK_RE.sub("", text)
-    # Handle truncated generation where <think> was opened but never closed.
-    if "<think>" in cleaned and "</think>" not in cleaned:
-        cleaned = cleaned.split("<think>", 1)[0]
+    """Remove ``<think>...</think>`` reasoning blocks and unwrap ``<answer>...</answer>`` if present."""
+    cleaned = text
+    if "<think>" in cleaned:
+        cleaned = _THINK_BLOCK_RE.sub("", cleaned)
+        # Handle truncated generation where <think> was opened but never closed.
+        if "<think>" in cleaned and "</think>" not in cleaned:
+            cleaned = cleaned.split("<think>", 1)[0]
+    ans_match = _ANSWER_BLOCK_RE.search(cleaned)
+    if ans_match is not None:
+        cleaned = ans_match.group(1)
     return cleaned.strip()
 
 

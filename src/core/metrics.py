@@ -85,9 +85,9 @@ def resolve_text_normalizer_name(
         )
     if canonical == "auto":
         m = metric_name.lower()
-        if m == "wer":
+        if m in {"wer", "ts_wer", "ts-wer"}:
             return "whisper_en"
-        if m == "cer":
+        if m in {"cer", "ts_cer", "ts-cer"}:
             return "whisper_zh"
         return "default"
     return canonical
@@ -541,3 +541,135 @@ class AccuracyMetric(BaseMetric):
 
     def score_sample(self, prediction: str, reference: str) -> float:
         return 1.0 if self._norm(prediction) == self._norm(reference) else 0.0
+
+
+class _BaseTargetSpeakerASRMetric(BaseMetric):
+    """Target-Speaker ASR metric suite following Xiaomi-CocktailASR-1 Section 4.2.
+
+    Reports:
+        - ``ts_wer`` / ``ts_cer`` (and ``*_percent``): error rate across positive samples.
+        - ``non_empty_wer`` / ``non_empty_cer`` (and ``*_percent``): error rate on non-empty predictions
+          among positive samples (isolating transcription accuracy from false rejections).
+        - ``frr`` / ``frr_percent``: False Rejection Rate on positive samples (lower is better).
+        - ``rr`` / ``rr_percent``: Rejection Rate on negative samples where reference is empty (higher is better).
+        - ``far`` / ``far_percent``: False Alarm Rate on negative samples (``1 - rr``).
+        - ``overall_wer`` / ``overall_cer``: corpus error rate including insertions on negative samples.
+    """
+
+    higher_is_better = False
+    _unit: str = "wer"  # "wer" or "cer"
+
+    def __init__(
+        self,
+        lowercase: bool = True,
+        remove_punct: bool = True,
+        normalizer: str = "default",
+    ) -> None:
+        self.lowercase = lowercase
+        self.remove_punct = remove_punct
+        self.normalizer_name = resolve_text_normalizer_name(normalizer, metric_name=self.primary_key)
+        self._normalizer = build_text_normalizer(
+            self.normalizer_name,
+            metric_name=self.primary_key,
+            lowercase=self.lowercase,
+            remove_punct=self.remove_punct,
+        )
+
+    def _tokenize(self, text: str) -> List[str]:
+        norm = self._normalizer(text)
+        if not norm:
+            return []
+        if self._unit == "cer":
+            return list(norm.replace(" ", ""))
+        return norm.split()
+
+    def compute(self, predictions: Sequence[str], references: Sequence[str]) -> Dict[str, float]:
+        if len(predictions) != len(references):
+            raise ValueError(
+                f"{type(self).__name__} length mismatch: {len(predictions)} predictions vs {len(references)} references."
+            )
+
+        pos_subs = pos_dels = pos_ins = pos_ref_toks = 0
+        ne_subs = ne_dels = ne_ins = ne_ref_toks = 0
+        neg_ins = 0
+        num_pos = num_false_reject = 0
+        num_neg = num_correct_reject = 0
+
+        for pred, ref in zip(predictions, references):
+            ref_toks = self._tokenize(ref)
+            hyp_toks = self._tokenize(pred)
+
+            if not ref_toks:
+                num_neg += 1
+                if not hyp_toks:
+                    num_correct_reject += 1
+                else:
+                    neg_ins += len(hyp_toks)
+                continue
+
+            num_pos += 1
+            subs, dels, ins, _ = _edit_distance_ops(ref_toks, hyp_toks)
+            pos_subs += subs
+            pos_dels += dels
+            pos_ins += ins
+            pos_ref_toks += len(ref_toks)
+
+            if not hyp_toks:
+                num_false_reject += 1
+            else:
+                ne_subs += subs
+                ne_dels += dels
+                ne_ins += ins
+                ne_ref_toks += len(ref_toks)
+
+        u = self._unit
+        pos_err = pos_subs + pos_dels + pos_ins
+        ts_err_rate = pos_err / max(pos_ref_toks, 1) if num_pos > 0 else 0.0
+        ne_err = ne_subs + ne_dels + ne_ins
+        ne_err_rate = ne_err / max(ne_ref_toks, 1) if ne_ref_toks > 0 else 0.0
+        overall_err_rate = (pos_err + neg_ins) / max(pos_ref_toks, 1) if pos_ref_toks > 0 else float(neg_ins)
+
+        frr = num_false_reject / num_pos if num_pos > 0 else 0.0
+        rr = num_correct_reject / num_neg if num_neg > 0 else 0.0
+        far = 1.0 - rr if num_neg > 0 else 0.0
+
+        return {
+            f"ts_{u}": ts_err_rate,
+            f"ts_{u}_percent": 100.0 * ts_err_rate,
+            f"non_empty_{u}": ne_err_rate,
+            f"non_empty_{u}_percent": 100.0 * ne_err_rate,
+            f"overall_{u}": overall_err_rate,
+            f"overall_{u}_percent": 100.0 * overall_err_rate,
+            "frr": frr,
+            "frr_percent": 100.0 * frr,
+            "rr": rr,
+            "rr_percent": 100.0 * rr,
+            "far": far,
+            "far_percent": 100.0 * far,
+            "num_positive": float(num_pos),
+            "num_negative": float(num_neg),
+        }
+
+    def score_sample(self, prediction: str, reference: str) -> float:
+        ref_toks = self._tokenize(reference)
+        hyp_toks = self._tokenize(prediction)
+        if not ref_toks:
+            return 0.0 if not hyp_toks else float(len(hyp_toks))
+        _, _, _, edits = _edit_distance_ops(ref_toks, hyp_toks)
+        return edits / len(ref_toks)
+
+
+@METRIC_REGISTRY.register("ts_wer", aliases=["ts-wer"])
+class TargetSpeakerWERMetric(_BaseTargetSpeakerASRMetric):
+    """Target-Speaker Word Error Rate + FRR + RR + Non-empty WER (English TS-ASR)."""
+
+    primary_key = "ts_wer"
+    _unit = "wer"
+
+
+@METRIC_REGISTRY.register("ts_cer", aliases=["ts-cer"])
+class TargetSpeakerCERMetric(_BaseTargetSpeakerASRMetric):
+    """Target-Speaker Character Error Rate + FRR + RR + Non-empty CER (Chinese/CJK TS-ASR)."""
+
+    primary_key = "ts_cer"
+    _unit = "cer"

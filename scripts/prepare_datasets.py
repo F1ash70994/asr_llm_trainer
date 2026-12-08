@@ -1,0 +1,921 @@
+#!/usr/bin/env python3
+r"""Reproducible Open-Source ASR Dataset Registry, Downloader, Manifest Builder & Verifier.
+
+Designed so you only need to back up this single script (committed in git) rather than
+hundreds of GB of raw open-source audio. On a fresh server, run:
+
+    # 1. Inspect all registered datasets and current status on disk
+    python scripts/prepare_datasets.py list
+    python scripts/prepare_datasets.py verify --data_root /lizhou/data
+
+    # 2. Download + extract + build manifests + verify selected (or all) datasets
+    python scripts/prepare_datasets.py all --data_root /lizhou/data \
+      --datasets aishell1_full magicdata magicdata_ramc aishell4 librispeech voxpopuli fleurs
+
+    # 3. Run individual stages (supports resume via aria2c -c / wget -c / HF snapshot_download)
+    python scripts/prepare_datasets.py download --data_root /lizhou/data --datasets magicdata aishell4 --mirror elda
+    python scripts/prepare_datasets.py extract  --data_root /lizhou/data --datasets magicdata aishell4
+    python scripts/prepare_datasets.py manifest --data_root /lizhou/data --datasets magicdata aishell4
+    python scripts/prepare_datasets.py verify   --data_root /lizhou/data
+
+    # Optional: use HuggingFace mirror in mainland China
+    HF_ENDPOINT=https://hf-mirror.com python scripts/prepare_datasets.py download \
+      --data_root /lizhou/data --datasets librispeech voxpopuli fleurs aishell1_hf
+
+Note:
+  - Non-public / custom folders (e.g. ``WSC-Train``) are marked ``manual`` and must be
+    backed up separately if they are not publicly downloadable.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import random
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+
+def _configure_hf_fast_download() -> None:
+    """Enable Rust-based ``hf_transfer`` fast download when installed (safe fallback if missing)."""
+    try:
+        import hf_transfer  # noqa: F401
+
+        os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "1")
+    except ImportError:
+        # Avoid huggingface_hub crashing if user exported HF_HUB_ENABLE_HF_TRANSFER=1 without installing it
+        if os.environ.get("HF_HUB_ENABLE_HF_TRANSFER") == "1":
+            print(
+                "[WARN] HF_HUB_ENABLE_HF_TRANSFER=1 is set but `hf_transfer` is not installed; "
+                "falling back to standard HTTP download. Install via: pip install -U hf_transfer"
+            )
+            os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "0"
+
+
+_configure_hf_fast_download()
+
+
+# ==============================================================================
+# Dataset Registry
+# ==============================================================================
+
+
+@dataclass(frozen=True)
+class OpenSLRFile:
+    filename: str
+    rel_url: str  # e.g. "resources/33/data_aishell.tgz"
+    approx_gb: float
+    expected_bytes: Optional[int] = None
+
+
+@dataclass(frozen=True)
+class DatasetSpec:
+    key: str
+    dir_name: str
+    source_type: str  # "openslr" | "hf_snapshot" | "hf_fleurs" | "manual"
+    description: str
+    approx_size: str
+    openslr_files: Tuple[OpenSLRFile, ...] = ()
+    hf_repo_id: Optional[str] = None
+    hf_allow_patterns: Tuple[str, ...] = ()
+    # Verification expectations: split_name -> (min_samples, min_hours)
+    expected_manifests: Dict[str, Tuple[int, float]] = field(default_factory=dict)
+    expected_parquet_min_files: int = 0
+
+
+OPENSLR_MIRRORS: Dict[str, str] = {
+    "elda": "https://openslr.elda.org",
+    "openslr": "https://www.openslr.org",
+    "us": "https://us.openslr.org",
+}
+
+
+DATASET_REGISTRY: Dict[str, DatasetSpec] = {
+    "aishell1_full": DatasetSpec(
+        key="aishell1_full",
+        dir_name="AISHELL-1_full",
+        source_type="openslr",
+        description="AISHELL-1 Full Mandarin ASR (OpenSLR SLR33: 150h train / 18h dev / 10h test)",
+        approx_size="~15 GB archive / ~30 GB extracted",
+        openslr_files=(
+            OpenSLRFile("data_aishell.tgz", "resources/33/data_aishell.tgz", approx_gb=15.0),
+        ),
+        expected_manifests={
+            "train": (118000, 145.0),
+            "dev": (14000, 17.0),
+            "test": (7000, 9.5),
+        },
+    ),
+    "aishell1_hf": DatasetSpec(
+        key="aishell1_hf",
+        dir_name="AISHELL-1",
+        source_type="hf_snapshot",
+        description="AISHELL-1 HuggingFace Parquet test split (used by configs/eval/zh_aishell.yaml)",
+        approx_size="~1.5 GB",
+        hf_repo_id="carlot/AISHELL-1",
+        hf_allow_patterns=("*.parquet", "*.json", "README.md"),
+        expected_parquet_min_files=1,
+    ),
+    "magicdata": DatasetSpec(
+        key="magicdata",
+        dir_name="MagicData",
+        source_type="openslr",
+        description="MagicData Mandarin Read Speech (OpenSLR SLR68: 755h, 1,080 speakers)",
+        approx_size="~53 GB archives / ~115 GB extracted",
+        openslr_files=(
+            OpenSLRFile(
+                "train_set.tar.gz",
+                "resources/68/train_set.tar.gz",
+                approx_gb=49.0,
+                expected_bytes=52627842921,
+            ),
+            OpenSLRFile(
+                "dev_set.tar.gz",
+                "resources/68/dev_set.tar.gz",
+                approx_gb=1.0,
+                expected_bytes=1035537823,
+            ),
+            OpenSLRFile("test_set.tar.gz", "resources/68/test_set.tar.gz", approx_gb=2.2),
+            OpenSLRFile("metadata.tar.gz", "resources/68/metadata.tar.gz", approx_gb=0.004),
+        ),
+        expected_manifests={
+            "train": (550000, 680.0),
+            "dev": (10000, 13.0),
+            "test": (20000, 22.0),
+        },
+    ),
+    "magicdata_ramc": DatasetSpec(
+        key="magicdata_ramc",
+        dir_name="MagicData-RAMC",
+        source_type="openslr",
+        description="MagicData-RAMC Mandarin Spontaneous Conversation (OpenSLR SLR123: 180h, timestamped)",
+        approx_size="~15 GB archive / ~20 GB extracted",
+        openslr_files=(
+            OpenSLRFile("MagicData-RAMC.tar.gz", "resources/123/MagicData-RAMC.tar.gz", approx_gb=15.0),
+        ),
+        expected_manifests={
+            "train": (100000, 120.0),
+            "dev": (10000, 10.0),
+            "test": (10000, 10.0),
+        },
+    ),
+    "aishell4": DatasetSpec(
+        key="aishell4",
+        dir_name="AISHELL-4",
+        source_type="openslr",
+        description="AISHELL-4 Multi-Channel Mandarin Meeting (OpenSLR SLR111: 120h, 8-ch FLAC, TextGrid)",
+        approx_size="~51 GB archives / ~55 GB extracted",
+        openslr_files=(
+            OpenSLRFile("test.tar.gz", "resources/111/test.tar.gz", approx_gb=5.2),
+            OpenSLRFile("train_L.tar.gz", "resources/111/train_L.tar.gz", approx_gb=7.0),
+            OpenSLRFile("train_S.tar.gz", "resources/111/train_S.tar.gz", approx_gb=14.0),
+            OpenSLRFile("train_M.tar.gz", "resources/111/train_M.tar.gz", approx_gb=25.0),
+        ),
+        expected_manifests={
+            "train": (40000, 70.0),
+            "test": (5000, 10.0),
+        },
+    ),
+    "librispeech": DatasetSpec(
+        key="librispeech",
+        dir_name="librispeech_asr",
+        source_type="hf_snapshot",
+        description="LibriSpeech ASR English (HuggingFace openslr/librispeech_asr: clean/other test)",
+        approx_size="~1 GB (test only) / ~60 GB (full)",
+        hf_repo_id="openslr/librispeech_asr",
+        hf_allow_patterns=("clean/test-*.parquet", "other/test-*.parquet", "*.json", "README.md"),
+        expected_parquet_min_files=1,
+    ),
+    "voxpopuli": DatasetSpec(
+        key="voxpopuli",
+        dir_name="voxpopuli",
+        source_type="hf_snapshot",
+        description="VoxPopuli English PnC ASR (HuggingFace facebook/voxpopuli: en train/val/test, ~507h)",
+        approx_size="~45 GB",
+        hf_repo_id="facebook/voxpopuli",
+        hf_allow_patterns=("data/en/*", "en/*", "*.json", "README.md"),
+        expected_parquet_min_files=10,
+    ),
+    "fleurs": DatasetSpec(
+        key="fleurs",
+        dir_name="fleurs",
+        source_type="hf_fleurs",
+        description="Google FLEURS en_us PnC Short Utterances (train + dev, ~8h)",
+        approx_size="~2 GB",
+        hf_repo_id="google/fleurs",
+        expected_manifests={
+            "en_us_train": (2000, 5.0),
+            "en_us_dev": (300, 0.5),
+        },
+    ),
+    "wsc_train": DatasetSpec(
+        key="wsc_train",
+        dir_name="WSC-Train",
+        source_type="hf_snapshot",
+        description="WenetSpeech-Chuan Sichuanese Dialect Corpus (HuggingFace ASLP-lab/WSC-Train, Apache 2.0)",
+        approx_size="~varies by shards",
+        hf_repo_id="ASLP-lab/WSC-Train",
+    ),
+}
+
+
+# ==============================================================================
+# Helpers: Download & Extract
+# ==============================================================================
+
+
+def _run_cmd(cmd: Sequence[str], *, cwd: Optional[Path] = None) -> None:
+    print(f"[CMD] {' '.join(cmd)}")
+    subprocess.run(list(cmd), cwd=str(cwd) if cwd else None, check=True)
+
+
+def _download_url(url: str, dest_dir: Path, filename: str, connections: int = 16) -> Path:
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    target = dest_dir / filename
+    if shutil.which("aria2c"):
+        _run_cmd(
+            [
+                "aria2c",
+                "-c",
+                "-x",
+                str(connections),
+                "-s",
+                str(connections),
+                "-k",
+                "10M",
+                "--file-allocation=none",
+                "-d",
+                str(dest_dir),
+                "-o",
+                filename,
+                url,
+            ]
+        )
+    elif shutil.which("wget"):
+        _run_cmd(["wget", "-c", "-O", str(target), url])
+    else:
+        raise RuntimeError("Neither `aria2c` nor `wget` found in PATH.")
+    return target
+
+
+def download_dataset(spec: DatasetSpec, data_root: Path, *, mirror: str = "elda", connections: int = 16) -> None:
+    ds_dir = data_root / spec.dir_name
+    ds_dir.mkdir(parents=True, exist_ok=True)
+
+    if spec.source_type == "manual":
+        print(f"[SKIP] {spec.key} ({ds_dir}): marked manual/private. Back up separately.")
+        return
+
+    if spec.source_type == "openslr":
+        base_url = OPENSLR_MIRRORS.get(mirror, OPENSLR_MIRRORS["elda"]).rstrip("/")
+        for fspec in spec.openslr_files:
+            url = f"{base_url}/{fspec.rel_url.lstrip('/')}"
+            target = ds_dir / fspec.filename
+            if (
+                target.is_file()
+                and not (ds_dir / f"{fspec.filename}.aria2").exists()
+                and fspec.expected_bytes is not None
+                and target.stat().st_size == fspec.expected_bytes
+            ):
+                print(f"[OK] Already complete: {target} ({fspec.expected_bytes} bytes)")
+                continue
+            print(f"[DOWNLOAD] {spec.key}: {fspec.filename} (~{fspec.approx_gb} GB) from {base_url}")
+            _download_url(url, ds_dir, fspec.filename, connections=connections)
+        return
+
+    if spec.source_type == "hf_snapshot":
+        from huggingface_hub import snapshot_download
+
+        assert spec.hf_repo_id is not None
+        hf_fast = os.environ.get("HF_HUB_ENABLE_HF_TRANSFER", "0") == "1"
+        print(
+            f"[DOWNLOAD] HF snapshot {spec.hf_repo_id} -> {ds_dir} "
+            f"(hf_transfer={'ON' if hf_fast else 'OFF'}, max_workers={connections})"
+        )
+        snapshot_download(
+            repo_id=spec.hf_repo_id,
+            repo_type="dataset",
+            local_dir=str(ds_dir),
+            allow_patterns=list(spec.hf_allow_patterns) if spec.hf_allow_patterns else None,
+            max_workers=connections,
+        )
+        return
+
+    if spec.source_type == "hf_fleurs":
+        # FLEURS en_us is downloaded & exported directly via datasets -> wav + manifests
+        _build_fleurs_from_hf(ds_dir)
+        return
+
+    raise ValueError(f"Unsupported source_type: {spec.source_type}")
+
+
+def _extract_tar_archive(archive: Path, dest_dir: Path) -> None:
+    """Extract a .tar / .tar.gz / .tgz archive, using pigz for multi-core decompression if available."""
+    is_gz = archive.name.endswith((".gz", ".tgz"))
+    if is_gz and shutil.which("pigz"):
+        _run_cmd(["tar", "-I", "pigz", "-xf", str(archive), "-C", str(dest_dir)])
+    else:
+        flag = "-xzf" if is_gz else "-xf"
+        _run_cmd(["tar", flag, str(archive), "-C", str(dest_dir)])
+
+
+def _unpack_nested_tar(args: Tuple[str, str, bool]) -> None:
+    tar_path_s, out_dir_s, clean = args
+    tar_path = Path(tar_path_s)
+    with tarfile.open(tar_path, "r:gz") as tf:
+        tf.extractall(path=out_dir_s)
+    if clean:
+        tar_path.unlink()
+
+
+def extract_dataset(spec: DatasetSpec, data_root: Path, *, clean_archives: bool = False, workers: int = 16) -> None:
+    ds_dir = data_root / spec.dir_name
+    if spec.key == "wsc_train":
+        archives = sorted(list(ds_dir.rglob("*.tar.gz")) + list(ds_dir.rglob("*.tgz")) + list(ds_dir.rglob("*.tar")))
+        if not archives:
+            print(f"[SKIP] {spec.key}: no tar archives found under {ds_dir}.")
+            return
+        for archive in archives:
+            print(f"[EXTRACT] {archive} -> {archive.parent}")
+            _extract_tar_archive(archive, archive.parent)
+            if clean_archives:
+                archive.unlink()
+                print(f"[CLEAN] Removed {archive}")
+        return
+
+    if spec.source_type != "openslr":
+        print(f"[SKIP] {spec.key}: no archive extraction needed (source_type={spec.source_type}).")
+        return
+
+    for fspec in spec.openslr_files:
+        archive = ds_dir / fspec.filename
+        if not archive.is_file():
+            print(f"[WARN] Archive not found, skipping: {archive}")
+            continue
+        if (ds_dir / f"{fspec.filename}.aria2").exists():
+            raise RuntimeError(f"Incomplete download detected (.aria2 exists): {archive}")
+        print(f"[EXTRACT] {archive} -> {ds_dir}")
+        _extract_tar_archive(archive, ds_dir)
+        if clean_archives:
+            archive.unlink()
+            print(f"[CLEAN] Removed {archive}")
+
+    # AISHELL-1_full has ~400 nested per-speaker tar.gz archives inside data_aishell/wav/
+    if spec.key == "aishell1_full":
+        wav_dir = ds_dir / "data_aishell" / "wav"
+        nested = sorted(wav_dir.glob("*.tar.gz")) if wav_dir.is_dir() else []
+        if nested:
+            print(f"[EXTRACT] Unpacking {len(nested)} nested AISHELL-1 speaker archives ({workers} workers)...")
+            tasks = [(str(p), str(wav_dir), clean_archives) for p in nested]
+            with ProcessPoolExecutor(max_workers=workers) as ex:
+                list(ex.map(_unpack_nested_tar, tasks))
+
+
+# ==============================================================================
+# Manifest Builders
+# ==============================================================================
+
+
+def _sf_duration_worker(item: Tuple[str, str, str, str]) -> Optional[str]:
+    import soundfile as sf
+
+    uid, wp, txt, spk = item
+    try:
+        dur = round(float(sf.info(wp).duration), 3)
+        if dur < 0.3 or dur > 35.0:
+            return None
+        return json.dumps(
+            {"id": uid, "audio_path": wp, "text": txt, "duration": dur, "speaker_id": spk},
+            ensure_ascii=False,
+        )
+    except Exception:
+        return None
+
+
+def _build_aishell1_full_manifests(ds_dir: Path, workers: int = 16) -> None:
+    transcript_path = ds_dir / "data_aishell" / "transcript" / "aishell_transcript_v0.8.txt"
+    wav_root = ds_dir / "data_aishell" / "wav"
+    if not transcript_path.is_file():
+        raise FileNotFoundError(f"Missing AISHELL-1 transcript: {transcript_path}")
+
+    text_map: Dict[str, str] = {}
+    with transcript_path.open(encoding="utf-8") as f:
+        for line in f:
+            parts = line.strip().split()
+            if len(parts) >= 2:
+                # Join without spaces so Chinese text is continuous
+                text_map[parts[0]] = "".join(parts[1:])
+
+    out_dir = ds_dir / "manifests"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for split in ("train", "dev", "test"):
+        split_dir = wav_root / split
+        if not split_dir.is_dir():
+            print(f"[WARN] AISHELL-1_full split dir missing: {split_dir}")
+            continue
+        rows = []
+        for wp in sorted(split_dir.rglob("*.wav")):
+            uid = wp.stem
+            txt = text_map.get(uid)
+            if txt:
+                rows.append((uid, str(wp), txt, wp.parent.name))
+        out_path = out_dir / f"{split}.jsonl"
+        cnt = 0
+        with ProcessPoolExecutor(max_workers=workers) as ex, out_path.open("w", encoding="utf-8") as fout:
+            for line in ex.map(_sf_duration_worker, rows, chunksize=500):
+                if line:
+                    fout.write(line + "\n")
+                    cnt += 1
+        print(f"[MANIFEST] AISHELL-1_full {split:5s}: {cnt:7d} samples -> {out_path}")
+
+
+def _build_magicdata_manifests(ds_dir: Path, workers: int = 16) -> None:
+    out_dir = ds_dir / "manifests"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    tag_re = re.compile(r"\[[A-Za-z0-9_]+\]")
+
+    for split in ("train", "dev", "test"):
+        split_dir = ds_dir / split
+        trans = split_dir / "TRANS.txt"
+        if not trans.is_file():
+            print(f"[WARN] MagicData {split}/TRANS.txt not found, skipping.")
+            continue
+        wav_map = {p.name: str(p) for p in split_dir.rglob("*.wav")}
+        rows = []
+        with trans.open(encoding="utf-8") as fin:
+            fin.readline()  # header: UtteranceID SpeakerID Transcription
+            for line in fin:
+                parts = line.rstrip("\n").split("\t")
+                if len(parts) < 3:
+                    continue
+                utt, spk, txt = parts[0].strip(), parts[1].strip(), tag_re.sub("", parts[2]).strip()
+                if not txt:
+                    continue
+                wp = wav_map.get(utt)
+                if wp:
+                    rows.append((Path(utt).stem, wp, txt, spk))
+        out_path = out_dir / f"{split}.jsonl"
+        cnt = 0
+        with ProcessPoolExecutor(max_workers=workers) as ex, out_path.open("w", encoding="utf-8") as fout:
+            for line in ex.map(_sf_duration_worker, rows, chunksize=500):
+                if line:
+                    fout.write(line + "\n")
+                    cnt += 1
+        print(f"[MANIFEST] MagicData {split:5s}: {cnt:7d} samples -> {out_path}")
+
+
+def _build_magicdata_ramc_manifests(ds_dir: Path) -> None:
+    out_dir = ds_dir / "manifests"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    wav_map = {p.stem: p for p in ds_dir.rglob("*.wav")}
+    time_re = re.compile(r"^\[([0-9.]+),([0-9.]+)\]$")
+    tag_re = re.compile(r"\[[^\]]+\]")
+
+    splits: Dict[str, List[Dict[str, Any]]] = {"train": [], "dev": [], "test": []}
+    for txt_path in sorted(ds_dir.rglob("*.txt")):
+        wp = wav_map.get(txt_path.stem)
+        if wp is None:
+            continue
+        low = str(wp).lower()
+        sp = "dev" if "/dev/" in low else ("test" if "/test/" in low else "train")
+        with txt_path.open(encoding="utf-8", errors="ignore") as f:
+            for i, line in enumerate(f):
+                parts = line.rstrip("\n").split("\t")
+                if len(parts) < 4:
+                    continue
+                m = time_re.match(parts[0].strip())
+                if not m:
+                    continue
+                start, end = float(m.group(1)), float(m.group(2))
+                spk = parts[1].strip()
+                txt = tag_re.sub("", parts[3]).strip()
+                dur = round(end - start, 3)
+                if not txt or dur < 0.3 or dur > 35.0:
+                    continue
+                splits[sp].append(
+                    {
+                        "id": f"{txt_path.stem}_{i:05d}",
+                        "audio_path": str(wp),
+                        "start": round(start, 3),
+                        "end": round(end, 3),
+                        "duration": dur,
+                        "speaker_id": spk,
+                        "session_id": txt_path.stem,
+                        "text": txt,
+                    }
+                )
+
+    for sp, recs in splits.items():
+        if not recs:
+            continue
+        out_path = out_dir / f"{sp}.jsonl"
+        with out_path.open("w", encoding="utf-8") as fout:
+            for r in recs:
+                fout.write(json.dumps(r, ensure_ascii=False) + "\n")
+        hrs = sum(r["duration"] for r in recs) / 3600.0
+        print(f"[MANIFEST] MagicData-RAMC {sp:5s}: {len(recs):7d} segs ({hrs:.2f}h) -> {out_path}")
+
+
+def _parse_textgrid(tg_path: Path) -> List[Tuple[float, float, str, str]]:
+    text = tg_path.read_text(encoding="utf-8", errors="ignore")
+    tag_re = re.compile(r"<[^>]+>")
+    tiers = re.split(r"item\s*\[\d+\]:", text)[1:]
+    segs: List[Tuple[float, float, str, str]] = []
+    for tier in tiers:
+        nm = re.search(r'name\s*=\s*"([^"]+)"', tier)
+        spk = nm.group(1).strip() if nm else "unknown"
+        for m in re.finditer(
+            r'xmin\s*=\s*([0-9.]+)\s+xmax\s*=\s*([0-9.]+)\s+text\s*=\s*"([^"]*)"',
+            tier,
+        ):
+            s, e = float(m.group(1)), float(m.group(2))
+            t = tag_re.sub("", m.group(3)).strip()
+            if t and e > s:
+                segs.append((s, e, spk, t))
+    segs.sort(key=lambda x: x[0])
+    return segs
+
+
+def _build_aishell4_manifests(ds_dir: Path) -> None:
+    out_dir = ds_dir / "manifests"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    flac_map = {p.stem: p for p in ds_dir.rglob("*.flac")}
+    splits: Dict[str, List[Dict[str, Any]]] = {"train": [], "test": []}
+
+    for tg in sorted(ds_dir.rglob("*.TextGrid")):
+        fp = flac_map.get(tg.stem)
+        if fp is None:
+            continue
+        low = str(fp)
+        sp = "test" if "/test/" in low else "train"
+        room = "L" if "train_L" in low else ("M" if "train_M" in low else ("S" if "train_S" in low else "test"))
+        for i, (s, e, spk, txt) in enumerate(_parse_textgrid(tg)):
+            dur = round(e - s, 3)
+            if dur < 0.3 or dur > 35.0:
+                continue
+            splits[sp].append(
+                {
+                    "id": f"{tg.stem}_{i:05d}",
+                    "audio_path": str(fp),
+                    "start": round(s, 3),
+                    "end": round(e, 3),
+                    "channel": 0,
+                    "duration": dur,
+                    "speaker_id": spk,
+                    "room": room,
+                    "session_id": tg.stem,
+                    "text": txt,
+                }
+            )
+
+    for sp, recs in splits.items():
+        if not recs:
+            continue
+        out_path = out_dir / f"{sp}.jsonl"
+        with out_path.open("w", encoding="utf-8") as fout:
+            for r in recs:
+                fout.write(json.dumps(r, ensure_ascii=False) + "\n")
+        hrs = sum(r["duration"] for r in recs) / 3600.0
+        print(f"[MANIFEST] AISHELL-4 {sp:5s}: {len(recs):7d} segs ({hrs:.2f}h) -> {out_path}")
+
+
+def _build_fleurs_from_hf(ds_dir: Path) -> None:
+    import datasets
+    import soundfile as sf
+
+    out_dir = ds_dir / "manifests"
+    wav_root = ds_dir / "wavs" / "en_us"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    wav_root.mkdir(parents=True, exist_ok=True)
+
+    for hf_split, out_name in (("train", "en_us_train"), ("validation", "en_us_dev")):
+        ds = datasets.load_dataset("google/fleurs", "en_us", split=hf_split, trust_remote_code=True)
+        out_path = out_dir / f"{out_name}.jsonl"
+        cnt = 0
+        with out_path.open("w", encoding="utf-8") as fout:
+            for idx, row in enumerate(ds):
+                audio = row["audio"]
+                arr, sr = audio["array"], int(audio["sampling_rate"])
+                uid = str(row.get("id", f"{out_name}_{idx}"))
+                wp = wav_root / f"{out_name}_{uid}_{idx}.wav"
+                if not wp.is_file():
+                    sf.write(str(wp), arr, sr, subtype="PCM_16")
+                dur = round(len(arr) / float(sr), 3)
+                txt = str(row.get("raw_transcription") or row.get("transcription") or "").strip()
+                if not txt:
+                    continue
+                rec = {
+                    "id": uid,
+                    "audio_path": str(wp),
+                    "text": txt,
+                    "duration": dur,
+                    "language": "en_us",
+                    "gender": str(row.get("gender", "")),
+                }
+                fout.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                cnt += 1
+        print(f"[MANIFEST] FLEURS {out_name}: {cnt} samples -> {out_path}")
+
+
+def _build_wsc_train_manifests(ds_dir: Path) -> None:
+    """Normalize ASLP-lab/WSC-Train raw JSONL into framework-standard manifests/train.jsonl."""
+    out_dir = ds_dir / "manifests"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    raw_jsonls = [p for p in sorted(ds_dir.rglob("*.jsonl")) if p.parent != out_dir]
+    if not raw_jsonls:
+        print(f"[SKIP] WSC-Train: no raw .jsonl found under {ds_dir} (may already be Parquet or manifests/).")
+        return
+
+    # Build quick candidate base dirs for resolving relative wav paths (e.g. wsc_wavs/<prefix>/<utt>.wav)
+    base_dirs = [ds_dir] + [d for d in sorted(ds_dir.iterdir()) if d.is_dir() and d.name != "manifests"]
+
+    def _resolve_wav(raw_p: str, jsonl_parent: Path) -> Optional[str]:
+        p = Path(raw_p)
+        if p.is_file():
+            return str(p)
+        prefix = p.name.split("_", 1)[0] if "_" in p.name else ""
+        for base in [jsonl_parent] + base_dirs:
+            cand = base / p
+            if cand.is_file():
+                return str(cand)
+            if prefix:
+                cand2 = base / prefix / p.name
+                if cand2.is_file():
+                    return str(cand2)
+        return None
+
+    out_path = out_dir / "train.jsonl"
+    cnt, missing = 0, 0
+    with out_path.open("w", encoding="utf-8") as fout:
+        for jp in raw_jsonls:
+            with jp.open(encoding="utf-8", errors="ignore") as fin:
+                for idx, line in enumerate(fin):
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except Exception:
+                        continue
+                    raw_audio = (
+                        obj.get("audio_path")
+                        or obj.get("audio_filepath")
+                        or obj.get("wav")
+                        or obj.get("path")
+                        or obj.get("audio")
+                    )
+                    if not raw_audio:
+                        continue
+                    resolved = _resolve_wav(str(raw_audio), jp.parent)
+                    if resolved is None:
+                        missing += 1
+                        continue
+                    txt = str(obj.get("text") or obj.get("target") or obj.get("transcription") or "").strip()
+                    if not txt:
+                        continue
+                    rec = dict(obj)
+                    rec["id"] = str(obj.get("id") or obj.get("key") or f"wsc_{jp.stem}_{idx}")
+                    rec["audio_path"] = resolved
+                    rec["text"] = txt
+                    if "duration" in obj and obj["duration"] is not None:
+                        rec["duration"] = round(float(obj["duration"]), 3)
+                    fout.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                    cnt += 1
+    print(f"[MANIFEST] WSC-Train train: {cnt:7d} samples (unresolved={missing}) -> {out_path}")
+
+
+def build_manifests(spec: DatasetSpec, data_root: Path, *, workers: int = 16) -> None:
+    ds_dir = data_root / spec.dir_name
+    if spec.key == "aishell1_full":
+        _build_aishell1_full_manifests(ds_dir, workers=workers)
+    elif spec.key == "magicdata":
+        _build_magicdata_manifests(ds_dir, workers=workers)
+    elif spec.key == "magicdata_ramc":
+        _build_magicdata_ramc_manifests(ds_dir)
+    elif spec.key == "aishell4":
+        _build_aishell4_manifests(ds_dir)
+    elif spec.key == "fleurs":
+        _build_fleurs_from_hf(ds_dir)
+    elif spec.key == "wsc_train":
+        _build_wsc_train_manifests(ds_dir)
+    else:
+        print(f"[SKIP] {spec.key}: no JSONL manifest build required (source_type={spec.source_type}).")
+
+
+# ==============================================================================
+# Verification
+# ==============================================================================
+
+
+def verify_dataset(
+    spec: DatasetSpec,
+    data_root: Path,
+    *,
+    spot_check: int = 50,
+    seed: int = 42,
+) -> Tuple[str, List[str]]:
+    """Verify dataset completeness: no .aria2 leftovers, expected manifests/parquets, and spot-checked audio paths."""
+    ds_dir = data_root / spec.dir_name
+    notes: List[str] = []
+
+    if not ds_dir.is_dir():
+        return "MISSING", [f"Directory does not exist: {ds_dir}"]
+
+    # 1. Check for unfinished aria2 downloads
+    aria_leftovers = list(ds_dir.glob("*.aria2"))
+    if aria_leftovers:
+        notes.append(f"Incomplete downloads (.aria2): {[p.name for p in aria_leftovers]}")
+
+    # 2. Check HF parquet datasets
+    if spec.expected_parquet_min_files > 0:
+        parquets = list(ds_dir.rglob("*.parquet"))
+        arrows = list(ds_dir.rglob("*.arrow"))
+        n_data = len(parquets) + len(arrows)
+        notes.append(f"parquet/arrow files={n_data}")
+        if n_data < spec.expected_parquet_min_files:
+            return "WARN", notes + [f"Expected >= {spec.expected_parquet_min_files} parquet/arrow files"]
+        return ("WARN" if aria_leftovers else "PASS"), notes
+
+    # 3. Check JSONL manifests
+    if spec.expected_manifests:
+        rng = random.Random(seed)
+        all_ok = True
+        manifests_dir = ds_dir / "manifests"
+        for sp, (min_n, min_h) in spec.expected_manifests.items():
+            mp = manifests_dir / f"{sp}.jsonl"
+            if not mp.is_file():
+                all_ok = False
+                notes.append(f"{sp}.jsonl: MISSING")
+                continue
+            n = 0
+            total_sec = 0.0
+            sample_paths: List[str] = []
+            with mp.open(encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    obj = json.loads(line)
+                    n += 1
+                    total_sec += float(obj.get("duration", 0.0) or 0.0)
+                    ap = obj.get("audio_path") or obj.get("audio_filepath")
+                    if ap:
+                        if len(sample_paths) < spot_check:
+                            sample_paths.append(str(ap))
+                        else:
+                            j = rng.randint(0, n - 1)
+                            if j < spot_check:
+                                sample_paths[j] = str(ap)
+            hrs = total_sec / 3600.0
+            missing_files = sum(1 for p in sample_paths if not Path(p).is_file())
+            status_tag = "OK"
+            if n < min_n or hrs < min_h or missing_files > 0:
+                all_ok = False
+                status_tag = "LOW/BAD"
+            notes.append(
+                f"{sp}: {n:,} samples ({hrs:.1f}h) [spot-check missing={missing_files}/{len(sample_paths)}] -> {status_tag}"
+            )
+        if aria_leftovers or not all_ok:
+            return "WARN", notes
+        return "PASS", notes
+
+    # 4. Generic / JSONL-in-root HF repo (e.g. ASLP-lab/WSC-Train)
+    jsonls = list(ds_dir.rglob("*.jsonl"))
+    parquets = list(ds_dir.rglob("*.parquet"))
+    if jsonls or parquets:
+        notes.append(f"jsonl={len(jsonls)}, parquet={len(parquets)}")
+        return ("WARN" if aria_leftovers else "PASS"), notes
+    n_files = sum(1 for _ in ds_dir.iterdir())
+    notes.append(f"dir present ({n_files} top-level entries)")
+    return ("WARN" if n_files == 0 or aria_leftovers else "PASS"), notes
+
+
+# ==============================================================================
+# CLI
+# ==============================================================================
+
+
+def _resolve_selected(names: Optional[List[str]]) -> List[DatasetSpec]:
+    if not names or "all" in names:
+        return list(DATASET_REGISTRY.values())
+    out: List[DatasetSpec] = []
+    for name in names:
+        key = name.strip().lower()
+        if key not in DATASET_REGISTRY:
+            raise ValueError(
+                f"Unknown dataset '{name}'. Available: {', '.join(DATASET_REGISTRY.keys())}"
+            )
+        out.append(DATASET_REGISTRY[key])
+    return out
+
+
+def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Download, extract, build manifests, and verify open-source ASR datasets."
+    )
+    parser.add_argument(
+        "action",
+        choices=["list", "download", "extract", "manifest", "verify", "all"],
+        help="Pipeline stage to run.",
+    )
+    parser.add_argument(
+        "--data_root",
+        type=Path,
+        default=Path("/lizhou/data"),
+        help="Root directory holding all datasets (default: /lizhou/data).",
+    )
+    parser.add_argument(
+        "--datasets",
+        nargs="+",
+        default=["all"],
+        help=f"Datasets to operate on ('all' or subset of: {', '.join(DATASET_REGISTRY.keys())}).",
+    )
+    parser.add_argument(
+        "--mirror",
+        choices=list(OPENSLR_MIRRORS.keys()),
+        default="elda",
+        help="OpenSLR download mirror (default: elda).",
+    )
+    parser.add_argument(
+        "--connections",
+        type=int,
+        default=16,
+        help="aria2c concurrent connections per file (default: 16).",
+    )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=16,
+        help="Parallel worker processes for reading audio durations (default: 16).",
+    )
+    parser.add_argument(
+        "--clean-archives",
+        action="store_true",
+        help="Delete .tar.gz / .tgz archives immediately after successful extraction.",
+    )
+    parser.add_argument(
+        "--spot-check",
+        type=int,
+        default=50,
+        help="Number of random audio paths to stat-check per manifest during verify (default: 50).",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = parse_args(argv)
+    selected = _resolve_selected(args.datasets)
+
+    if args.action == "list":
+        print(f"{'KEY':16s} {'DIR':18s} {'TYPE':12s} {'SIZE':30s} DESCRIPTION")
+        print("-" * 120)
+        for spec in selected:
+            print(
+                f"{spec.key:16s} {spec.dir_name:18s} {spec.source_type:12s} "
+                f"{spec.approx_size:30s} {spec.description}"
+            )
+        return 0
+
+    if args.action in ("download", "all"):
+        for spec in selected:
+            download_dataset(spec, args.data_root, mirror=args.mirror, connections=args.connections)
+
+    if args.action in ("extract", "all"):
+        for spec in selected:
+            extract_dataset(
+                spec,
+                args.data_root,
+                clean_archives=args.clean_archives,
+                workers=args.workers,
+            )
+
+    if args.action in ("manifest", "all"):
+        for spec in selected:
+            build_manifests(spec, args.data_root, workers=args.workers)
+
+    if args.action in ("verify", "all"):
+        print(f"\n=== Dataset Verification Report (root={args.data_root}) ===")
+        has_issues = False
+        for spec in selected:
+            status, notes = verify_dataset(spec, args.data_root, spot_check=args.spot_check)
+            icon = {"PASS": "✅", "WARN": "⚠️", "MISSING": "❌", "MANUAL": "📦"}.get(status, "•")
+            if status in ("WARN", "MISSING"):
+                has_issues = True
+            print(f"{icon} [{status:7s}] {spec.key:15s} ({spec.dir_name})")
+            for note in notes:
+                print(f"      - {note}")
+        return 1 if has_issues else 0
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

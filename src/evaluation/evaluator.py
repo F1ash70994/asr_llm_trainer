@@ -99,19 +99,25 @@ class DistributedEvaluator:
         for batch_idx, batch_samples in enumerate(progress, start=1):
             preds = self.predictor.predict_batch(batch_samples, **self.generation_kwargs)
             for sample, pred in zip(batch_samples, preds):
-                local_records.append(
-                    {
-                        "id": sample.id,
-                        "prediction": pred.text,
-                        "raw_prediction": pred.raw_text,
-                        "reference": sample.target,
-                        "prompt": sample.prompt,
-                        "audio_path": sample.audio_path,
-                        "duration": pred.audio_duration_sec,
-                        "infer_time_sec": pred.infer_time_sec,
-                        "rtf": pred.rtf,
-                    }
-                )
+                safe_meta = {
+                    k: v
+                    for k, v in (sample.metadata or {}).items()
+                    if isinstance(v, (str, int, float, bool)) or v is None
+                }
+                rec_entry: Dict[str, Any] = {
+                    "id": sample.id,
+                    "prediction": pred.text,
+                    "raw_prediction": pred.raw_text,
+                    "reference": sample.target,
+                    "prompt": sample.prompt,
+                    "audio_path": sample.audio_path,
+                    "duration": pred.audio_duration_sec,
+                    "infer_time_sec": pred.infer_time_sec,
+                    "rtf": pred.rtf,
+                }
+                if safe_meta:
+                    rec_entry["metadata"] = safe_meta
+                local_records.append(rec_entry)
             if is_main_process():
                 elapsed = max(time.perf_counter() - wall_start, 1e-6)
                 samples_done = len(local_records)
@@ -169,6 +175,30 @@ class DistributedEvaluator:
                 "effective_system_rtf": effective_rtf,
                 "metrics": metric_scores,
             }
+
+            # Optional per-subgroup metric breakdown (e.g., scenario / snr_db for TS-ASR stress tests)
+            subgroup_key: Optional[str] = None
+            for candidate_key in ("scenario", "subset", "snr_db"):
+                if any(candidate_key in (r.get("metadata") or {}) for r in ordered_records):
+                    subgroup_key = candidate_key
+                    break
+            if subgroup_key is not None:
+                grouped: Dict[str, List[Dict[str, Any]]] = {}
+                for rec in ordered_records:
+                    val = (rec.get("metadata") or {}).get(subgroup_key, "unknown")
+                    grouped.setdefault(str(val), []).append(rec)
+                if len(grouped) > 1:
+                    summary["subgroup_by"] = subgroup_key
+                    summary["subgroup_metrics"] = {
+                        grp_name: {
+                            "num_samples": len(grp_recs),
+                            **self.metric.compute(
+                                [r["prediction"] for r in grp_recs],
+                                [r["reference"] for r in grp_recs],
+                            ),
+                        }
+                        for grp_name, grp_recs in sorted(grouped.items())
+                    }
 
             self._write_outputs(ordered_records, summary)
 

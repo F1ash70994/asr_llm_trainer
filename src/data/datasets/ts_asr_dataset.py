@@ -1,0 +1,277 @@
+"""Target-Speaker ASR (TS-ASR) dataset following Xiaomi-CocktailASR-1 input organization.
+
+Supports:
+    - Offline JSONL manifests containing ``mix_audio`` (or ``audio_path``), optional ``ref_audio``,
+      and ``target`` (or ``text``; empty string ``""`` for negative samples).
+    - Exact Xiaomi-CocktailASR-1 waveform concatenation:
+      ``[reference_speech (1~4s)] + [silence (1.0s)] + [mixed_speech]`` -> single audio sequence
+      compatible with unmodified ``AudioLLM``, ``AudioLLMCollator``, and ``TrainerEngine``.
+    - ``concat_mode="mix_only"`` for apples-to-apples evaluation of standard single-speaker ASR
+      baselines (e.g. Qwen3-ASR, Whisper, Canary) on the exact same TS-ASR manifest.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import random
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+
+import torch
+
+from src.core.registry import DATASET_REGISTRY
+from src.data.datasets.base import AudioRecord, AudioSample, RecordAudioDataset
+from src.data.processor import AudioProcessor
+
+logger = logging.getLogger(__name__)
+
+COCKTAIL_STANDARD_PROMPT = (
+    "Based on the reference speech at the start, only transcribe the target speaker's speech into text."
+)
+COCKTAIL_COT_PROMPT = (
+    "Based on the reference speech at the start, only transcribe the target speaker's speech into text. "
+    "Please think step by step and provide a detailed reasoning process in <think> </think>. "
+    "Please output the final answer in <answer> </answer>."
+)
+
+
+def concat_reference_and_mixture(
+    ref_wav: Optional[torch.Tensor],
+    mix_wav: torch.Tensor,
+    *,
+    sample_rate: int = 16000,
+    silence_sec: float = 1.0,
+    ref_min_sec: float = 1.0,
+    ref_max_sec: Optional[float] = 4.0,
+    is_training: bool = False,
+    rng: Optional[random.Random] = None,
+) -> Tuple[torch.Tensor, float]:
+    """Concatenate ``[ref_wav (cropped to 1~4s)] + [silence_sec zeros] + [mix_wav]``.
+
+    Returns:
+        ``(combined_waveform, ref_used_seconds)``.
+    """
+    if ref_wav is None or ref_wav.numel() == 0:
+        return mix_wav, 0.0
+
+    r = rng if rng is not None else random
+    ref_len = int(ref_wav.numel())
+    max_samples = int(round(ref_max_sec * sample_rate)) if (ref_max_sec and ref_max_sec > 0) else ref_len
+    min_samples = int(round(ref_min_sec * sample_rate)) if ref_min_sec > 0 else 1
+
+    if is_training and ref_len > min_samples:
+        target_hi = min(ref_len, max_samples)
+        target_lo = min(min_samples, target_hi)
+        crop_len = r.randint(target_lo, target_hi)
+        start = r.randint(0, ref_len - crop_len) if ref_len > crop_len else 0
+        ref_seg = ref_wav[start : start + crop_len]
+    else:
+        crop_len = min(ref_len, max_samples)
+        ref_seg = ref_wav[:crop_len]
+
+    sil_samples = max(0, int(round(silence_sec * sample_rate)))
+    if sil_samples > 0:
+        silence = torch.zeros(sil_samples, dtype=mix_wav.dtype)
+        combined = torch.cat([ref_seg, silence, mix_wav], dim=0)
+    else:
+        combined = torch.cat([ref_seg, mix_wav], dim=0)
+
+    return combined.contiguous(), float(ref_seg.numel()) / float(sample_rate)
+
+
+@DATASET_REGISTRY.register("ts_asr", aliases=["cocktail_ts_asr", "ts_asr_offline"])
+class CocktailTSASRDataset(RecordAudioDataset):
+    """Offline JSONL dataset for Target-Speaker ASR evaluation and training.
+
+    Expected JSONL keys (customizable via ``field_map``):
+        - ``id``: utterance ID
+        - ``mix_audio`` (fallback: ``audio_path`` / ``audio_filepath``): target/mixed audio path
+        - ``ref_audio`` (optional): enrollment/reference speaker audio path
+        - ``target`` (fallback: ``text``): target speaker transcription (``""`` for negative samples)
+        - ``duration`` (optional): duration in seconds
+        - ``prompt`` (optional): overrides ``default_prompt``
+        - Any extra keys (``snr_db``, ``num_interferers``, ``is_negative``, ``scenario``, ``speaker_id``)
+          are preserved in ``sample.metadata`` for subgroup evaluation and external baseline wrappers.
+    """
+
+    def __init__(
+        self,
+        *,
+        processor: AudioProcessor,
+        manifest_path: Union[str, Path],
+        audio_root: Union[str, Path] = "",
+        field_map: Optional[Mapping[str, str]] = None,
+        default_prompt: str = COCKTAIL_STANDARD_PROMPT,
+        default_system_prompt: Optional[str] = None,
+        concat_mode: str = "concat",
+        silence_sec: float = 1.0,
+        ref_min_sec: float = 1.0,
+        ref_max_sec: Optional[float] = 4.0,
+        skip_feature_extraction: bool = False,
+        min_duration: float = 0.0,
+        max_duration: Optional[float] = None,
+        is_training: bool = False,
+    ) -> None:
+        super().__init__(
+            processor=processor,
+            default_prompt=default_prompt,
+            default_system_prompt=default_system_prompt,
+            min_duration=min_duration,
+            max_duration=max_duration,
+            is_training=is_training,
+        )
+        mode = str(concat_mode).lower()
+        if mode not in {"concat", "mix_only"}:
+            raise ValueError(f"Unsupported concat_mode '{concat_mode}'. Use 'concat' or 'mix_only'.")
+        self.concat_mode = mode
+        self.silence_sec = float(silence_sec)
+        self.ref_min_sec = float(ref_min_sec)
+        self.ref_max_sec = float(ref_max_sec) if ref_max_sec is not None else None
+        self.skip_feature_extraction = bool(skip_feature_extraction)
+        self.audio_root = Path(audio_root) if audio_root else None
+        self.field_map = dict(field_map or {})
+
+        records = self._parse_manifest(Path(manifest_path), fallback_prompt=default_prompt)
+        skipped = self._set_records(records)
+        if skipped > 0:
+            logger.info("Filtered %d TS-ASR records outside duration bounds.", skipped)
+        logger.info(
+            "Loaded CocktailTSASRDataset (%s, concat_mode=%s) with %d samples.",
+            manifest_path,
+            self.concat_mode,
+            len(self.records),
+        )
+
+    def _resolve_path(self, raw: Optional[str]) -> Optional[str]:
+        if not raw:
+            return None
+        p = Path(str(raw))
+        if p.is_absolute() or self.audio_root is None:
+            return str(p)
+        return str(self.audio_root / p)
+
+    def _parse_manifest(self, path: Path, *, fallback_prompt: str) -> List[AudioRecord]:
+        if not path.is_file():
+            raise FileNotFoundError(f"TS-ASR manifest not found: {path}")
+
+        id_key = self.field_map.get("id", "id")
+        mix_key = self.field_map.get("mix_audio", "mix_audio")
+        ref_key = self.field_map.get("ref_audio", "ref_audio")
+        dur_key = self.field_map.get("duration", "duration")
+        prompt_key = self.field_map.get("prompt", "prompt")
+        target_key = self.field_map.get("target", "target")
+        sys_key = self.field_map.get("system_prompt", "system_prompt")
+        known = {
+            id_key,
+            mix_key,
+            "audio_path",
+            "audio_filepath",
+            ref_key,
+            dur_key,
+            prompt_key,
+            target_key,
+            "text",
+            sys_key,
+        }
+
+        records: List[AudioRecord] = []
+        with path.open("r", encoding="utf-8") as f:
+            for line_num, line in enumerate(f, start=1):
+                line = line.strip()
+                if not line:
+                    continue
+                item = json.loads(line)
+                raw_mix = item.get(mix_key) or item.get("audio_path") or item.get("audio_filepath")
+                raw_ref = item.get(ref_key)
+                mix_path = self._resolve_path(raw_mix)
+                ref_path = self._resolve_path(raw_ref)
+
+                target_val = item.get(target_key)
+                if target_val is None:
+                    target_val = item.get("text", "")
+
+                meta = {k: v for k, v in item.items() if k not in known}
+                meta["mix_audio_path"] = mix_path
+                meta["ref_audio_path"] = ref_path
+
+                records.append(
+                    AudioRecord(
+                        id=str(item.get(id_key, f"{path.stem}_{line_num}")),
+                        audio=mix_path,
+                        duration=float(item.get(dur_key, 0.0) or 0.0),
+                        prompt=str(item.get(prompt_key) or fallback_prompt),
+                        target=str(target_val),
+                        system_prompt=item.get(sys_key),
+                        audio_path=mix_path,
+                        metadata=meta,
+                    )
+                )
+        return records
+
+    def record_to_sample(self, record: AudioRecord) -> AudioSample:
+        prompt = record.prompt if record.prompt else self.default_prompt
+        sys_prompt = (
+            record.system_prompt
+            if record.system_prompt is not None
+            else self.default_system_prompt
+        )
+        meta = dict(record.metadata or {})
+
+        # External file-based predictors (e.g. Xiaomi-CocktailASR-1 HF wrapper) read paths directly
+        # from sample.metadata, avoiding redundant feature extraction during evaluation.
+        if self.skip_feature_extraction:
+            dummy_feat = torch.zeros(1, dtype=torch.float32)
+            return AudioSample(
+                id=record.id,
+                audio_features=dummy_feat,
+                duration=float(record.duration),
+                prompt=prompt,
+                target=record.target,
+                system_prompt=sys_prompt,
+                audio_path=record.audio_path,
+                include_audio=True,
+                metadata=meta,
+            )
+
+        if record.audio is None:
+            raise ValueError(f"TS-ASR record '{record.id}' is missing mix_audio.")
+
+        mix_wav, mix_dur = self.processor.load_audio(
+            record.audio,
+            sample_rate=record.sample_rate,
+            start_sec=meta.get("start"),
+            end_sec=meta.get("end"),
+            channel=meta.get("channel"),
+        )
+
+        ref_path = meta.get("ref_audio_path")
+        if self.concat_mode == "concat" and ref_path:
+            ref_wav, _ = self.processor.load_audio(ref_path)
+            combined_wav, ref_used_sec = concat_reference_and_mixture(
+                ref_wav,
+                mix_wav,
+                sample_rate=self.processor.sample_rate,
+                silence_sec=self.silence_sec,
+                ref_min_sec=self.ref_min_sec,
+                ref_max_sec=self.ref_max_sec,
+                is_training=self.is_training,
+            )
+            meta["ref_used_sec"] = ref_used_sec
+            duration = float(combined_wav.numel()) / float(self.processor.sample_rate)
+            feats = self.processor.extract_features(combined_wav, is_training=self.is_training)
+        else:
+            duration = float(record.duration) if record.duration > 0.0 else mix_dur
+            feats = self.processor.extract_features(mix_wav, is_training=self.is_training)
+
+        return AudioSample(
+            id=record.id,
+            audio_features=feats,
+            duration=duration,
+            prompt=prompt,
+            target=record.target,
+            system_prompt=sys_prompt,
+            audio_path=record.audio_path,
+            include_audio=True,
+            metadata=meta,
+        )

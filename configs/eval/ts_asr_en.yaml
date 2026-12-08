@@ -1,0 +1,28 @@
+# English Target-Speaker ASR Evaluation Config (Xiaomi-CocktailASR-1 metrics)
+# Usage (External SOTA baseline - Xiaomi-CocktailASR-1):
+#   python scripts/eval.py \
+#     --baseline cocktailasr1 \
+#     --data_cfg configs/eval/ts_asr_en.yaml \
+#     --override data.eval.manifest_path=data/ts_eval_librispeech/all_eval.jsonl \
+#     --output_dir outputs/eval_cocktailasr1_en/
+#
+# Usage (Internal AudioLLM model):
+#   python scripts/eval.py \
+#     --model_cfg configs/model/whisper_qwen3_1.7b.yaml \
+#     --ckpt checkpoints/ts_stage2/best \
+#     --data_cfg configs/eval/ts_asr_en.yaml \
+#     --override data.eval.manifest_path=data/ts_eval_librispeech/all_eval.jsonl \
+#     --output_dir outputs/eval_our_ts_en/
+
+data:
+  eval:
+    name: "ts_asr"
+    manifest_path: "data/ts_eval_librispeech/all_eval.jsonl"
+    concat_mode: "concat"        # "concat" for TS-ASR models; "mix_only" for standard single-speaker ASR baselines
+    silence_sec: 1.0
+    ref_max_sec: 4.0
+    default_prompt: "Based on the reference speech at the start, only transcribe the target speaker's speech into text."
+
+evaluation:
+  metric: "ts_wer"
+  text_normalizer: "whisper_en"
