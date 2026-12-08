@@ -1892,7 +1892,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <div id="tabPanelDataset" class="tab-panel active">
       <div class="run-bar">
         <label for="dsSelect">数据集</label>
-        <select id="dsSelect" style="min-width:220px; flex:1;"></select>
+        <div class="run-filter-wrap">
+          <input id="dsFilterInput" type="text" placeholder="搜索筛选数据集目录（空格分隔多关键词）..." autocomplete="off" />
+          <button id="dsFilterClear" class="run-filter-clear" type="button" title="清空筛选 (Esc)" onclick="clearDsFilter()">×</button>
+        </div>
+        <select id="dsSelect" style="min-width:190px; flex:1;"></select>
+        <span id="dsFilterCount" class="run-count"></span>
         <label for="dsSubsetSelect">子集 / 语种</label>
         <select id="dsSubsetSelect" style="min-width:120px;"></select>
         <label for="dsSplitSelect">分片 (Split)</label>
@@ -2937,6 +2942,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
     let evalInitialized = false;
     let dsInitialized = false;
     let dsListAll = [];
+    let dsFilteredList = [];
+    let currentDsId = "";
     let dsCurrentInfo = null;
     let dsCurrentItems = [];
     let dsNextCursor = 0;
@@ -3063,6 +3070,90 @@ HTML_PAGE = r"""<!DOCTYPE html>
       return found ? found.name : dsId;
     }
 
+    function clearDsFilter() {
+      const input = document.getElementById("dsFilterInput");
+      if (input) {
+        input.value = "";
+        applyDsFilter(false);
+        input.focus();
+      }
+    }
+
+    function applyDsFilter(forceReload = false) {
+      const input = document.getElementById("dsFilterInput");
+      const clearBtn = document.getElementById("dsFilterClear");
+      const sel = document.getElementById("dsSelect");
+      const countEl = document.getElementById("dsFilterCount");
+
+      const rawQuery = input ? input.value : "";
+      if (clearBtn) clearBtn.classList.toggle("visible", rawQuery.length > 0);
+
+      const tokens = rawQuery.trim().toLowerCase().split(/\s+/).filter(Boolean);
+      dsFilteredList = tokens.length
+        ? dsListAll.filter(d => {
+            const hay = [d.name, d.id, d.kind, d.path].filter(Boolean).join(" ").toLowerCase();
+            return tokens.every(tok => hay.includes(tok));
+          })
+        : dsListAll.slice();
+
+      if (countEl) {
+        if (!dsListAll.length) {
+          countEl.textContent = "0 个目录";
+        } else if (tokens.length) {
+          countEl.textContent = `匹配 ${dsFilteredList.length} / ${dsListAll.length}`;
+        } else {
+          countEl.textContent = `共 ${dsListAll.length} 个`;
+        }
+      }
+
+      if (!dsListAll.length) {
+        sel.disabled = true;
+        sel.innerHTML = '<option value="">未发现数据集（请传 --datasets_dir /lizhou/data 或 --eval_data）</option>';
+        currentDsId = "";
+        dsClosePlayer();
+        document.getElementById("dsSubsetSelect").innerHTML = "";
+        document.getElementById("dsSplitSelect").innerHTML = "";
+        document.getElementById("dsList").innerHTML =
+          '<div class="empty">当前未配置数据集目录。启动时加上 <code>--datasets_dir /lizhou/data</code> 即可在此懒加载浏览全部数据集。</div>';
+        document.getElementById("dsLoadMoreWrap").innerHTML = "";
+        setDsLoading(false);
+        return;
+      }
+
+      if (!dsFilteredList.length) {
+        sel.disabled = true;
+        sel.innerHTML = `<option value="">未匹配到符合 "${esc(rawQuery.trim())}" 的数据集</option>`;
+        currentDsId = "";
+        if (dsInfoController) dsInfoController.abort();
+        if (dsSearchController) dsSearchController.abort();
+        dsClosePlayer();
+        document.getElementById("dsSubsetSelect").innerHTML = "";
+        document.getElementById("dsSplitSelect").innerHTML = "";
+        document.getElementById("summaryMeta").textContent = "无匹配的数据集目录";
+        document.getElementById("countMeta").textContent = "";
+        document.getElementById("dsList").innerHTML = '<div class="empty">未匹配到数据集目录，请调整搜索关键词或清空筛选。</div>';
+        document.getElementById("dsLoadMoreWrap").innerHTML = "";
+        setDsLoading(false);
+        return;
+      }
+
+      sel.disabled = false;
+      const prevId = currentDsId;
+      sel.innerHTML = dsFilteredList.map(d => `<option value="${esc(d.id)}">${esc(d.name)} [${esc(d.kind)}]</option>`).join("");
+      if (prevId && dsFilteredList.some(d => d.id === prevId)) {
+        sel.value = prevId;
+      } else {
+        sel.value = dsFilteredList[0].id;
+      }
+
+      const nextId = sel.value;
+      const changed = nextId !== prevId;
+      currentDsId = nextId;
+      if (changed || forceReload) {
+        onDatasetChanged();
+      }
+    }
+
     async function loadDatasetList(refresh = false) {
       const btn = document.getElementById("dsRefreshBtn");
       if (btn) {
@@ -3074,25 +3165,15 @@ HTML_PAGE = r"""<!DOCTYPE html>
         const resp = await fetch(`/api/ds/list${refresh ? "?refresh=1" : ""}`);
         const data = await resp.json();
         dsListAll = data.datasets || [];
-        const sel = document.getElementById("dsSelect");
         if (!dsListAll.length) {
-          sel.innerHTML = '<option value="">未发现数据集（请传 --datasets_dir /lizhou/data 或 --eval_data）</option>';
-          document.getElementById("dsSubsetSelect").innerHTML = "";
-          document.getElementById("dsSplitSelect").innerHTML = "";
-          document.getElementById("dsList").innerHTML =
-            '<div class="empty">当前未配置数据集目录。启动时加上 <code>--datasets_dir /lizhou/data</code> 即可在此懒加载浏览全部数据集。</div>';
-          document.getElementById("dsLoadMoreWrap").innerHTML = "";
-          setDsLoading(false);
+          applyDsFilter(false);
           if (!refresh && !evalInitialized) {
             // Auto-switch to Tab 2 if no datasets configured
             switchTab("eval");
           }
           return;
         }
-        const prev = sel.value;
-        sel.innerHTML = dsListAll.map(d => `<option value="${esc(d.id)}">${esc(d.name)} [${esc(d.kind)}]</option>`).join("");
-        sel.value = (prev && dsListAll.some(d => d.id === prev)) ? prev : dsListAll[0].id;
-        await onDatasetChanged();
+        applyDsFilter(true);
       } catch (err) {
         setDsLoading(false);
         document.getElementById("dsList").innerHTML = `<div class="empty">加载数据集列表失败：${esc(err.message)}</div>`;
@@ -3447,7 +3528,33 @@ HTML_PAGE = r"""<!DOCTYPE html>
     bindDsAudioEvents();
     initDsInfiniteScroll();
 
-    document.getElementById("dsSelect").addEventListener("change", () => onDatasetChanged());
+    document.getElementById("dsFilterInput").addEventListener("input", () => {
+      applyDsFilter(false);
+    });
+    document.getElementById("dsFilterInput").addEventListener("keydown", e => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        clearDsFilter();
+      } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        if (!dsFilteredList.length) return;
+        e.preventDefault();
+        const sel = document.getElementById("dsSelect");
+        const curIdx = dsFilteredList.findIndex(d => d.id === currentDsId);
+        const delta = e.key === "ArrowDown" ? 1 : -1;
+        const nextIdx = curIdx < 0
+          ? 0
+          : (curIdx + delta + dsFilteredList.length) % dsFilteredList.length;
+        sel.value = dsFilteredList[nextIdx].id;
+        currentDsId = sel.value;
+        onDatasetChanged();
+      } else if (e.key === "Enter") {
+        if (currentDsId) onDatasetChanged();
+      }
+    });
+    document.getElementById("dsSelect").addEventListener("change", e => {
+      currentDsId = e.target.value;
+      onDatasetChanged();
+    });
     document.getElementById("dsSubsetSelect").addEventListener("change", () => {
       dsClosePlayer();
       populateSplitsForSubset();
