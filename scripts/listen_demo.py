@@ -792,7 +792,20 @@ class DatasetExplorerManager:
         "target",
         "sentence",
     )
-    _ID_PRIORITY = ("audio_id", "id", "WavPath", "utt_id", "file", "audio_path")
+    _ID_PRIORITY = ("audio_id", "id", "utt", "utt_id", "WavPath", "filename", "file", "audio_path")
+    _JSONL_AUDIO_KEYS = (
+        "audio_path",
+        "audio_filepath",
+        "audio",
+        "wav_path",
+        "wav",
+        "filepath",
+        "file_path",
+        "path",
+        "filename",
+        "file_name",
+        "file",
+    )
     _SKIP_TAG_COLS = {"audio", "audio_path", "audio_filepath", "path", "file", "num_samples"}
 
     def __init__(
@@ -816,6 +829,7 @@ class DatasetExplorerManager:
         self._hf_split_cache: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
         # jsonl_path_str -> {"mtime", "offsets": [byte_offset_every_stride], "stride", "total": Optional[int], "tag_cols", "tag_values"}
         self._jsonl_meta_cache: Dict[str, Dict[str, Any]] = {}
+        self._jsonl_audio_dir_cache: Dict[str, Path] = {}
         self._audio_cache: "OrderedDict[Tuple[str, str, str, int], Tuple[bytes, str, str]]" = OrderedDict()
         self._audio_cache_size = max(0, int(audio_cache_size))
 
@@ -1417,12 +1431,14 @@ class DatasetExplorerManager:
                     except Exception:
                         continue
                     # Use byte offset as row_idx for O(1) audio seek later!
+                    id_k = next((k for k in self._ID_PRIORITY if k in obj), "id")
+                    text_k = next((k for k in self._TEXT_PRIORITY if k in obj), "text")
                     items.append(
                         self._format_row_item(
                             row_idx=line_offset,
                             row=obj,
-                            id_col="id",
-                            text_col="text" if "text" in obj else "target",
+                            id_col=id_k,
+                            text_col=text_k,
                             tag_cols=tag_cols,
                         )
                     )
@@ -1471,12 +1487,14 @@ class DatasetExplorerManager:
                 if q:
                     if not any(q in str(v).lower() for v in obj.values() if v is not None):
                         continue
+                id_k = next((k for k in self._ID_PRIORITY if k in obj), "id")
+                text_k = next((k for k in self._TEXT_PRIORITY if k in obj), "text")
                 items.append(
                     self._format_row_item(
                         row_idx=line_offset,
                         row=obj,
-                        id_col="id",
-                        text_col="text" if "text" in obj else "target",
+                        id_col=id_k,
+                        text_col=text_k,
                         tag_cols=tag_cols,
                     )
                 )
@@ -1496,6 +1514,89 @@ class DatasetExplorerManager:
             "tag_values": meta["tag_values"],
             "items": items,
         }
+
+    def _resolve_jsonl_audio_path(
+        self,
+        ds_id: str,
+        jsonl_path: Path,
+        obj: Mapping[str, Any],
+        row_idx: int,
+    ) -> Path:
+        audio_raw: Any = None
+        for k in self._JSONL_AUDIO_KEYS:
+            v = obj.get(k)
+            if v:
+                audio_raw = v
+                break
+        if isinstance(audio_raw, Mapping):
+            audio_raw = audio_raw.get("path") or audio_raw.get("filepath") or audio_raw.get("filename")
+        if not audio_raw:
+            raise FileNotFoundError(
+                f"No audio path field ({', '.join(self._JSONL_AUDIO_KEYS[:6])}, ...) in JSONL row at offset {row_idx}"
+            )
+
+        raw_str = str(audio_raw).strip()
+        ap = Path(raw_str)
+        if ap.is_file():
+            return ap
+
+        # Try prefix-sharded layout too (e.g. "1001_32680_36230.wav" -> "<base>/1001/1001_32680_36230.wav")
+        prefix = ap.name.split("_", 1)[0] if "_" in ap.name else ""
+
+        def _try_base(base: Path) -> Optional[Path]:
+            cand = base / ap
+            if cand.is_file():
+                return cand
+            if prefix:
+                cand2 = base / prefix / ap.name
+                if cand2.is_file():
+                    return cand2
+            return None
+
+        # 1. Fast path: previously resolved base dir for this dataset
+        cached_base = self._jsonl_audio_dir_cache.get(ds_id)
+        if cached_base is not None:
+            hit = _try_base(cached_base)
+            if hit is not None:
+                return hit
+
+        # 2. Build ordered candidate base directories (bounded, O(1) stat checks)
+        bases: List[Path] = []
+        if self.audio_root is not None:
+            bases.append(self.audio_root)
+        p_dir = jsonl_path.parent
+        p_parent = p_dir.parent
+        bases.append(p_dir)
+        if p_parent != p_dir:
+            bases.append(p_parent)
+
+        common_subs = ("wav", "wavs", "audio", "audios", "clips", "data", "flac", "mp3", "train", "dev", "test")
+        for root in (p_dir, p_parent):
+            for sub in common_subs:
+                d = root / sub
+                if d.is_dir():
+                    bases.append(d)
+        # Also check any direct subdirectory of jsonl_path.parent (e.g. WSC-Train/wsc_wavs)
+        try:
+            for child in sorted(p_dir.iterdir()):
+                if child.is_dir() and not child.name.startswith("."):
+                    bases.append(child)
+        except OSError:
+            pass
+
+        seen: set = set()
+        for base in bases:
+            if base in seen:
+                continue
+            seen.add(base)
+            hit = _try_base(base)
+            if hit is not None:
+                self._jsonl_audio_dir_cache[ds_id] = base
+                return hit
+
+        raise FileNotFoundError(
+            f"Audio file '{raw_str}' not found under {p_dir} (or wav/audio/prefix subdirs)."
+        )
 
     def get_audio_bytes(
         self,
@@ -1523,14 +1624,7 @@ class DatasetExplorerManager:
             if not raw:
                 raise FileNotFoundError(f"JSONL offset {row_idx} out of bounds in {path}")
             obj = json.loads(raw.decode("utf-8"))
-            audio_raw = obj.get("audio_path") or obj.get("audio_filepath") or obj.get("audio")
-            if not audio_raw:
-                raise FileNotFoundError(f"No audio_path field in JSONL row at offset {row_idx}")
-            ap = Path(str(audio_raw))
-            if not ap.is_file() and self.audio_root is not None:
-                ap = self.audio_root / ap
-            if not ap.is_file():
-                raise FileNotFoundError(f"Audio file not found: {ap}")
+            ap = self._resolve_jsonl_audio_path(ds_id, path, obj, row_idx)
             data = ap.read_bytes()
             mime, _ = _detect_audio_mime_and_ext(data, ap.name)
             result = (data, mime, ap.name)
