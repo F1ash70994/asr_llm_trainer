@@ -104,10 +104,17 @@ class BaseAudioDataset(Dataset, ABC):
                 metadata=record.metadata,
             )
 
+        meta = record.metadata or {}
+        start_sec = meta.get("start")
+        end_sec = meta.get("end")
+        channel = meta.get("channel")
         feats, decoded_duration = self.processor.process(
             record.audio,
             sample_rate=record.sample_rate,
             is_training=self.is_training,
+            start_sec=float(start_sec) if start_sec is not None else None,
+            end_sec=float(end_sec) if end_sec is not None else None,
+            channel=int(channel) if channel is not None else None,
         )
         duration = float(record.duration) if record.duration > 0.0 else decoded_duration
         return AudioSample(

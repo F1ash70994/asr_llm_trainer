@@ -269,7 +269,12 @@ class AudioProcessor:
         return wav.contiguous()
 
     def _decode_encoded_source(
-        self, source: Union[str, Path, bytes, bytearray, io.BytesIO]
+        self,
+        source: Union[str, Path, bytes, bytearray, io.BytesIO],
+        *,
+        start_sec: Optional[float] = None,
+        end_sec: Optional[float] = None,
+        channel: Optional[int] = None,
     ) -> Tuple[torch.Tensor, int]:
         waveform: Optional[torch.Tensor] = None
         orig_sr: Optional[int] = None
@@ -281,8 +286,27 @@ class AudioProcessor:
                     if isinstance(source, (bytes, bytearray))
                     else source
                 )
-                data, sr = sf.read(src_obj, dtype="float32", always_2d=True)
-                mono = data.mean(axis=1)
+                if start_sec is not None or end_sec is not None:
+                    with sf.SoundFile(src_obj) as f:
+                        sr = int(f.samplerate)
+                        total_frames = len(f)
+                        s_frame = max(0, min(total_frames, int(round((start_sec or 0.0) * sr))))
+                        e_frame = (
+                            max(s_frame, min(total_frames, int(round(end_sec * sr))))
+                            if end_sec is not None
+                            else total_frames
+                        )
+                        n_frames = max(1, e_frame - s_frame)
+                        f.seek(s_frame)
+                        data = f.read(frames=n_frames, dtype="float32", always_2d=True)
+                else:
+                    data, sr = sf.read(src_obj, dtype="float32", always_2d=True)
+
+                if channel is not None and data.shape[1] > 0:
+                    ch_idx = max(0, min(data.shape[1] - 1, int(channel)))
+                    mono = data[:, ch_idx]
+                else:
+                    mono = data.mean(axis=1)
                 waveform = torch.from_numpy(np.ascontiguousarray(mono, dtype=np.float32))
                 orig_sr = int(sr)
             except Exception:
@@ -299,8 +323,21 @@ class AudioProcessor:
                 else str(source)
             )
             wav_2d, sr = torchaudio.load(src_obj)
-            waveform = wav_2d.float().mean(dim=0)
             orig_sr = int(sr)
+            if start_sec is not None or end_sec is not None:
+                total_frames = wav_2d.shape[-1]
+                s_frame = max(0, min(total_frames, int(round((start_sec or 0.0) * orig_sr))))
+                e_frame = (
+                    max(s_frame, min(total_frames, int(round(end_sec * orig_sr))))
+                    if end_sec is not None
+                    else total_frames
+                )
+                wav_2d = wav_2d[:, s_frame:max(s_frame + 1, e_frame)]
+            if channel is not None and wav_2d.shape[0] > 0:
+                ch_idx = max(0, min(wav_2d.shape[0] - 1, int(channel)))
+                waveform = wav_2d[ch_idx].float()
+            else:
+                waveform = wav_2d.float().mean(dim=0)
 
         assert orig_sr is not None
         return waveform, orig_sr
@@ -310,6 +347,9 @@ class AudioProcessor:
         source: AudioSource,
         *,
         sample_rate: Optional[int] = None,
+        start_sec: Optional[float] = None,
+        end_sec: Optional[float] = None,
+        channel: Optional[int] = None,
     ) -> Tuple[torch.Tensor, float]:
         """Load mono float32 waveform resampled to ``self.sample_rate`` and its duration in seconds."""
         waveform: torch.Tensor
@@ -328,16 +368,22 @@ class AudioProcessor:
                 waveform = self._to_mono_float_tensor(source["array"])
                 orig_sr = int(source.get("sampling_rate", sample_rate or self.sample_rate))
             elif source.get("bytes") is not None:
-                waveform, orig_sr = self._decode_encoded_source(source["bytes"])
+                waveform, orig_sr = self._decode_encoded_source(
+                    source["bytes"], start_sec=start_sec, end_sec=end_sec, channel=channel
+                )
             elif source.get("path") is not None:
-                waveform, orig_sr = self._decode_encoded_source(source["path"])
+                waveform, orig_sr = self._decode_encoded_source(
+                    source["path"], start_sec=start_sec, end_sec=end_sec, channel=channel
+                )
             else:
                 raise ValueError(
                     f"Unsupported audio mapping keys: {list(source.keys())}. "
                     "Expected 'array', 'bytes', or 'path'."
                 )
         elif isinstance(source, (str, Path, bytes, bytearray, io.BytesIO)):
-            waveform, orig_sr = self._decode_encoded_source(source)
+            waveform, orig_sr = self._decode_encoded_source(
+                source, start_sec=start_sec, end_sec=end_sec, channel=channel
+            )
         else:
             raise TypeError(f"Unsupported audio source type: {type(source).__name__}")
 
@@ -443,8 +489,17 @@ class AudioProcessor:
         *,
         sample_rate: Optional[int] = None,
         is_training: bool = False,
+        start_sec: Optional[float] = None,
+        end_sec: Optional[float] = None,
+        channel: Optional[int] = None,
     ) -> Tuple[torch.Tensor, float]:
         """Load audio from path, bytes, HF audio dict, or memory waveform and return ``(features, duration_sec)``."""
-        waveform, duration = self.load_audio(source, sample_rate=sample_rate)
+        waveform, duration = self.load_audio(
+            source,
+            sample_rate=sample_rate,
+            start_sec=start_sec,
+            end_sec=end_sec,
+            channel=channel,
+        )
         features = self.extract_features(waveform, is_training=is_training)
         return features, duration
