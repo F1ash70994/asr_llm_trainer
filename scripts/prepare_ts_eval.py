@@ -172,10 +172,22 @@ def load_utterances_from_hf(
     *,
     max_source_utterances: int = 2000,
 ) -> List[UtteranceItem]:
+    import datasets
     from datasets import Audio, load_dataset
 
     cache_wav_dir.mkdir(parents=True, exist_ok=True)
-    ds = load_dataset(repo_id, name=subset, split=split)
+    local_p = Path(repo_id)
+    if local_p.is_dir() and (
+        (local_p / "dataset_dict.json").is_file() or (local_p / "dataset_info.json").is_file()
+    ):
+        loaded = datasets.load_from_disk(str(local_p))
+        ds = loaded[split] if isinstance(loaded, datasets.DatasetDict) else loaded
+    else:
+        kwargs: Dict[str, Any] = {"split": split}
+        if subset:
+            kwargs["name"] = subset
+        ds = load_dataset(repo_id, **kwargs)
+
     if "audio" in ds.column_names:
         ds = ds.cast_column("audio", Audio(decode=False))
 
@@ -183,16 +195,18 @@ def load_utterances_from_hf(
     limit = min(len(ds), max_source_utterances) if max_source_utterances > 0 else len(ds)
     for idx in range(limit):
         row = ds[idx]
-        utt_id = str(row.get("id") or row.get("WavPath") or f"hf_{idx:06d}")
+        audio_obj = row["audio"]
+        raw_audio_path = audio_obj.get("path", "") if isinstance(audio_obj, dict) else ""
+        utt_id = str(row.get("id") or row.get("WavPath") or raw_audio_path or f"hf_{idx:06d}")
         safe_stem = Path(utt_id).stem.replace("/", "_")
         wav_path = cache_wav_dir / f"{safe_stem}.wav"
         if not wav_path.is_file():
-            wav_tensor, dur = processor.load_audio(row["audio"])
+            wav_tensor, dur = processor.load_audio(audio_obj)
             sf.write(str(wav_path), wav_tensor.numpy(), processor.sample_rate)
         else:
             info = sf.info(str(wav_path))
             dur = float(info.duration)
-        spk = _infer_speaker_id(row, utt_id, str(wav_path))
+        spk = _infer_speaker_id(row, utt_id, str(raw_audio_path or wav_path))
         text = str(row.get("text") or row.get("sentence") or "").strip()
         items.append(UtteranceItem(id=safe_stem, speaker_id=spk, audio_path=str(wav_path), text=text, duration=dur))
     return items

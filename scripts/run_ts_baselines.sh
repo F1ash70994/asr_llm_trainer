@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
 # End-to-end TS-ASR Baseline Evaluation Pipeline:
-#   Datasets:  AISHELL-1 (zh) + LibriSpeech test-clean (en)
+#   Datasets:  Local /lizhou/data/AISHELL-1 (zh) + /lizhou/data/librispeech_asr (en)
+#              (automatically falls back to HuggingFace Hub IDs if local paths do not exist)
 #              each with single_speaker + negative + 2/3spk @ +5, 0, -5, -10 dB
 #   Baselines: Ease3/Xiaomi-CocktailASR-1 (standard & CoT) + Qwen/Qwen3-ASR-1.7B
 #
-# Usage on a GPU server (single GPU or multi-GPU via NPROC):
+# Usage on GPU server:
 #   NPROC=1 NUM_SAMPLES=100 bash scripts/run_ts_baselines.sh
 #   NPROC=4 NUM_SAMPLES=200 bash scripts/run_ts_baselines.sh
 
 set -euo pipefail
+
+export HF_HUB_ENABLE_HF_TRANSFER="${HF_HUB_ENABLE_HF_TRANSFER:-1}"
 
 NPROC="${NPROC:-1}"
 NUM_SAMPLES="${NUM_SAMPLES:-100}"
@@ -16,16 +19,41 @@ BATCH_SIZE="${BATCH_SIZE:-8}"
 OUT_ROOT="${OUT_ROOT:-outputs/ts_baselines}"
 PYTHON_BIN="${PYTHON_BIN:-python}"
 
+AISHELL_PATH="${AISHELL_PATH:-/lizhou/data/AISHELL-1}"
+LIBRI_PATH="${LIBRI_PATH:-/lizhou/data/librispeech_asr}"
+COCKTAIL_MODEL="${COCKTAIL_MODEL:-Ease3/Xiaomi-CocktailASR-1}"
+QWEN_ASR_MODEL="${QWEN_ASR_MODEL:-Qwen/Qwen3-ASR-1.7B}"
+
+if [[ ! -e "${AISHELL_PATH}" ]]; then
+  AISHELL_PATH="TwinkStart/AISHELL-1"
+fi
+if [[ ! -e "${LIBRI_PATH}" ]]; then
+  LIBRI_PATH="openslr/librispeech_asr"
+fi
+
 if [[ "${NPROC}" -gt 1 ]]; then
   LAUNCH="torchrun --nproc_per_node=${NPROC}"
 else
   LAUNCH="${PYTHON_BIN}"
 fi
 
+echo "=== [0/3] Pre-downloading Baseline Models (HF_HUB_ENABLE_HF_TRANSFER=${HF_HUB_ENABLE_HF_TRANSFER}) ==="
+${PYTHON_BIN} -c "
+from huggingface_hub import snapshot_download
+for repo in ('${COCKTAIL_MODEL}', '${QWEN_ASR_MODEL}'):
+    import os
+    if not os.path.isdir(repo):
+        print(f'Downloading {repo} ...', flush=True)
+        snapshot_download(repo_id=repo)
+"
+
 echo "=== [1/3] Preparing TS-ASR Evaluation Suites (N=${NUM_SAMPLES} per scenario) ==="
+echo "  AISHELL-1 source:   ${AISHELL_PATH}"
+echo "  LibriSpeech source: ${LIBRI_PATH}"
+
 if [[ ! -f data/ts_eval_aishell/all_eval.jsonl ]]; then
   ${PYTHON_BIN} scripts/prepare_ts_eval.py \
-    --hf_dataset TwinkStart/AISHELL-1 --hf_split test \
+    --hf_dataset "${AISHELL_PATH}" --hf_split test \
     --output_dir data/ts_eval_aishell \
     --num_samples_per_scenario "${NUM_SAMPLES}" \
     --snr_list 5 0 -5 -10 \
@@ -34,7 +62,7 @@ fi
 
 if [[ ! -f data/ts_eval_librispeech/all_eval.jsonl ]]; then
   ${PYTHON_BIN} scripts/prepare_ts_eval.py \
-    --hf_dataset openslr/librispeech_asr --hf_subset clean --hf_split test \
+    --hf_dataset "${LIBRI_PATH}" --hf_subset clean --hf_split test \
     --output_dir data/ts_eval_librispeech \
     --num_samples_per_scenario "${NUM_SAMPLES}" \
     --snr_list 5 0 -5 -10 \
@@ -43,21 +71,21 @@ fi
 
 echo "=== [2/3] Evaluating Baselines on AISHELL-1 (ZH) ==="
 ${LAUNCH} scripts/eval.py \
-  --baseline cocktailasr1 \
+  --baseline cocktailasr1 --baseline_model_id "${COCKTAIL_MODEL}" \
   --data_cfg configs/eval/ts_asr_zh.yaml \
   --override data.eval.manifest_path=data/ts_eval_aishell/all_eval.jsonl \
   --batch_size "${BATCH_SIZE}" \
   --output_dir "${OUT_ROOT}/zh_cocktailasr1_std"
 
 ${LAUNCH} scripts/eval.py \
-  --baseline cocktailasr1 --baseline_cot \
+  --baseline cocktailasr1 --baseline_model_id "${COCKTAIL_MODEL}" --baseline_cot \
   --data_cfg configs/eval/ts_asr_zh.yaml \
   --override data.eval.manifest_path=data/ts_eval_aishell/all_eval.jsonl \
   --batch_size "${BATCH_SIZE}" \
   --output_dir "${OUT_ROOT}/zh_cocktailasr1_cot"
 
 ${LAUNCH} scripts/eval.py \
-  --baseline qwen3_asr --baseline_language Chinese \
+  --baseline qwen3_asr --baseline_model_id "${QWEN_ASR_MODEL}" --baseline_language Chinese \
   --data_cfg configs/eval/ts_asr_zh.yaml \
   --override data.eval.manifest_path=data/ts_eval_aishell/all_eval.jsonl data.eval.concat_mode=mix_only \
   --batch_size "${BATCH_SIZE}" \
@@ -65,21 +93,21 @@ ${LAUNCH} scripts/eval.py \
 
 echo "=== [3/3] Evaluating Baselines on LibriSpeech test-clean (EN) ==="
 ${LAUNCH} scripts/eval.py \
-  --baseline cocktailasr1 \
+  --baseline cocktailasr1 --baseline_model_id "${COCKTAIL_MODEL}" \
   --data_cfg configs/eval/ts_asr_en.yaml \
   --override data.eval.manifest_path=data/ts_eval_librispeech/all_eval.jsonl \
   --batch_size "${BATCH_SIZE}" \
   --output_dir "${OUT_ROOT}/en_cocktailasr1_std"
 
 ${LAUNCH} scripts/eval.py \
-  --baseline cocktailasr1 --baseline_cot \
+  --baseline cocktailasr1 --baseline_model_id "${COCKTAIL_MODEL}" --baseline_cot \
   --data_cfg configs/eval/ts_asr_en.yaml \
   --override data.eval.manifest_path=data/ts_eval_librispeech/all_eval.jsonl \
   --batch_size "${BATCH_SIZE}" \
   --output_dir "${OUT_ROOT}/en_cocktailasr1_cot"
 
 ${LAUNCH} scripts/eval.py \
-  --baseline qwen3_asr --baseline_language English \
+  --baseline qwen3_asr --baseline_model_id "${QWEN_ASR_MODEL}" --baseline_language English \
   --data_cfg configs/eval/ts_asr_en.yaml \
   --override data.eval.manifest_path=data/ts_eval_librispeech/all_eval.jsonl data.eval.concat_mode=mix_only \
   --batch_size "${BATCH_SIZE}" \
