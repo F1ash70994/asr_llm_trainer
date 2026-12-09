@@ -2120,8 +2120,14 @@ HTML_PAGE = r"""<!DOCTYPE html>
     .ref-val { color: #e2e8f0; }
     .pred-val { color: #fde68a; }
     .pagination {
-      display: flex; justify-content: center; align-items: center; gap: 12px;
+      display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 10px;
       margin-top: 18px; font-size: 14px; color: var(--muted);
+    }
+    .page-jump {
+      display: inline-flex; align-items: center; gap: 6px; margin-left: 6px;
+    }
+    .page-jump input {
+      width: 68px; min-width: 0; padding: 6px 8px; text-align: center; font-size: 13px;
     }
     .empty { text-align: center; padding: 48px; color: var(--muted); }
     a.dl { color: var(--muted); font-size: 12px; text-decoration: none; border: 1px solid var(--border); padding: 4px 8px; border-radius: 6px; }
@@ -3214,9 +3220,18 @@ HTML_PAGE = r"""<!DOCTYPE html>
       }
 
       document.getElementById("pagination").innerHTML = `
-        <button class="secondary" ${page <= 1 ? "disabled" : ""} onclick="doSearch(${page - 1})">上一页</button>
+        <button class="secondary" ${data.page <= 1 ? "disabled" : ""} onclick="jumpToEvalPage(1)">首页</button>
+        <button class="secondary" ${data.page <= 1 ? "disabled" : ""} onclick="jumpToEvalPage(${data.page - 1})">上一页</button>
         <span>第 ${data.page} / ${data.total_pages} 页</span>
-        <button class="secondary" ${page >= data.total_pages ? "disabled" : ""} onclick="doSearch(${page + 1})">下一页</button>
+        <button class="secondary" ${data.page >= data.total_pages ? "disabled" : ""} onclick="jumpToEvalPage(${data.page + 1})">下一页</button>
+        <button class="secondary" ${data.page >= data.total_pages ? "disabled" : ""} onclick="jumpToEvalPage(${data.total_pages})">末页</button>
+        <span class="page-jump">
+          <span>跳至</span>
+          <input id="pageJumpInput" type="number" min="1" max="${data.total_pages}" value="${data.page}"
+            onkeydown="if (event.key === 'Enter') { event.preventDefault(); jumpToEvalPageFromInput(); }" />
+          <span>页</span>
+          <button class="secondary" type="button" onclick="jumpToEvalPageFromInput()">跳转</button>
+        </span>
       `;
 
       // Auto-play immediately if user searched an exact unique sample ID
@@ -3224,6 +3239,26 @@ HTML_PAGE = r"""<!DOCTYPE html>
         const only = data.items[0];
         playItem(only.id, only.reference || "", only.prediction || "");
       }
+    }
+
+    function jumpToEvalPage(targetPage) {
+      const p = Math.max(1, Math.min(totalPages, parseInt(targetPage, 10) || 1));
+      doSearch(p);
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    }
+
+    function jumpToEvalPageFromInput() {
+      const input = document.getElementById("pageJumpInput");
+      if (!input) return;
+      const raw = parseInt(input.value, 10);
+      if (!Number.isFinite(raw)) {
+        input.value = String(currentPage);
+        input.focus();
+        return;
+      }
+      const p = Math.max(1, Math.min(totalPages, raw));
+      input.value = String(p);
+      jumpToEvalPage(p);
     }
 
     document.getElementById("runFilterInput").addEventListener("input", () => {
