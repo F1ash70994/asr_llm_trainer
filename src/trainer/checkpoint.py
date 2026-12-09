@@ -261,6 +261,26 @@ class CheckpointManager:
                 _save_tensor_dict(enc_state, ckpt_dir / "encoder_trainable.safetensors")
                 saved_components.append("encoder_trainable")
 
+            # 3b. Carry forward frozen incremental weights from init_from_checkpoint
+            # (e.g. Stage 1 unfroze encoder, Stage 2 froze encoder -> checkpoint must stay self-contained!)
+            init_from = (cfg or {}).get("train", {}).get("init_from_checkpoint") if isinstance(cfg, Mapping) else None
+            if init_from:
+                init_dir = Path(str(init_from))
+                if init_dir.is_dir():
+                    for comp_name, fname in (
+                        ("adaptor", "adaptor.safetensors"),
+                        ("encoder_trainable", "encoder_trainable.safetensors"),
+                        ("llm_trainable", "llm_trainable.safetensors"),
+                    ):
+                        if comp_name in saved_components:
+                            continue
+                        for cand_name in (fname, fname.replace(".safetensors", ".pt")):
+                            src_file = init_dir / cand_name
+                            if src_file.is_file():
+                                shutil.copy2(src_file, ckpt_dir / cand_name)
+                                saved_components.append(f"{comp_name}(inherited)")
+                                break
+
             # 4. Resolved config + metadata
             if cfg is not None:
                 ConfigDict(cfg).save_yaml(ckpt_dir / "config.yaml")

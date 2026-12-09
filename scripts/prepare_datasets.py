@@ -227,6 +227,61 @@ DATASET_REGISTRY: Dict[str, DatasetSpec] = {
 }
 
 
+@dataclass(frozen=True)
+class ModelSpec:
+    key: str
+    dir_name: str
+    hf_repo_id: str
+    description: str
+    approx_size: str
+
+
+MODEL_REGISTRY: Dict[str, ModelSpec] = {
+    "canary_qwen_2_5b": ModelSpec(
+        key="canary_qwen_2_5b",
+        dir_name="canary-qwen-2.5b",
+        hf_repo_id="nvidia/canary-qwen-2.5b",
+        description="NVIDIA Canary-Qwen-2.5B SALM (FastConformer + Qwen3-1.7B)",
+        approx_size="~5.2 GB",
+    ),
+    "qwen3_1_7b": ModelSpec(
+        key="qwen3_1_7b",
+        dir_name="Qwen3_1_7B",
+        hf_repo_id="Qwen/Qwen3-1.7B",
+        description="Qwen3-1.7B Base/Instruct LLM",
+        approx_size="~3.5 GB",
+    ),
+    "qwen3_asr_1_7b": ModelSpec(
+        key="qwen3_asr_1_7b",
+        dir_name="Qwen3-ASR-1.7B",
+        hf_repo_id="Qwen/Qwen3-ASR-1.7B",
+        description="Alibaba Qwen3-ASR-1.7B Multilingual ASR",
+        approx_size="~3.8 GB",
+    ),
+    "qwen3_tts_voicedesign": ModelSpec(
+        key="qwen3_tts_voicedesign",
+        dir_name="Qwen3-TTS-12Hz-1.7B-VoiceDesign",
+        hf_repo_id="Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign",
+        description="Alibaba Qwen3-TTS-12Hz-1.7B VoiceDesign TTS",
+        approx_size="~3.8 GB",
+    ),
+    "emotion_thinker": ModelSpec(
+        key="emotion_thinker",
+        dir_name="EmotionThinker",
+        hf_repo_id="ddwang2000/EmotionThinker",
+        description="EmotionThinker Prosody-Aware Speech Emotion Reasoning LLM (~9B)",
+        approx_size="~18 GB",
+    ),
+    "xiaomi_cocktail_asr": ModelSpec(
+        key="xiaomi_cocktail_asr",
+        dir_name="Xiaomi-CocktailASR-1",
+        hf_repo_id="Ease3/Xiaomi-CocktailASR-1",
+        description="Xiaomi-CocktailASR-1 Target-Speaker ASR (TS-ASR)",
+        approx_size="~8 GB",
+    ),
+}
+
+
 # ==============================================================================
 # Helpers: Download & Extract
 # ==============================================================================
@@ -317,14 +372,73 @@ def download_dataset(spec: DatasetSpec, data_root: Path, *, mirror: str = "elda"
     raise ValueError(f"Unsupported source_type: {spec.source_type}")
 
 
+def _make_pbar(iterable=None, *, total: Optional[int] = None, desc: str = "", unit: str = "it", unit_scale: bool = False):
+    """Return a tqdm progress bar if installed, else a lightweight fallback wrapper."""
+    try:
+        from tqdm import tqdm
+
+        return tqdm(iterable, total=total, desc=desc, unit=unit, unit_scale=unit_scale, dynamic_ncols=True)
+    except ImportError:
+        class _FallbackBar:
+            def __init__(self, it, tot, title):
+                self._it = it
+                self._tot = tot
+                self._title = title
+                self._n = 0
+
+            def __iter__(self):
+                for x in self._it:
+                    self._n += 1
+                    if self._n % 5000 == 0 or (self._tot and self._n == self._tot):
+                        pct = f" ({self._n / self._tot * 100:.1f}%)" if self._tot else ""
+                        print(f"  [{self._title}] {self._n:,}{f'/{self._tot:,}' if self._tot else ''}{pct}", flush=True)
+                    yield x
+
+            def update(self, n: int = 1) -> None:
+                self._n += n
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        return _FallbackBar(iterable, total, desc)
+
+
 def _extract_tar_archive(archive: Path, dest_dir: Path) -> None:
-    """Extract a .tar / .tar.gz / .tgz archive, using pigz for multi-core decompression if available."""
+    """Extract a .tar / .tar.gz / .tgz archive with a real-time byte-level progress bar."""
     is_gz = archive.name.endswith((".gz", ".tgz"))
     if is_gz and shutil.which("pigz"):
-        _run_cmd(["tar", "-I", "pigz", "-xf", str(archive), "-C", str(dest_dir)])
+        cmd = ["tar", "-I", "pigz", "-xf", "-", "-C", str(dest_dir)]
     else:
         flag = "-xzf" if is_gz else "-xf"
-        _run_cmd(["tar", flag, str(archive), "-C", str(dest_dir)])
+        cmd = ["tar", flag, "-", "-C", str(dest_dir)]
+
+    total_bytes = archive.stat().st_size
+    print(f"[CMD] {' '.join(cmd)} < {archive}")
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+    assert proc.stdin is not None
+    try:
+        with archive.open("rb") as f, _make_pbar(
+            total=total_bytes,
+            desc=f"Extract {archive.name}",
+            unit="B",
+            unit_scale=True,
+        ) as pbar:
+            while True:
+                chunk = f.read(1024 * 1024)
+                if not chunk:
+                    break
+                proc.stdin.write(chunk)
+                pbar.update(len(chunk))
+        proc.stdin.close()
+    except Exception:
+        proc.kill()
+        raise
+    ret = proc.wait()
+    if ret != 0:
+        raise subprocess.CalledProcessError(ret, cmd)
 
 
 def _unpack_nested_tar(args: Tuple[str, str, bool]) -> None:
@@ -376,7 +490,13 @@ def extract_dataset(spec: DatasetSpec, data_root: Path, *, clean_archives: bool 
             print(f"[EXTRACT] Unpacking {len(nested)} nested AISHELL-1 speaker archives ({workers} workers)...")
             tasks = [(str(p), str(wav_dir), clean_archives) for p in nested]
             with ProcessPoolExecutor(max_workers=workers) as ex:
-                list(ex.map(_unpack_nested_tar, tasks))
+                for _ in _make_pbar(
+                    ex.map(_unpack_nested_tar, tasks),
+                    total=len(tasks),
+                    desc="Unpack AISHELL-1 speakers",
+                    unit="tar",
+                ):
+                    pass
 
 
 # ==============================================================================
@@ -430,7 +550,12 @@ def _build_aishell1_full_manifests(ds_dir: Path, workers: int = 16) -> None:
         out_path = out_dir / f"{split}.jsonl"
         cnt = 0
         with ProcessPoolExecutor(max_workers=workers) as ex, out_path.open("w", encoding="utf-8") as fout:
-            for line in ex.map(_sf_duration_worker, rows, chunksize=500):
+            for line in _make_pbar(
+                ex.map(_sf_duration_worker, rows, chunksize=500),
+                total=len(rows),
+                desc=f"Manifest AISHELL-1 {split}",
+                unit="utt",
+            ):
                 if line:
                     fout.write(line + "\n")
                     cnt += 1
@@ -465,7 +590,12 @@ def _build_magicdata_manifests(ds_dir: Path, workers: int = 16) -> None:
         out_path = out_dir / f"{split}.jsonl"
         cnt = 0
         with ProcessPoolExecutor(max_workers=workers) as ex, out_path.open("w", encoding="utf-8") as fout:
-            for line in ex.map(_sf_duration_worker, rows, chunksize=500):
+            for line in _make_pbar(
+                ex.map(_sf_duration_worker, rows, chunksize=500),
+                total=len(rows),
+                desc=f"Manifest MagicData {split}",
+                unit="utt",
+            ):
                 if line:
                     fout.write(line + "\n")
                     cnt += 1
@@ -480,7 +610,8 @@ def _build_magicdata_ramc_manifests(ds_dir: Path) -> None:
     tag_re = re.compile(r"\[[^\]]+\]")
 
     splits: Dict[str, List[Dict[str, Any]]] = {"train": [], "dev": [], "test": []}
-    for txt_path in sorted(ds_dir.rglob("*.txt")):
+    txt_files = sorted(ds_dir.rglob("*.txt"))
+    for txt_path in _make_pbar(txt_files, total=len(txt_files), desc="Manifest MagicData-RAMC", unit="file"):
         wp = wav_map.get(txt_path.stem)
         if wp is None:
             continue
@@ -550,7 +681,8 @@ def _build_aishell4_manifests(ds_dir: Path) -> None:
     flac_map = {p.stem: p for p in ds_dir.rglob("*.flac")}
     splits: Dict[str, List[Dict[str, Any]]] = {"train": [], "test": []}
 
-    for tg in sorted(ds_dir.rglob("*.TextGrid")):
+    tg_files = sorted(ds_dir.rglob("*.TextGrid"))
+    for tg in _make_pbar(tg_files, total=len(tg_files), desc="Manifest AISHELL-4", unit="file"):
         fp = flac_map.get(tg.stem)
         if fp is None:
             continue
@@ -601,7 +733,7 @@ def _build_fleurs_from_hf(ds_dir: Path) -> None:
         out_path = out_dir / f"{out_name}.jsonl"
         cnt = 0
         with out_path.open("w", encoding="utf-8") as fout:
-            for idx, row in enumerate(ds):
+            for idx, row in enumerate(_make_pbar(ds, total=len(ds), desc=f"Export FLEURS {out_name}", unit="utt")):
                 audio = row["audio"]
                 arr, sr = audio["array"], int(audio["sampling_rate"])
                 uid = str(row.get("id", f"{out_name}_{idx}"))
@@ -655,7 +787,7 @@ def _build_wsc_train_manifests(ds_dir: Path) -> None:
     out_path = out_dir / "train.jsonl"
     cnt, missing = 0, 0
     with out_path.open("w", encoding="utf-8") as fout:
-        for jp in raw_jsonls:
+        for jp in _make_pbar(raw_jsonls, total=len(raw_jsonls), desc="Manifest WSC-Train", unit="file"):
             with jp.open(encoding="utf-8", errors="ignore") as fin:
                 for idx, line in enumerate(fin):
                     line = line.strip()
@@ -798,13 +930,54 @@ def verify_dataset(
     return ("WARN" if n_files == 0 or aria_leftovers else "PASS"), notes
 
 
+def download_model(spec: ModelSpec, models_root: Path, *, connections: int = 16) -> None:
+    from huggingface_hub import snapshot_download
+
+    target_dir = models_root / spec.dir_name
+    target_dir.mkdir(parents=True, exist_ok=True)
+    hf_fast = os.environ.get("HF_HUB_ENABLE_HF_TRANSFER", "0") == "1"
+    print(
+        f"[DOWNLOAD MODEL] {spec.hf_repo_id} -> {target_dir} "
+        f"(hf_transfer={'ON' if hf_fast else 'OFF'}, max_workers={connections})"
+    )
+    snapshot_download(
+        repo_id=spec.hf_repo_id,
+        repo_type="model",
+        local_dir=str(target_dir),
+        max_workers=connections,
+    )
+
+
+def verify_model(spec: ModelSpec, models_root: Path) -> Tuple[str, List[str]]:
+    target_dir = models_root / spec.dir_name
+    if not target_dir.is_dir():
+        return "MISSING", [f"Directory does not exist: {target_dir}"]
+    weight_files = (
+        list(target_dir.rglob("*.safetensors"))
+        + list(target_dir.rglob("*.bin"))
+        + list(target_dir.rglob("*.pt"))
+        + list(target_dir.rglob("*.nemo"))
+    )
+    total_gb = sum(p.stat().st_size for p in weight_files if p.is_file()) / (1024**3)
+    has_cfg = any(
+        (target_dir / name).is_file()
+        for name in ("config.json", "model_config.yaml", "adapter_config.json", "params.json")
+    )
+    notes = [f"weights={len(weight_files)} files ({total_gb:.2f} GB), config={'OK' if has_cfg else 'MISSING'}"]
+    if not weight_files or total_gb < 0.01 or not has_cfg:
+        return "WARN", notes
+    return "PASS", notes
+
+
 # ==============================================================================
 # CLI
 # ==============================================================================
 
 
 def _resolve_selected(names: Optional[List[str]]) -> List[DatasetSpec]:
-    if not names or "all" in names:
+    if not names or "none" in [n.strip().lower() for n in names]:
+        return []
+    if "all" in [n.strip().lower() for n in names]:
         return list(DATASET_REGISTRY.values())
     out: List[DatasetSpec] = []
     for name in names:
@@ -817,9 +990,25 @@ def _resolve_selected(names: Optional[List[str]]) -> List[DatasetSpec]:
     return out
 
 
+def _resolve_selected_models(names: Optional[List[str]]) -> List[ModelSpec]:
+    if not names or "none" in [n.strip().lower() for n in names]:
+        return []
+    if "all" in [n.strip().lower() for n in names]:
+        return list(MODEL_REGISTRY.values())
+    out: List[ModelSpec] = []
+    for name in names:
+        key = name.strip().lower()
+        if key not in MODEL_REGISTRY:
+            raise ValueError(
+                f"Unknown model '{name}'. Available: {', '.join(MODEL_REGISTRY.keys())}"
+            )
+        out.append(MODEL_REGISTRY[key])
+    return out
+
+
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Download, extract, build manifests, and verify open-source ASR datasets."
+        description="Download, extract, build manifests, and verify open-source ASR datasets & pretrained models."
     )
     parser.add_argument(
         "action",
@@ -833,10 +1022,22 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help="Root directory holding all datasets (default: /lizhou/data).",
     )
     parser.add_argument(
+        "--models_root",
+        type=Path,
+        default=Path("/lizhou/models"),
+        help="Root directory holding all pretrained models (default: /lizhou/models).",
+    )
+    parser.add_argument(
         "--datasets",
         nargs="+",
         default=["all"],
-        help=f"Datasets to operate on ('all' or subset of: {', '.join(DATASET_REGISTRY.keys())}).",
+        help=f"Datasets to operate on ('all', 'none', or subset of: {', '.join(DATASET_REGISTRY.keys())}).",
+    )
+    parser.add_argument(
+        "--models",
+        nargs="+",
+        default=["all"],
+        help=f"Models to operate on ('all', 'none', or subset of: {', '.join(MODEL_REGISTRY.keys())}).",
     )
     parser.add_argument(
         "--mirror",
@@ -848,13 +1049,13 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         "--connections",
         type=int,
         default=16,
-        help="aria2c concurrent connections per file (default: 16).",
+        help="aria2c / HF snapshot concurrent workers (default: 16).",
     )
     parser.add_argument(
         "--workers",
         type=int,
         default=16,
-        help="Parallel worker processes for reading audio durations (default: 16).",
+        help="Parallel worker processes for extraction and reading audio durations (default: 16).",
     )
     parser.add_argument(
         "--clean-archives",
@@ -872,24 +1073,38 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parse_args(argv)
-    selected = _resolve_selected(args.datasets)
+    selected_ds = _resolve_selected(args.datasets)
+    selected_models = _resolve_selected_models(args.models)
 
     if args.action == "list":
-        print(f"{'KEY':16s} {'DIR':18s} {'TYPE':12s} {'SIZE':30s} DESCRIPTION")
-        print("-" * 120)
-        for spec in selected:
-            print(
-                f"{spec.key:16s} {spec.dir_name:18s} {spec.source_type:12s} "
-                f"{spec.approx_size:30s} {spec.description}"
-            )
+        if selected_ds:
+            print("=== Datasets (--data_root /lizhou/data) ===")
+            print(f"{'KEY':16s} {'DIR':18s} {'TYPE':12s} {'SIZE':30s} DESCRIPTION")
+            print("-" * 120)
+            for spec in selected_ds:
+                print(
+                    f"{spec.key:16s} {spec.dir_name:18s} {spec.source_type:12s} "
+                    f"{spec.approx_size:30s} {spec.description}"
+                )
+        if selected_models:
+            print("\n=== Pretrained Models (--models_root /lizhou/models) ===")
+            print(f"{'KEY':22s} {'DIR':32s} {'HF_REPO':36s} {'SIZE':10s} DESCRIPTION")
+            print("-" * 125)
+            for mspec in selected_models:
+                print(
+                    f"{mspec.key:22s} {mspec.dir_name:32s} {mspec.hf_repo_id:36s} "
+                    f"{mspec.approx_size:10s} {mspec.description}"
+                )
         return 0
 
     if args.action in ("download", "all"):
-        for spec in selected:
+        for spec in selected_ds:
             download_dataset(spec, args.data_root, mirror=args.mirror, connections=args.connections)
+        for mspec in selected_models:
+            download_model(mspec, args.models_root, connections=args.connections)
 
     if args.action in ("extract", "all"):
-        for spec in selected:
+        for spec in selected_ds:
             extract_dataset(
                 spec,
                 args.data_root,
@@ -898,20 +1113,31 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
 
     if args.action in ("manifest", "all"):
-        for spec in selected:
+        for spec in selected_ds:
             build_manifests(spec, args.data_root, workers=args.workers)
 
     if args.action in ("verify", "all"):
-        print(f"\n=== Dataset Verification Report (root={args.data_root}) ===")
         has_issues = False
-        for spec in selected:
-            status, notes = verify_dataset(spec, args.data_root, spot_check=args.spot_check)
-            icon = {"PASS": "✅", "WARN": "⚠️", "MISSING": "❌", "MANUAL": "📦"}.get(status, "•")
-            if status in ("WARN", "MISSING"):
-                has_issues = True
-            print(f"{icon} [{status:7s}] {spec.key:15s} ({spec.dir_name})")
-            for note in notes:
-                print(f"      - {note}")
+        if selected_ds:
+            print(f"\n=== Dataset Verification Report (root={args.data_root}) ===")
+            for spec in selected_ds:
+                status, notes = verify_dataset(spec, args.data_root, spot_check=args.spot_check)
+                icon = {"PASS": "✅", "WARN": "⚠️", "MISSING": "❌", "MANUAL": "📦"}.get(status, "•")
+                if status in ("WARN", "MISSING"):
+                    has_issues = True
+                print(f"{icon} [{status:7s}] {spec.key:15s} ({spec.dir_name})")
+                for note in notes:
+                    print(f"      - {note}")
+        if selected_models:
+            print(f"\n=== Model Verification Report (root={args.models_root}) ===")
+            for mspec in selected_models:
+                status, notes = verify_model(mspec, args.models_root)
+                icon = {"PASS": "✅", "WARN": "⚠️", "MISSING": "❌"}.get(status, "•")
+                if status in ("WARN", "MISSING"):
+                    has_issues = True
+                print(f"{icon} [{status:7s}] {mspec.key:22s} ({mspec.dir_name})")
+                for note in notes:
+                    print(f"      - {note}")
         return 1 if has_issues else 0
 
     return 0

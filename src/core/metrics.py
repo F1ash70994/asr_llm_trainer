@@ -214,7 +214,11 @@ def build_text_normalizer(
         ).strip()
     if resolved == "whisper_en":
         whisper_norm = _load_whisper_english_normalizer()
-        return lambda text: str(whisper_norm(str(text or ""))).strip()
+        # Strip bracket punctuation BEFORE Whisper's EnglishTextNormalizer so it
+        # keeps meaningful text inside (...) and [...] instead of deleting it
+        # (e.g. "Fathom (6 feet)" -> "fathom 6 feet").
+        bracket_re = re.compile(r"[()\[\]（）【】]")
+        return lambda text: str(whisper_norm(bracket_re.sub(" ", str(text or "")))).strip()
     if resolved == "whisper_zh":
         whisper_norm = _load_whisper_chinese_normalizer()
         # Strip word-segmentation spaces between CJK characters (e.g. AISHELL-1 references
