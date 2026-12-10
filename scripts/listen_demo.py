@@ -1378,6 +1378,7 @@ class DatasetExplorerManager:
         self._jsonl_audio_dir_cache: Dict[str, Path] = {}
         self._wds_tar_index_cache: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
         self._wds_tars_cache: Dict[str, Dict[str, List[Path]]] = {}
+        self._audio_dir_files_cache: Dict[Tuple[str, str], List[Path]] = {}
         self._stats_cache: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
         self._stats_locks: Dict[Tuple[str, str, str], threading.Lock] = {}
         self._audio_cache: "OrderedDict[Tuple[str, str, str, int], Tuple[bytes, str, str]]" = OrderedDict()
@@ -1457,6 +1458,46 @@ class DatasetExplorerManager:
             splits_by_subset[sub] = ["all"] + shard_names if len(tars) > 1 else [tars[0].stem]
         return subsets, splits_by_subset, tars_by_subset
 
+    @classmethod
+    def _is_audio_dir(cls, p: Path) -> bool:
+        """Detect plain audio folder datasets (e.g. musan/{music,noise,speech}/**/*.wav)."""
+        if not p.is_dir():
+            return False
+        exts = cls._WDS_AUDIO_EXTS
+        # Fast bounded BFS (up to 4 levels, stops immediately on first audio file)
+        queue: List[Tuple[Path, int]] = [(p, 0)]
+        checked_dirs = 0
+        while queue and checked_dirs < 200:
+            cur, depth = queue.pop(0)
+            checked_dirs += 1
+            try:
+                for entry in cur.iterdir():
+                    if entry.name.startswith("."):
+                        continue
+                    if entry.is_file() and entry.suffix.lower() in exts:
+                        return True
+                    if entry.is_dir() and depth < 4:
+                        queue.append((entry, depth + 1))
+            except OSError:
+                continue
+        return False
+
+    @classmethod
+    def _scan_audio_dir_splits(cls, root: Path) -> List[str]:
+        """List top-level category subdirs containing audio (e.g. music, noise, speech) + 'all'."""
+        cats: List[str] = []
+        try:
+            for child in sorted(root.iterdir()):
+                if child.is_dir() and not child.name.startswith(".") and cls._is_audio_dir(child):
+                    cats.append(child.name)
+        except OSError:
+            pass
+        if len(cats) > 1:
+            return ["all"] + cats
+        if len(cats) == 1:
+            return cats
+        return ["all"]
+
     def _register_path(
         self,
         discovered: Dict[str, Dict[str, Any]],
@@ -1508,6 +1549,9 @@ class DatasetExplorerManager:
                     return
         if self._is_wds_tar_dir(p):
             discovered[name] = {"id": name, "name": name, "kind": "wds_tar", "path": str(p)}
+            return
+        if self._is_audio_dir(p):
+            discovered[name] = {"id": name, "name": name, "kind": "audio_dir", "path": str(p)}
             return
 
     def refresh_datasets(self) -> List[Dict[str, Any]]:
@@ -1621,6 +1665,16 @@ class DatasetExplorerManager:
                 "subsets": subsets or ["default"],
                 "splits_by_subset": splits_by_subset or {"default": ["all"]},
             }
+        elif kind == "audio_dir":
+            splits = self._scan_audio_dir_splits(path)
+            info = {
+                "id": ds_id,
+                "name": meta["name"],
+                "kind": "audio_dir",
+                "path": str(path),
+                "subsets": ["default"],
+                "splits_by_subset": {"default": splits},
+            }
         else:
             import datasets
 
@@ -1712,19 +1766,31 @@ class DatasetExplorerManager:
             elif direct_arrows:
                 ds = datasets.load_dataset("arrow", data_files=direct_arrows, split="train")
             else:
-                kwargs: Dict[str, Any] = {"split": split}
-                if subset and subset != "default":
-                    kwargs["name"] = subset
-                ds = datasets.load_dataset(str(path), **kwargs)
+                # Direct parquet/arrow fast path for flat or data/*.parquet repos (e.g. corypaik/musan)
+                flat_parquets = sorted(str(f) for f in (path / "data").glob(f"{split}*.parquet")) if (path / "data").is_dir() else []
+                if not flat_parquets and (path / "data").is_dir():
+                    flat_parquets = sorted(str(f) for f in (path / "data").glob("*.parquet"))
+                if not flat_parquets:
+                    flat_parquets = sorted(str(f) for f in path.glob(f"{split}*.parquet"))
+                if flat_parquets:
+                    ds = datasets.load_dataset("parquet", data_files=flat_parquets, split="train")
+                else:
+                    kwargs: Dict[str, Any] = {"split": split}
+                    if subset and subset != "default":
+                        kwargs["name"] = subset
+                    ds = datasets.load_dataset(str(path), **kwargs)
 
         features = getattr(ds, "features", None)
         audio_col: Optional[str] = None
+        class_label_maps: Dict[str, List[str]] = {}
         if features and hasattr(ds, "cast_column"):
             for col_name, feat in list(features.items()):
                 if isinstance(feat, datasets.Audio):
                     ds = ds.cast_column(col_name, datasets.Audio(decode=False))
                     if audio_col is None:
                         audio_col = col_name
+                elif isinstance(feat, datasets.ClassLabel) and getattr(feat, "names", None):
+                    class_label_maps[col_name] = list(feat.names)
 
         col_names = list(getattr(ds, "column_names", []) or [])
         if audio_col is None and "audio" in col_names:
@@ -1747,6 +1813,10 @@ class DatasetExplorerManager:
         if sample_n > 0 and tag_cols:
             sample_table = ds.select(range(sample_n))
             for col in tag_cols:
+                cl_names = class_label_maps.get(col)
+                if cl_names:
+                    tag_values[col] = sorted(cl_names)
+                    continue
                 vals = sample_table[col]
                 uniq: List[str] = []
                 seen = set()
@@ -1771,6 +1841,7 @@ class DatasetExplorerManager:
             "non_audio_cols": non_audio_cols,
             "tag_cols": tag_cols,
             "tag_values": tag_values,
+            "class_label_maps": class_label_maps,
         }
         with self._lock:
             self._hf_split_cache[key] = entry
@@ -2147,6 +2218,139 @@ class DatasetExplorerManager:
             "items": items,
         }
 
+    def _get_audio_dir_files(self, ds_id: str, split: str) -> List[Path]:
+        key = (ds_id, split)
+        with self._lock:
+            cached = self._audio_dir_files_cache.get(key)
+        if cached is not None:
+            return cached
+
+        info = self.get_dataset_info(ds_id)
+        root = Path(info["path"])
+        target = root if (not split or split == "all") else (root / split)
+        if not target.is_dir():
+            target = root
+
+        exts = self._WDS_AUDIO_EXTS
+        files: List[Path] = []
+        for dirpath, dirnames, filenames in os.walk(target):
+            dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+            for fn in sorted(filenames):
+                if Path(fn).suffix.lower() in exts:
+                    files.append(Path(dirpath) / fn)
+
+        with self._lock:
+            self._audio_dir_files_cache[key] = files
+        return files
+
+    def _query_audio_dir_items(
+        self,
+        *,
+        ds_id: str,
+        subset: str,
+        split: str,
+        cursor: int,
+        limit: int,
+        q: str,
+        t_col: str,
+        t_val: str,
+        random_sample: bool,
+    ) -> Dict[str, Any]:
+        info = self.get_dataset_info(ds_id)
+        root = Path(info["path"])
+        files = self._get_audio_dir_files(ds_id, split)
+        total = len(files)
+
+        # Build tag options (category = top-level dir, subdir = 2nd-level dir, ext = suffix)
+        cats: set = set()
+        subdirs: set = set()
+        exts: set = set()
+        for fp in files[:2000]:
+            rel = fp.relative_to(root)
+            parts = rel.parts
+            if len(parts) >= 2:
+                cats.add(parts[0])
+            if len(parts) >= 3:
+                subdirs.add(parts[1])
+            exts.add(fp.suffix.lower().lstrip("."))
+
+        tag_cols = [c for c, s in (("category", cats), ("subdir", subdirs), ("ext", exts)) if s]
+        tag_values: Dict[str, List[str]] = {}
+        if cats:
+            tag_values["category"] = sorted(cats)[:50]
+        if subdirs:
+            tag_values["subdir"] = sorted(subdirs)[:50]
+        if exts:
+            tag_values["ext"] = sorted(exts)[:50]
+
+        def _make_item(idx: int, fp: Path) -> Dict[str, Any]:
+            rel = fp.relative_to(root)
+            parts = rel.parts
+            tags: Dict[str, str] = {}
+            if len(parts) >= 2:
+                tags["category"] = parts[0]
+            if len(parts) >= 3:
+                tags["subdir"] = parts[1]
+            tags["ext"] = fp.suffix.lower().lstrip(".")
+            return {
+                "row_idx": idx,
+                "id": str(rel).replace("\\", "/"),
+                "text": fp.stem,
+                "alt_texts": {},
+                "duration": None,
+                "tags": tags,
+                "has_segment": False,
+                "start": None,
+                "end": None,
+                "channel": None,
+            }
+
+        items: List[Dict[str, Any]] = []
+        if random_sample and total > 0 and not q and not (t_col and t_val):
+            chosen = sorted(random.sample(range(total), min(limit, total)))
+            items = [_make_item(i, files[i]) for i in chosen]
+            return {
+                "ds_id": ds_id,
+                "subset": subset,
+                "split": split,
+                "total_rows": total,
+                "cursor": 0,
+                "next_cursor": 0,
+                "scanned_to": total,
+                "has_more": True,
+                "tag_cols": tag_cols,
+                "tag_values": tag_values,
+                "items": items,
+            }
+
+        pos = cursor
+        while pos < total and len(items) < limit:
+            fp = files[pos]
+            it = _make_item(pos, fp)
+            pos += 1
+            if t_col and t_val:
+                cell = it["tags"].get(t_col)
+                if cell is None or t_val not in str(cell).lower():
+                    continue
+            if q:
+                if q not in it["id"].lower() and q not in it["text"].lower():
+                    continue
+            items.append(it)
+
+        return {
+            "ds_id": ds_id,
+            "subset": subset,
+            "split": split,
+            "total_rows": total,
+            "cursor": cursor,
+            "next_cursor": pos,
+            "scanned_to": pos,
+            "has_more": pos < total,
+            "tag_cols": tag_cols,
+            "tag_values": tag_values,
+            "items": items,
+        }
+
     def _compute_split_sig(self, info: Dict[str, Any], subset: str, split: str) -> str:
         """Build a stable cache signature for a split based on file paths, sizes, and mtimes."""
         kind = info["kind"]
@@ -2158,6 +2362,10 @@ class DatasetExplorerManager:
             tars = self._resolve_wds_tars(info["id"], subset, split)
             sig_parts = [f"{t.name}:{t.stat().st_size}:{t.stat().st_mtime_ns}" for t in tars[:64]]
             return f"wds|{info['path']}|{subset}|{split}|{len(tars)}|{'|'.join(sig_parts)}"
+        if kind == "audio_dir":
+            files = self._get_audio_dir_files(info["id"], split)
+            sig_parts = [f"{f.name}:{f.stat().st_size}" for f in files[:32]]
+            return f"audio_dir|{info['path']}|{split}|{len(files)}|{'|'.join(sig_parts)}"
         p = Path(info["path"]).resolve()
         split_dir = p / subset / split
         if split_dir.is_dir():
@@ -2300,6 +2508,15 @@ class DatasetExplorerManager:
                         total_rows += r_n
                         counted_rows += c_n
                         total_seconds += s_n
+            elif info["kind"] == "audio_dir":
+                source = "audio_header"
+                files = self._get_audio_dir_files(ds_id, split)
+                total_rows = len(files)
+                with ThreadPoolExecutor(max_workers=8) as ex:
+                    for d_sec in ex.map(_probe_audio_duration_fast, files):
+                        if d_sec is not None and d_sec > 0:
+                            total_seconds += d_sec
+                            counted_rows += 1
             else:
                 entry = self._get_hf_split(ds_id, subset, split)
                 ds = entry["ds"]
@@ -2434,6 +2651,18 @@ class DatasetExplorerManager:
                 t_val=t_val,
                 random_sample=random_sample,
             )
+        if info["kind"] == "audio_dir":
+            return self._query_audio_dir_items(
+                ds_id=ds_id,
+                subset=subset,
+                split=split,
+                cursor=cursor,
+                limit=limit,
+                q=q,
+                t_col=t_col,
+                t_val=t_val,
+                random_sample=random_sample,
+            )
 
         entry = self._get_hf_split(ds_id, subset, split)
         ds = entry["ds"]
@@ -2442,6 +2671,17 @@ class DatasetExplorerManager:
         text_col = entry["text_col"]
         tag_cols = entry["tag_cols"]
         non_audio_cols = entry["non_audio_cols"]
+        class_label_maps = entry.get("class_label_maps") or {}
+
+        def _decode_row_labels(row_obj: Mapping[str, Any]) -> Dict[str, Any]:
+            if not class_label_maps:
+                return dict(row_obj)
+            out = dict(row_obj)
+            for col_k, names_list in class_label_maps.items():
+                v = out.get(col_k)
+                if isinstance(v, int) and 0 <= v < len(names_list):
+                    out[col_k] = names_list[v]
+            return out
 
         # Drop audio column from projection so Arrow never touches audio bytes during browse/search!
         meta_ds = ds.select_columns(non_audio_cols) if non_audio_cols else ds
@@ -2457,7 +2697,7 @@ class DatasetExplorerManager:
                 items.append(
                     self._format_row_item(
                         row_idx=row_idx,
-                        row=batch[idx_pos],
+                        row=_decode_row_labels(batch[idx_pos]),
                         id_col=id_col,
                         text_col=text_col,
                         tag_cols=tag_cols,
@@ -2474,7 +2714,7 @@ class DatasetExplorerManager:
                     items.append(
                         self._format_row_item(
                             row_idx=cursor + offset,
-                            row=batch[offset],
+                            row=_decode_row_labels(batch[offset]),
                             id_col=id_col,
                             text_col=text_col,
                             tag_cols=tag_cols,
@@ -2495,18 +2735,24 @@ class DatasetExplorerManager:
                 for local_i in range(n_chunk):
                     if t_col and t_val:
                         cell = chunk_cols.get(t_col, [None] * n_chunk)[local_i]
+                        cl_names = class_label_maps.get(t_col)
+                        if cl_names and isinstance(cell, int) and 0 <= cell < len(cl_names):
+                            cell = cl_names[cell]
                         if cell is None or t_val not in str(cell).lower():
                             continue
                     if q:
                         matched = False
-                        for col_vals in chunk_cols.values():
+                        for col_k, col_vals in chunk_cols.items():
                             v = col_vals[local_i]
+                            cl_names = class_label_maps.get(col_k)
+                            if cl_names and isinstance(v, int) and 0 <= v < len(cl_names):
+                                v = cl_names[v]
                             if v is not None and q in str(v).lower():
                                 matched = True
                                 break
                         if not matched:
                             continue
-                    row_dict = {c: chunk_cols[c][local_i] for c in chunk_cols}
+                    row_dict = _decode_row_labels({c: chunk_cols[c][local_i] for c in chunk_cols})
                     items.append(
                         self._format_row_item(
                             row_idx=pos + local_i,
@@ -2823,6 +3069,26 @@ class DatasetExplorerManager:
             fname = f"{rec['stem']}{rec['audio_ext'] or '.mp3'}"
             mime, _ = _detect_audio_mime_and_ext(data, fname)
             result = (data, mime, fname)
+        elif info["kind"] == "audio_dir":
+            files = self._get_audio_dir_files(ds_id, split)
+            if not (0 <= int(row_idx) < len(files)):
+                raise FileNotFoundError(f"Audio index {row_idx} out of range (len={len(files)}).")
+            ap = files[int(row_idx)]
+            file_size = ap.stat().st_size
+            if file_size > _STREAM_FILE_THRESHOLD_BYTES:
+                with ap.open("rb") as af:
+                    head = af.read(64)
+                mime, _ = _detect_audio_mime_and_ext(head, ap.name)
+                return {
+                    "kind": "file",
+                    "path": ap,
+                    "size": file_size,
+                    "mime": mime,
+                    "fname": ap.name,
+                }
+            data = ap.read_bytes()
+            mime, _ = _detect_audio_mime_and_ext(data, ap.name)
+            result = (data, mime, ap.name)
         else:
             entry = self._get_hf_split(ds_id, subset, split)
             ds = entry["ds"]
