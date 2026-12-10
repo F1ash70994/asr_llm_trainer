@@ -209,6 +209,7 @@ class CheckpointManager:
         cfg: Optional[Mapping[str, Any]] = None,
         global_step: int,
         epoch: int,
+        batches_in_epoch: Optional[int] = None,
         best_val_loss: Optional[float] = None,
         tag: Optional[str] = None,
         is_best: bool = False,
@@ -288,6 +289,7 @@ class CheckpointManager:
             metadata = {
                 "global_step": int(global_step),
                 "epoch": int(epoch),
+                "batches_in_epoch": int(batches_in_epoch) if batches_in_epoch is not None else None,
                 "best_val_loss": best_val_loss,
                 "saved_components": saved_components,
                 "freeze_cfg": raw_model.freeze_cfg,
@@ -301,6 +303,7 @@ class CheckpointManager:
                 trainer_state = {
                     "global_step": int(global_step),
                     "epoch": int(epoch),
+                    "batches_in_epoch": int(batches_in_epoch) if batches_in_epoch is not None else None,
                     "best_val_loss": best_val_loss,
                     "optimizer": parallel_engine.optimizer.state_dict(),
                     "scheduler": parallel_engine.scheduler.state_dict(),
@@ -401,5 +404,6 @@ class CheckpointManager:
         return {
             "global_step": int(state.get("global_step", 0)),
             "epoch": int(state.get("epoch", 0)),
+            "batches_in_epoch": state.get("batches_in_epoch"),
             "best_val_loss": state.get("best_val_loss"),
         }

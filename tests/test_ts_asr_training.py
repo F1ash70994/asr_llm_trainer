@@ -542,3 +542,36 @@ def test_read_hf_column_avoids_per_row_lazy_indexing() -> None:
 
     assert read_hf_column(_SelectedHF(), "id") == ["u1", "u3"]
     assert lazy_col.per_item_calls == 0
+
+
+def test_sampler_exact_resume_skip_batches() -> None:
+    """Verify index-level skip_batches yields exact remaining suffix and resets on next epoch."""
+    from src.data.sampler import DistributedLengthGroupedSampler
+
+    durations = [2.0 + (i % 7) for i in range(40)]
+    sampler = DistributedLengthGroupedSampler(
+        durations,
+        max_audio_seconds_per_batch=15.0,
+        max_batch_size=4,
+        num_replicas=2,
+        rank=0,
+        shuffle=True,
+        seed=42,
+    )
+    sampler.set_epoch(0)
+    full_epoch0 = list(sampler)
+    assert len(full_epoch0) >= 4
+
+    # Simulate resuming after 2 batches in Epoch 0
+    sampler.set_epoch(0)
+    sampler.set_skip_batches(2)
+    assert len(sampler) == len(full_epoch0) - 2
+    resumed_epoch0 = list(sampler)
+    assert resumed_epoch0 == full_epoch0[2:]
+
+    # Next epoch resets skip_batches automatically
+    sampler.set_epoch(1)
+    epoch1_first = list(sampler)
+    sampler.set_epoch(1)
+    assert list(sampler) == epoch1_first
+    assert len(epoch1_first) == len(full_epoch0)

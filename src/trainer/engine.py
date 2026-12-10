@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import logging
 import math
 from typing import Any, Dict, Mapping, Optional
@@ -69,6 +70,7 @@ class TrainerEngine:
         self.global_step: int = 0
         self.start_epoch: int = 0
         self.best_val_loss: Optional[float] = None
+        self._resume_skip_batches: int = 0
 
         # Optional Stage-N -> Stage-(N+1) weight transfer
         init_ckpt = self.train_cfg.get("init_from_checkpoint")
@@ -83,6 +85,21 @@ class TrainerEngine:
             self.global_step = int(restored.get("global_step", 0))
             self.start_epoch = int(restored.get("epoch", 0))
             self.best_val_loss = restored.get("best_val_loss")
+            saved_batches = restored.get("batches_in_epoch")
+            if saved_batches is not None:
+                self._resume_skip_batches = max(0, int(saved_batches))
+            elif self.global_step > 0:
+                # Backward-compatible inference for checkpoints saved before batches_in_epoch existed
+                try:
+                    batches_per_epoch = len(self.train_loader)
+                except TypeError:
+                    batches_per_epoch = 0
+                if batches_per_epoch > 0:
+                    steps_per_epoch = max(1, math.ceil(batches_per_epoch / self.grad_accum_steps))
+                    steps_done = max(0, self.global_step - self.start_epoch * steps_per_epoch)
+                    self._resume_skip_batches = min(
+                        batches_per_epoch, steps_done * self.grad_accum_steps
+                    )
 
         if bool(self.train_cfg.get("torch_compile", False)) and not self.parallel.is_deepspeed:
             try:
@@ -169,10 +186,37 @@ class TrainerEngine:
                 if self.max_steps > 0 and self.global_step >= self.max_steps:
                     break
                 self._set_epoch(epoch)
+                skip_this_epoch = 0
+                loader_iter: Any = self.train_loader
+                if epoch == self.start_epoch and self._resume_skip_batches > 0:
+                    skip_this_epoch = self._resume_skip_batches
+                    self._resume_skip_batches = 0
+                    batch_sampler = getattr(self.train_loader, "batch_sampler", None)
+                    if batch_sampler is not None and hasattr(batch_sampler, "set_skip_batches"):
+                        batch_sampler.set_skip_batches(skip_this_epoch)
+                        if is_main_process():
+                            logger.info(
+                                "Resuming Epoch %d from global_step=%d: skipped %d batches at index level.",
+                                epoch + 1,
+                                self.global_step,
+                                skip_this_epoch,
+                            )
+                    else:
+                        loader_iter = itertools.islice(self.train_loader, skip_this_epoch, None)
+                        if is_main_process():
+                            logger.info(
+                                "Resuming Epoch %d from global_step=%d: fast-forwarding %d batches.",
+                                epoch + 1,
+                                self.global_step,
+                                skip_this_epoch,
+                            )
+
                 if is_main_process():
                     logger.info("========== Epoch %d / %d ==========", epoch + 1, self.max_epochs)
 
-                for raw_batch in self.train_loader:
+                batches_in_epoch = skip_this_epoch
+                for raw_batch in loader_iter:
+                    batches_in_epoch += 1
                     micro_step += 1
                     is_accum_boundary = (micro_step % self.grad_accum_steps) == 0
 
@@ -272,6 +316,7 @@ class TrainerEngine:
                             cfg=self.cfg,
                             global_step=self.global_step,
                             epoch=epoch,
+                            batches_in_epoch=batches_in_epoch,
                             best_val_loss=self.best_val_loss,
                             is_best=is_best,
                         )
@@ -316,6 +361,7 @@ class TrainerEngine:
                             cfg=self.cfg,
                             global_step=self.global_step,
                             epoch=epoch + 1,
+                            batches_in_epoch=0,
                             best_val_loss=self.best_val_loss,
                             is_best=True,
                         )
@@ -329,6 +375,7 @@ class TrainerEngine:
                 cfg=self.cfg,
                 global_step=self.global_step,
                 epoch=self.max_epochs,
+                batches_in_epoch=0,
                 best_val_loss=self.best_val_loss,
                 tag="final",
             )

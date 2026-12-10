@@ -57,13 +57,19 @@ class DistributedLengthGroupedSampler(Sampler[List[int]]):
         self.mega_batch_mult = max(1, int(mega_batch_mult))
         self.drop_last = bool(drop_last)
         self.epoch = 0
+        self._skip_batches = 0
 
         self._rank_batches: List[List[int]] = []
         self._rebuild_batches()
 
     def set_epoch(self, epoch: int) -> None:
         self.epoch = int(epoch)
+        self._skip_batches = 0
         self._rebuild_batches()
+
+    def set_skip_batches(self, skip_batches: int) -> None:
+        """Skip the first ``skip_batches`` batches in the current epoch (O(1) index-level resume)."""
+        self._skip_batches = max(0, min(int(skip_batches), len(self._rank_batches)))
 
     def _pack_sorted_indices(self, sorted_indices: List[int]) -> List[List[int]]:
         batches: List[List[int]] = []
@@ -145,10 +151,12 @@ class DistributedLengthGroupedSampler(Sampler[List[int]]):
         self._rank_batches = [sb[self.rank] for sb in super_batches]
 
     def __iter__(self) -> Iterator[List[int]]:
+        if self._skip_batches > 0:
+            return iter(self._rank_batches[self._skip_batches :])
         return iter(self._rank_batches)
 
     def __len__(self) -> int:
-        return len(self._rank_batches)
+        return max(0, len(self._rank_batches) - self._skip_batches)
 
 
 class DistributedSortedEvalSampler(Sampler[int]):
