@@ -144,7 +144,7 @@ def main() -> None:
     parser.add_argument(
         "--eval_root",
         type=str,
-        default="outputs/ts_baselines",
+        default="outputs/ts_asr",
         help="Root directory containing per-run subdirectories with eval_summary.json.",
     )
     parser.add_argument(

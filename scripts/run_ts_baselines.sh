@@ -16,7 +16,7 @@ export HF_HUB_ENABLE_HF_TRANSFER="${HF_HUB_ENABLE_HF_TRANSFER:-1}"
 NPROC="${NPROC:-1}"
 NUM_SAMPLES="${NUM_SAMPLES:-100}"
 BATCH_SIZE="${BATCH_SIZE:-8}"
-OUT_ROOT="${OUT_ROOT:-outputs/ts_baselines}"
+OUT_ROOT="${OUT_ROOT:-outputs/ts_asr/ts_baselines}"
 PYTHON_BIN="${PYTHON_BIN:-python}"
 
 AISHELL_PATH="${AISHELL_PATH:-/lizhou/data/AISHELL-1}"

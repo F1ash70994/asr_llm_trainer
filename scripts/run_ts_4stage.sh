@@ -19,6 +19,7 @@ export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:T
 
 NPROC="${NPROC:-2}"
 EXP_NAME="${EXP_NAME:-cocktail_ts_seg}"
+OUT_ROOT="${OUT_ROOT:-outputs/ts_asr}"
 START_STAGE="${START_STAGE:-1}"
 END_STAGE="${END_STAGE:-4}"
 PARALLEL_CFG="${PARALLEL_CFG:-configs/parallel/ddp.yaml}"
@@ -53,7 +54,7 @@ eval_checkpoint() {
       --data_cfg configs/eval/ts_asr_zh.yaml \
       --override "${MODEL_OVERRIDES[@]}" data.eval.concat_mode=segment data.eval.manifest_path=data/ts_eval_aishell/all_eval.jsonl \
       --batch_size 16 \
-      --output_dir "outputs/ts_ours/${tag}_zh"
+      --output_dir "${OUT_ROOT}/${tag}_zh"
   fi
   if [[ -f data/ts_eval_librispeech/all_eval.jsonl ]]; then
     ${LAUNCH} scripts/eval.py \
@@ -62,7 +63,7 @@ eval_checkpoint() {
       --data_cfg configs/eval/ts_asr_en.yaml \
       --override "${MODEL_OVERRIDES[@]}" data.eval.concat_mode=segment data.eval.manifest_path=data/ts_eval_librispeech/all_eval.jsonl \
       --batch_size 16 \
-      --output_dir "outputs/ts_ours/${tag}_en"
+      --output_dir "${OUT_ROOT}/${tag}_en"
   fi
 }
 
@@ -160,6 +161,6 @@ if [[ "${START_STAGE}" -le 4 && "${END_STAGE}" -ge 4 ]]; then
   eval_checkpoint "checkpoints/ts_stage4_grpo/final" "stage4b_grpo"
 fi
 
-if [[ -d outputs/ts_ours ]]; then
-  ${PYTHON_BIN} scripts/summarize_ts_eval.py --eval_root outputs/ts_ours
+if [[ -d "${OUT_ROOT}" ]]; then
+  ${PYTHON_BIN} scripts/summarize_ts_eval.py --eval_root "${OUT_ROOT}"
 fi
