@@ -45,6 +45,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import urllib.parse
@@ -1375,6 +1376,8 @@ class DatasetExplorerManager:
         # jsonl_path_str -> {"mtime", "offsets": [byte_offset_every_stride], "stride", "total": Optional[int], "tag_cols", "tag_values"}
         self._jsonl_meta_cache: Dict[str, Dict[str, Any]] = {}
         self._jsonl_audio_dir_cache: Dict[str, Path] = {}
+        self._wds_tar_index_cache: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+        self._wds_tars_cache: Dict[str, Dict[str, List[Path]]] = {}
         self._stats_cache: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
         self._stats_locks: Dict[Tuple[str, str, str], threading.Lock] = {}
         self._audio_cache: "OrderedDict[Tuple[str, str, str, int], Tuple[bytes, str, str]]" = OrderedDict()
@@ -1408,6 +1411,52 @@ class DatasetExplorerManager:
                     return True
         return False
 
+    @staticmethod
+    def _is_wds_tar_dir(p: Path) -> bool:
+        """Detect WebDataset .tar directories (e.g. Emilia/EN/*.tar, Emilia/ZH/*.tar, up to 3 levels)."""
+        if not p.is_dir():
+            return False
+        if any(p.glob("*.tar")):
+            return True
+        skip_names = {"wav", "wavs", "audio", "audios", "flac", "mp3", "clips"}
+        for sub1 in p.iterdir():
+            if not sub1.is_dir() or sub1.name.startswith(".") or sub1.name.lower() in skip_names:
+                continue
+            if any(sub1.glob("*.tar")):
+                return True
+            for sub2 in sub1.iterdir():
+                if not sub2.is_dir() or sub2.name.startswith(".") or sub2.name.lower() in skip_names:
+                    continue
+                if any(sub2.glob("*.tar")):
+                    return True
+        return False
+
+    @staticmethod
+    def _scan_wds_tar_layout(path: Path) -> Tuple[List[str], Dict[str, List[str]], Dict[str, List[Path]]]:
+        """Group all .tar shards under a WebDataset directory by relative parent folder (e.g. EN, ZH)."""
+        if path.is_file() and path.suffix.lower() == ".tar":
+            return ["default"], {"default": ["all"]}, {"default": [path]}
+
+        tars_by_subset: Dict[str, List[Path]] = {}
+        for dirpath, dirnames, filenames in os.walk(path):
+            # Prune hidden directories (.cache, .git, etc.)
+            dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+            tar_files = sorted(Path(dirpath) / fn for fn in filenames if fn.lower().endswith(".tar"))
+            if not tar_files:
+                continue
+            rel = Path(dirpath).relative_to(path)
+            sub_name = "default" if str(rel) == "." else str(rel).replace("\\", "/")
+            tars_by_subset.setdefault(sub_name, []).extend(tar_files)
+
+        subsets = sorted(tars_by_subset.keys())
+        splits_by_subset: Dict[str, List[str]] = {}
+        for sub in subsets:
+            tars = tars_by_subset[sub]
+            # Always put 'all' first to browse across all shards lazily, plus individual shard names (capped at 100)
+            shard_names = [t.stem for t in tars[:100]]
+            splits_by_subset[sub] = ["all"] + shard_names if len(tars) > 1 else [tars[0].stem]
+        return subsets, splits_by_subset, tars_by_subset
+
     def _register_path(
         self,
         discovered: Dict[str, Dict[str, Any]],
@@ -1429,6 +1478,10 @@ class DatasetExplorerManager:
         if p.is_file() and p.suffix.lower() in {".parquet", ".arrow"}:
             ds_id = f"{p.parent.name}/{p.name}"
             discovered[ds_id] = {"id": ds_id, "name": ds_id, "kind": "hf", "path": str(p)}
+            return
+        if p.is_file() and p.suffix.lower() == ".tar":
+            ds_id = f"{p.parent.name}/{p.name}"
+            discovered[ds_id] = {"id": ds_id, "name": ds_id, "kind": "wds_tar", "path": str(p)}
             return
         if not p.is_dir():
             return
@@ -1453,6 +1506,9 @@ class DatasetExplorerManager:
                 if any(sub.glob("*.jsonl")):
                     discovered[name] = {"id": name, "name": name, "kind": "jsonl_dir", "path": str(sub)}
                     return
+        if self._is_wds_tar_dir(p):
+            discovered[name] = {"id": name, "name": name, "kind": "wds_tar", "path": str(p)}
+            return
 
     def refresh_datasets(self) -> List[Dict[str, Any]]:
         discovered: Dict[str, Dict[str, Any]] = {}
@@ -1552,6 +1608,18 @@ class DatasetExplorerManager:
                 "path": str(path),
                 "subsets": ["default"],
                 "splits_by_subset": {"default": splits},
+            }
+        elif kind == "wds_tar":
+            subsets, splits_by_subset, tars_by_subset = self._scan_wds_tar_layout(path)
+            with self._lock:
+                self._wds_tars_cache[ds_id] = tars_by_subset
+            info = {
+                "id": ds_id,
+                "name": meta["name"],
+                "kind": "wds_tar",
+                "path": str(path),
+                "subsets": subsets or ["default"],
+                "splits_by_subset": splits_by_subset or {"default": ["all"]},
             }
         else:
             import datasets
@@ -1821,6 +1889,264 @@ class DatasetExplorerManager:
                 out["channel"] = seg["channel"]
         return out
 
+    _WDS_AUDIO_EXTS = {".mp3", ".wav", ".flac", ".ogg", ".opus", ".m4a", ".aac"}
+    _WDS_TAR_STRIDE = 1_000_000
+
+    def _resolve_wds_tars(self, ds_id: str, subset: str, split: str) -> List[Path]:
+        self.get_dataset_info(ds_id)
+        with self._lock:
+            tars_map = self._wds_tars_cache.get(ds_id, {})
+        tars = tars_map.get(subset)
+        if not tars and tars_map:
+            tars = next(iter(tars_map.values()))
+        if not tars:
+            raise FileNotFoundError(f"No .tar shards found for dataset '{ds_id}' subset '{subset}'.")
+        if split and split != "all":
+            matched = [t for t in tars if t.stem == split]
+            if matched:
+                return matched
+        return list(tars)
+
+    def _get_wds_tar_index(self, tar_path: Path) -> Dict[str, Any]:
+        """Header-only scan of a WebDataset .tar shard (no extraction, ~15ms per 500MB tar)."""
+        key = str(tar_path)
+        mtime = tar_path.stat().st_mtime_ns
+        with self._lock:
+            cached = self._wds_tar_index_cache.get(key)
+            if cached is not None and cached["mtime"] == mtime:
+                self._wds_tar_index_cache.move_to_end(key)
+                return cached
+
+        # Pair audio + json + txt members by stem (preserving order of first appearance)
+        by_stem: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+        with tarfile.open(tar_path, "r:") as tf:
+            for member in tf:
+                if not member.isfile():
+                    continue
+                mname = member.name
+                if mname.startswith("./"):
+                    mname = mname[2:]
+                p_mem = Path(mname)
+                ext = p_mem.suffix.lower()
+                stem = str(p_mem.with_suffix(""))
+                rec = by_stem.get(stem)
+                if rec is None:
+                    rec = {
+                        "stem": p_mem.stem,
+                        "audio_offset": -1,
+                        "audio_size": 0,
+                        "audio_ext": "",
+                        "json_offset": -1,
+                        "json_size": 0,
+                        "txt_offset": -1,
+                        "txt_size": 0,
+                    }
+                    by_stem[stem] = rec
+                if ext in self._WDS_AUDIO_EXTS and rec["audio_offset"] < 0:
+                    rec["audio_offset"] = member.offset_data
+                    rec["audio_size"] = member.size
+                    rec["audio_ext"] = ext
+                elif ext == ".json" and rec["json_offset"] < 0:
+                    rec["json_offset"] = member.offset_data
+                    rec["json_size"] = member.size
+                elif ext == ".txt" and rec["txt_offset"] < 0:
+                    rec["txt_offset"] = member.offset_data
+                    rec["txt_size"] = member.size
+
+        entries = [r for r in by_stem.values() if r["audio_offset"] >= 0]
+
+        # Sample up to 200 JSONs to auto-discover tag columns & values (lazy!)
+        tag_cols_set = set()
+        tag_values: Dict[str, List[str]] = {}
+        seen_per_col: Dict[str, set] = {}
+        if entries:
+            with tar_path.open("rb") as f:
+                for rec in entries[:200]:
+                    if rec["json_offset"] < 0 or rec["json_size"] <= 0:
+                        continue
+                    f.seek(rec["json_offset"])
+                    raw = f.read(rec["json_size"])
+                    try:
+                        obj = json.loads(raw.decode("utf-8", errors="ignore"))
+                    except Exception:
+                        continue
+                    if isinstance(obj, dict):
+                        for k, v in obj.items():
+                            if (
+                                k in self._SKIP_TAG_COLS
+                                or k in self._TEXT_PRIORITY
+                                or k in self._ID_PRIORITY
+                                or k in {"duration", "wav"}
+                            ):
+                                continue
+                            if isinstance(v, (str, int, float, bool)):
+                                tag_cols_set.add(k)
+                                s = seen_per_col.setdefault(k, set())
+                                sv = str(v).strip()
+                                if sv and sv not in s and len(s) < 50:
+                                    s.add(sv)
+                                    tag_values.setdefault(k, []).append(sv)
+        for k in tag_values:
+            tag_values[k].sort()
+
+        idx_obj = {
+            "mtime": mtime,
+            "entries": entries,
+            "tag_cols": sorted(tag_cols_set),
+            "tag_values": tag_values,
+        }
+        with self._lock:
+            self._wds_tar_index_cache[key] = idx_obj
+            self._wds_tar_index_cache.move_to_end(key)
+            while len(self._wds_tar_index_cache) > 64:
+                self._wds_tar_index_cache.popitem(last=False)
+        return idx_obj
+
+    @staticmethod
+    def _read_wds_entry_meta(fh: Any, rec: Dict[str, Any]) -> Dict[str, Any]:
+        obj: Dict[str, Any] = {}
+        if rec["json_offset"] >= 0 and rec["json_size"] > 0:
+            fh.seek(rec["json_offset"])
+            raw = fh.read(rec["json_size"])
+            try:
+                parsed = json.loads(raw.decode("utf-8", errors="ignore"))
+                if isinstance(parsed, dict):
+                    obj = parsed
+            except Exception:
+                pass
+        if not obj.get("text") and rec["txt_offset"] >= 0 and rec["txt_size"] > 0:
+            fh.seek(rec["txt_offset"])
+            obj["text"] = fh.read(rec["txt_size"]).decode("utf-8", errors="ignore").strip()
+        if "id" not in obj:
+            obj["id"] = rec["stem"]
+        return obj
+
+    def _query_wds_items(
+        self,
+        *,
+        ds_id: str,
+        subset: str,
+        split: str,
+        cursor: int,
+        limit: int,
+        q: str,
+        t_col: str,
+        t_val: str,
+        random_sample: bool,
+    ) -> Dict[str, Any]:
+        tars = self._resolve_wds_tars(ds_id, subset, split)
+        n_tars = len(tars)
+        items: List[Dict[str, Any]] = []
+        tag_cols: List[str] = []
+        tag_values: Dict[str, List[str]] = {}
+
+        if random_sample and not q and not (t_col and t_val) and n_tars > 0:
+            chosen_tar_idxs = random.sample(range(n_tars), min(n_tars, 6))
+            pool: List[Tuple[int, int, Path, Dict[str, Any]]] = []
+            for ti in chosen_tar_idxs:
+                tp = tars[ti]
+                tidx = self._get_wds_tar_index(tp)
+                if not tag_cols and tidx["tag_cols"]:
+                    tag_cols = tidx["tag_cols"]
+                    tag_values = tidx["tag_values"]
+                ents = tidx["entries"]
+                if not ents:
+                    continue
+                take = min(len(ents), max(4, (limit * 2) // len(chosen_tar_idxs) + 1))
+                for ei in random.sample(range(len(ents)), take):
+                    pool.append((ti, ei, tp, ents[ei]))
+            random.shuffle(pool)
+            for ti, ei, tp, rec in pool[:limit]:
+                with tp.open("rb") as fh:
+                    obj = self._read_wds_entry_meta(fh, rec)
+                id_k = next((k for k in self._ID_PRIORITY if k in obj), "id")
+                text_k = next((k for k in self._TEXT_PRIORITY if k in obj), "text")
+                items.append(
+                    self._format_row_item(
+                        row_idx=ti * self._WDS_TAR_STRIDE + ei,
+                        row=obj,
+                        id_col=id_k,
+                        text_col=text_k,
+                        tag_cols=tag_cols,
+                    )
+                )
+            return {
+                "ds_id": ds_id,
+                "subset": subset,
+                "split": split,
+                "total_rows": None,
+                "cursor": 0,
+                "next_cursor": 0,
+                "scanned_to": len(items),
+                "has_more": True,
+                "tag_cols": tag_cols,
+                "tag_values": tag_values,
+                "items": items,
+            }
+
+        tar_idx = cursor // self._WDS_TAR_STRIDE
+        entry_idx = cursor % self._WDS_TAR_STRIDE
+        scanned_count = 0
+        next_cursor = cursor
+        has_more = False
+
+        while tar_idx < n_tars and len(items) < limit:
+            tp = tars[tar_idx]
+            tidx = self._get_wds_tar_index(tp)
+            if not tag_cols and tidx["tag_cols"]:
+                tag_cols = tidx["tag_cols"]
+                tag_values = tidx["tag_values"]
+            ents = tidx["entries"]
+            n_ents = len(ents)
+            if entry_idx >= n_ents:
+                tar_idx += 1
+                entry_idx = 0
+                continue
+            with tp.open("rb") as fh:
+                while entry_idx < n_ents and len(items) < limit:
+                    rec = ents[entry_idx]
+                    obj = self._read_wds_entry_meta(fh, rec)
+                    cur_ei = entry_idx
+                    entry_idx += 1
+                    scanned_count += 1
+                    if t_col and t_val:
+                        cell = obj.get(t_col)
+                        if cell is None or t_val not in str(cell).lower():
+                            continue
+                    if q:
+                        if not any(q in str(v).lower() for v in obj.values() if v is not None):
+                            continue
+                    id_k = next((k for k in self._ID_PRIORITY if k in obj), "id")
+                    text_k = next((k for k in self._TEXT_PRIORITY if k in obj), "text")
+                    items.append(
+                        self._format_row_item(
+                            row_idx=tar_idx * self._WDS_TAR_STRIDE + cur_ei,
+                            row=obj,
+                            id_col=id_k,
+                            text_col=text_k,
+                            tag_cols=tag_cols,
+                        )
+                    )
+            if entry_idx >= n_ents:
+                tar_idx += 1
+                entry_idx = 0
+
+        next_cursor = tar_idx * self._WDS_TAR_STRIDE + entry_idx
+        has_more = tar_idx < n_tars
+        return {
+            "ds_id": ds_id,
+            "subset": subset,
+            "split": split,
+            "total_rows": None,
+            "cursor": cursor,
+            "next_cursor": next_cursor,
+            "scanned_to": scanned_count,
+            "has_more": has_more,
+            "tag_cols": tag_cols,
+            "tag_values": tag_values,
+            "items": items,
+        }
+
     def _compute_split_sig(self, info: Dict[str, Any], subset: str, split: str) -> str:
         """Build a stable cache signature for a split based on file paths, sizes, and mtimes."""
         kind = info["kind"]
@@ -1828,6 +2154,10 @@ class DatasetExplorerManager:
             p = self._resolve_jsonl_path(info["id"], split)
             st = p.stat()
             return f"jsonl|{p.resolve()}|{st.st_size}|{st.st_mtime_ns}"
+        if kind == "wds_tar":
+            tars = self._resolve_wds_tars(info["id"], subset, split)
+            sig_parts = [f"{t.name}:{t.stat().st_size}:{t.stat().st_mtime_ns}" for t in tars[:64]]
+            return f"wds|{info['path']}|{subset}|{split}|{len(tars)}|{'|'.join(sig_parts)}"
         p = Path(info["path"]).resolve()
         split_dir = p / subset / split
         if split_dir.is_dir():
@@ -1929,6 +2259,47 @@ class DatasetExplorerManager:
                         if d_sec is not None and d_sec > 0:
                             total_seconds += d_sec
                             counted_rows += 1
+            elif info["kind"] == "wds_tar":
+                tars = self._resolve_wds_tars(ds_id, subset, split)
+
+                def _stat_one_tar(tp: Path) -> Tuple[int, int, float]:
+                    t_rows = 0
+                    t_counted = 0
+                    t_sec = 0.0
+                    try:
+                        tidx = self._get_wds_tar_index(tp)
+                        ents = tidx["entries"]
+                        t_rows = len(ents)
+                        with tp.open("rb") as fh:
+                            for rec in ents:
+                                dur_v: Optional[float] = None
+                                if rec["json_offset"] >= 0 and rec["json_size"] > 0:
+                                    fh.seek(rec["json_offset"])
+                                    try:
+                                        obj = json.loads(fh.read(rec["json_size"]).decode("utf-8", errors="ignore"))
+                                        if isinstance(obj, dict):
+                                            for dk in dur_keys:
+                                                fv = _parse_optional_float(obj.get(dk))
+                                                if fv is not None and fv > 0:
+                                                    dur_v = fv
+                                                    break
+                                    except Exception:
+                                        pass
+                                if dur_v is None and rec["audio_offset"] >= 0 and rec["audio_size"] > 0:
+                                    fh.seek(rec["audio_offset"])
+                                    dur_v = _probe_duration_from_bytes(fh.read(rec["audio_size"]))
+                                if dur_v is not None and dur_v > 0:
+                                    t_sec += dur_v
+                                    t_counted += 1
+                    except Exception:
+                        pass
+                    return t_rows, t_counted, t_sec
+
+                with ThreadPoolExecutor(max_workers=8) as ex:
+                    for r_n, c_n, s_n in ex.map(_stat_one_tar, tars):
+                        total_rows += r_n
+                        counted_rows += c_n
+                        total_seconds += s_n
             else:
                 entry = self._get_hf_split(ds_id, subset, split)
                 ds = entry["ds"]
@@ -2050,6 +2421,18 @@ class DatasetExplorerManager:
                 t_val=t_val,
                 random_sample=random_sample,
                 max_scan=max_scan,
+            )
+        if info["kind"] == "wds_tar":
+            return self._query_wds_items(
+                ds_id=ds_id,
+                subset=subset,
+                split=split,
+                cursor=cursor,
+                limit=limit,
+                q=q,
+                t_col=t_col,
+                t_val=t_val,
+                random_sample=random_sample,
             )
 
         entry = self._get_hf_split(ds_id, subset, split)
@@ -2423,6 +2806,23 @@ class DatasetExplorerManager:
                 data = ap.read_bytes()
                 mime, _ = _detect_audio_mime_and_ext(data, ap.name)
                 result = (data, mime, ap.name)
+        elif info["kind"] == "wds_tar":
+            tars = self._resolve_wds_tars(ds_id, subset, split)
+            tar_idx, entry_idx = divmod(int(row_idx), self._WDS_TAR_STRIDE)
+            if not (0 <= tar_idx < len(tars)):
+                raise FileNotFoundError(f"Tar shard index {tar_idx} out of range (len={len(tars)}).")
+            tp = tars[tar_idx]
+            tidx = self._get_wds_tar_index(tp)
+            ents = tidx["entries"]
+            if not (0 <= entry_idx < len(ents)):
+                raise FileNotFoundError(f"Tar entry index {entry_idx} out of range (len={len(ents)}).")
+            rec = ents[entry_idx]
+            with tp.open("rb") as fh:
+                fh.seek(rec["audio_offset"])
+                data = fh.read(rec["audio_size"])
+            fname = f"{rec['stem']}{rec['audio_ext'] or '.mp3'}"
+            mime, _ = _detect_audio_mime_and_ext(data, fname)
+            result = (data, mime, fname)
         else:
             entry = self._get_hf_split(ds_id, subset, split)
             ds = entry["ds"]
