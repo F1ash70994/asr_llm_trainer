@@ -171,6 +171,7 @@ class CocktailTSASRDataset(RecordAudioDataset):
         skip_feature_extraction: bool = False,
         min_duration: float = 0.0,
         max_duration: Optional[float] = None,
+        max_total_duration: Optional[float] = None,
         is_training: bool = False,
     ) -> None:
         super().__init__(
@@ -191,7 +192,8 @@ class CocktailTSASRDataset(RecordAudioDataset):
         self.ref_min_sec = float(ref_min_sec)
         self.ref_max_sec = float(ref_max_sec) if ref_max_sec is not None else None
         self.skip_feature_extraction = bool(skip_feature_extraction)
-        self.max_total_frames = int(round(max_duration * 100.0)) if max_duration else 3000
+        effective_max_total = max_total_duration or max_duration or 30.0
+        self.max_total_frames = int(round(float(effective_max_total) * 100.0))
         self.audio_root = Path(audio_root) if audio_root else None
         self.field_map = dict(field_map or {})
 
