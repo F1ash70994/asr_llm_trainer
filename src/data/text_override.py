@@ -9,15 +9,19 @@ from typing import Dict, List, Union
 
 logger = logging.getLogger(__name__)
 
+_TEXT_OVERRIDE_CACHE: Dict[str, Dict[str, str]] = {}
+
 
 def load_text_override_map(path: Union[str, Path]) -> Dict[str, str]:
     """Load an ``utt_id -> restored_text`` dictionary from a JSONL/JSON file or directory of manifests.
 
-    Natively supports OpenSLR 145 (LibriSpeech-PC) ``manifests.tar.gz`` extracted directories, where each
-    JSON line has ``{"audio_filepath": ".../103-1240-0000.wav", "text": "Mr. Quilp ..."}``, as well as
-    generic JSONL manifests with ``id`` / ``audio_path`` and ``text`` / ``target`` keys.
+    Results are cached per resolved path within the process so multiple dataset splits sharing the
+    same override directory (e.g. LibriSpeech clean + other) only parse disk files once.
     """
     p = Path(path)
+    cache_key = str(p.resolve()) if p.exists() else str(p)
+    if cache_key in _TEXT_OVERRIDE_CACHE:
+        return _TEXT_OVERRIDE_CACHE[cache_key]
     if not p.exists():
         raise FileNotFoundError(
             f"text_override_path not found: {p}\n"
@@ -68,4 +72,5 @@ def load_text_override_map(path: Union[str, Path]) -> Dict[str, str]:
                     mapping[utt_id] = text_str
 
     logger.info("Loaded %d text override entries from %s (%d file(s)).", len(mapping), p, len(files))
+    _TEXT_OVERRIDE_CACHE[cache_key] = mapping
     return mapping

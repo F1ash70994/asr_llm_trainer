@@ -184,8 +184,8 @@ class HuggingFaceAudioDataset(BaseAudioDataset):
             if not self._within_duration_bounds(dur):
                 continue
             if self._text_override is not None and self.drop_unmatched_text_override:
-                utt_key = Path(str(raw_ids[idx])).stem if raw_ids is not None else f"hf_{idx}"
-                if utt_key not in self._text_override and str(raw_ids[idx] if raw_ids is not None else utt_key) not in self._text_override:
+                raw_id = str(raw_ids[idx]) if raw_ids is not None else f"hf_{idx}"
+                if raw_id not in self._text_override and Path(raw_id).stem not in self._text_override:
                     dropped_unmatched += 1
                     continue
             indices.append(idx)
