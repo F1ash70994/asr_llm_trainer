@@ -19,9 +19,9 @@ lora:
 train:
   output_dir: "checkpoints/ts_stage2_ts_asr"
   init_from_checkpoint: "checkpoints/ts_stage1_align/best"
-  max_epochs: 3
+  max_epochs: 2                           # ~5,700h/epoch (real multi-spk x3 + Emilia + base) -> ~11,400h total
   max_steps: -1
-  grad_accum_steps: 4
+  grad_accum_steps: 3                     # 260s * 3 * 2 GPUs = 1,560s global effective batch/step
   precision: "bf16"
   fp32_master_weights: true               # FP32 master weights + FP32 gradients/optimizer/loss
   save_dtype: "bf16"                      # Persist checkpoints in BF16 (halves disk size, live weights stay FP32)
@@ -34,7 +34,7 @@ train:
   scheduler: "cosine"
   warmup_ratio: 0.05
   min_lr_ratio: 0.1
-  gradient_checkpointing: true
+  gradient_checkpointing: false           # Eliminates 36-layer recomputation; targets ~95-105GB on 141GB GPUs
   eval_interval_steps: 500
   save_interval_steps: 1000
   save_total_limit: 3
