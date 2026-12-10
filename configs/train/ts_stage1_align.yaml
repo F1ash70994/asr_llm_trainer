@@ -29,4 +29,4 @@ train:
 
 logging:
   log_interval: 10
-  tensorboard_dir: "runs/cocktail_ts_seg/stage1_align"
+  tensorboard_dir: "runs/ts_asr/stage1_align"

@@ -18,7 +18,7 @@ export HF_HUB_ENABLE_HF_TRANSFER="${HF_HUB_ENABLE_HF_TRANSFER:-1}"
 export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
 
 NPROC="${NPROC:-2}"
-EXP_NAME="${EXP_NAME:-cocktail_ts_seg}"
+EXP_NAME="${EXP_NAME:-ts_asr}"
 OUT_ROOT="${OUT_ROOT:-outputs/ts_asr}"
 START_STAGE="${START_STAGE:-1}"
 END_STAGE="${END_STAGE:-4}"

@@ -41,4 +41,4 @@ train:
 
 logging:
   log_interval: 10
-  tensorboard_dir: "runs/cocktail_ts_seg/stage3_cot"
+  tensorboard_dir: "runs/ts_asr/stage3_cot"
