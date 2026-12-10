@@ -18,7 +18,7 @@ data:
     sir_max_db: 10.0
     noise_dir: null                       # Optional: set to "/lizhou/data/musan/noise" when available
     noise_prob: 0.0
-    concat_short_utts_prob: 0.35          # Splice 2-3 short same-speaker utterances (<6s) into 10-18s long audio
+    concat_short_utts_prob: 0.0           # Disabled; use real longer-utterance / conversational corpora instead
     short_utt_threshold_sec: 6.0
     max_total_duration: 29.5
     max_duration: 25.0

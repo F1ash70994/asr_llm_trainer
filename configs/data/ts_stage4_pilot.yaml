@@ -16,7 +16,7 @@ data:
     two_spk_ratio: 0.65                   # Slightly higher 3-speaker weight to harden difficult mixtures
     sir_min_db: -10.0
     sir_max_db: 10.0
-    concat_short_utts_prob: 0.35
+    concat_short_utts_prob: 0.0
     short_utt_threshold_sec: 6.0
     max_total_duration: 29.5
     max_duration: 25.0
