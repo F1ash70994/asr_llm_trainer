@@ -21,7 +21,7 @@ train:
   init_from_checkpoint: "checkpoints/ts_stage1_align/best"
   max_epochs: 2                           # ~5,700h/epoch (real multi-spk x3 + Emilia + base) -> ~11,400h total
   max_steps: -1
-  grad_accum_steps: 3                     # 260s * 3 * 2 GPUs = 1,560s global effective batch/step
+  grad_accum_steps: 4                     # 180s * 4 * 2 GPUs = 1,440s global effective batch/step
   precision: "bf16"
   fp32_master_weights: true               # FP32 master weights + FP32 gradients/optimizer/loss
   save_dtype: "bf16"                      # Persist checkpoints in BF16 (halves disk size, live weights stay FP32)
