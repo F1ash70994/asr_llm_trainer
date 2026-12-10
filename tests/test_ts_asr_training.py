@@ -485,3 +485,60 @@ def test_dynamic_dataset_short_utt_concat(tmp_path: Path) -> None:
     # Concatenating 2-3 short 1.5s utterances + ref(1-1.5s) yields > 4.0s and multiple "。"
     assert sample.duration > 4.0
     assert sample.target.count("。") >= 2
+
+
+def test_read_hf_column_avoids_per_row_lazy_indexing() -> None:
+    """Verify read_hf_column extracts datasets>=4.0 lazy Column in one bulk call (never col[idx])."""
+    from src.data.hf_utils import read_hf_column
+
+    class _LazyV4Column:
+        def __init__(self, values: list[str]) -> None:
+            self._values = values
+            self.per_item_calls = 0
+
+        def to_list(self) -> list[str]:
+            return list(self._values)
+
+        def __getitem__(self, idx: Any) -> Any:
+            if isinstance(idx, int):
+                self.per_item_calls += 1
+                raise AssertionError("Slow per-row Column[idx] access should never happen!")
+            return self._values[idx]
+
+    class _FakeArrowArray:
+        def __init__(self, values: list[str]) -> None:
+            self._values = values
+
+        def to_pylist(self) -> list[str]:
+            return list(self._values)
+
+    class _FakeArrowTable:
+        def __init__(self, cols: dict[str, list[str]]) -> None:
+            self._cols = cols
+
+        def column(self, name: str) -> _FakeArrowArray:
+            return _FakeArrowArray(self._cols[name])
+
+    # Case 1: Full HF Dataset (_indices is None) -> direct PyArrow zero-overhead read
+    class _FullHF:
+        _indices = None
+        data = _FakeArrowTable({"id": ["u1", "u2", "u3"]})
+
+        def __getitem__(self, key: str) -> Any:
+            raise AssertionError("Should read directly from Arrow table when _indices is None")
+
+    assert read_hf_column(_FullHF(), "id") == ["u1", "u2", "u3"]
+
+    # Case 2: Sliced HF Dataset (_indices is not None) -> bulk Column.to_list()
+    lazy_col = _LazyV4Column(["u1", "u3"])
+
+    class _SelectedHF:
+        _indices = [0, 2]
+        data = _FakeArrowTable({"id": ["u1", "u2", "u3"]})
+
+        def __getitem__(self, key: str) -> Any:
+            assert key == "id"
+            return lazy_col
+
+    assert read_hf_column(_SelectedHF(), "id") == ["u1", "u3"]
+    assert lazy_col.per_item_calls == 0

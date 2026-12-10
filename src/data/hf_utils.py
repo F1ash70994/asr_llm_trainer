@@ -3,7 +3,39 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Dict, Mapping, Optional, Sequence, Union
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Union
+
+
+def read_hf_column(ds: Any, col_name: str) -> List[Any]:
+    """Materialize a column from an HF Dataset (or mock) as a plain Python list in one bulk read.
+
+    In ``datasets>=4.0``, ``ds[col_name]`` returns a lazy ``datasets.Column`` whose per-item
+    ``col[idx]`` indexing performs an Arrow slice per row (turning 150k rows into several minutes).
+    Reading directly via PyArrow ``ds.data.column(col_name).to_pylist()`` (or bulk ``to_list()`` /
+    ``col[:]``) extracts all rows in C++ in ~20ms.
+    """
+    if getattr(ds, "_indices", None) is None:
+        data = getattr(ds, "data", None)
+        if data is not None and hasattr(data, "column"):
+            try:
+                return data.column(col_name).to_pylist()
+            except Exception:
+                pass
+
+    col = ds[col_name]
+    if isinstance(col, list):
+        return col
+    if hasattr(col, "to_list"):
+        return list(col.to_list())
+    if hasattr(col, "to_pylist"):
+        return list(col.to_pylist())
+    try:
+        sliced = col[:]
+        if isinstance(sliced, list):
+            return sliced
+    except Exception:
+        pass
+    return list(col)
 
 
 def disable_hf_audio_decoding(ds: Any) -> Any:

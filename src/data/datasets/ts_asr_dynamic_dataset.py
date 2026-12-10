@@ -35,7 +35,7 @@ from src.data.datasets.ts_asr_dataset import (
     concat_reference_and_mixture,
     crop_reference_waveform,
 )
-from src.data.hf_utils import load_hf_audio_table
+from src.data.hf_utils import load_hf_audio_table, read_hf_column
 from src.data.processor import AudioProcessor
 from src.data.text_override import TextOverrideEntry, load_text_override_entries
 
@@ -156,10 +156,10 @@ class _CorpusBackend:
         dur_col = self.field_map.get("duration", "duration" if "duration" in cols else None)
         self._audio_col = self.field_map.get("audio", "audio")
 
-        raw_ids = ds[id_col] if id_col and id_col in cols else None
-        raw_texts = ds[text_col] if text_col in cols else [""] * len(ds)
-        raw_spks = ds[spk_col] if spk_col and spk_col in cols else None
-        raw_durs = ds[dur_col] if dur_col and dur_col in cols else None
+        raw_ids = read_hf_column(ds, id_col) if id_col and id_col in cols else None
+        raw_texts = read_hf_column(ds, text_col) if text_col in cols else [""] * len(ds)
+        raw_spks = read_hf_column(ds, spk_col) if spk_col and spk_col in cols else None
+        raw_durs = read_hf_column(ds, dur_col) if dur_col and dur_col in cols else None
 
         dropped_unmatched = 0
         for idx in range(len(ds)):

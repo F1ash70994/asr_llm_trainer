@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Union
 
 from src.core.registry import DATASET_REGISTRY
 from src.data.datasets.base import AudioRecord, AudioSample, BaseAudioDataset
-from src.data.hf_utils import disable_hf_audio_decoding, load_hf_audio_table
+from src.data.hf_utils import disable_hf_audio_decoding, load_hf_audio_table, read_hf_column
 from src.data.processor import AudioProcessor
 from src.data.text_override import TextOverrideEntry, load_text_override_entries
 
@@ -112,11 +112,11 @@ class HuggingFaceAudioDataset(BaseAudioDataset):
 
         raw_durations: Optional[Sequence[Any]] = None
         if column_names is not None and dur_col in column_names:
-            raw_durations = self._dataset[dur_col]
+            raw_durations = read_hf_column(self._dataset, dur_col)
 
         raw_ids: Optional[Sequence[Any]] = None
         if self._text_override is not None and column_names is not None and id_col in column_names:
-            raw_ids = self._dataset[id_col]
+            raw_ids = read_hf_column(self._dataset, id_col)
 
         indices: List[int] = []
         durations: List[float] = []
