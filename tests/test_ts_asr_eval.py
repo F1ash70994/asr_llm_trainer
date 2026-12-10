@@ -13,7 +13,8 @@ import soundfile as sf
 import torch
 
 from scripts.prepare_ts_eval import UtteranceItem, build_ts_eval_suite, mix_at_sir
-from src.core.metrics import TargetSpeakerCERMetric, TargetSpeakerWERMetric
+from scripts.summarize_ts_eval import refresh_eval_run
+from src.core.metrics import CERMetric, TargetSpeakerCERMetric, TargetSpeakerWERMetric, WERMetric
 from src.data import build_dataset
 from src.data.datasets.base import AudioSample
 from src.data.datasets.ts_asr_dataset import concat_reference_and_mixture
@@ -178,3 +179,101 @@ def test_ts_asr_dataset_and_subgroup_evaluation(tmp_path: Path) -> None:
     }
     assert (eval_out / "eval_summary.json").is_file()
     assert (eval_out / "eval_results.jsonl").is_file()
+    assert summary["error_breakdown"] == {"ok": 8}
+
+
+def test_ts_asr_score_classification_balanced_badcases_and_general_asr_isolation(tmp_path: Path) -> None:
+    # 1. General ASR metrics (WER / CER) must remain completely unaffected (no custom hooks)
+    wer = WERMetric(normalizer="default")
+    cer = CERMetric(normalizer="default")
+    assert wer.classify_sample("hello", "hello") is None
+    assert cer.classify_sample("你好", "你好") is None
+    assert wer.select_badcases([{"sample_score": 0.5}], 10) is None
+    assert cer.select_badcases([{"sample_score": 0.5}], 10) is None
+
+    # 2. TS-ASR metric: scale-aligned score_sample + 5-way classification
+    ts_cer = TargetSpeakerCERMetric(normalizer="default")
+    assert ts_cer.score_sample("吸引和鼓励社会资金参与公共交通基础设施建设", "") == 1.0
+    assert ts_cer.score_sample("", "") == 0.0
+    assert ts_cer.classify_sample("你好世界", "你好世界") == "ok"
+    assert ts_cer.classify_sample("", "") == "ok"
+    assert ts_cer.classify_sample("旁人说了一大段话", "") == "false_alarm"
+    assert ts_cer.classify_sample("", "机主说话了") == "false_rejection"
+    assert ts_cer.classify_sample("完全串成别人的话", "今天天气不错") == "high_error"
+    assert ts_cer.classify_sample("今天天气挺错", "今天天气不错") == "minor_error"
+
+    # 3. Balanced badcase selection prevents false_alarm from crowding out positive failures
+    records = []
+    for i in range(10):
+        records.append(
+            {
+                "id": f"neg_{i}",
+                "prediction": "这是一段很长的旁人误触发文本" * 2,
+                "reference": "",
+                "sample_score": 1.0,
+                "error_type": "false_alarm",
+            }
+        )
+    records.append(
+        {
+            "id": "pos_high",
+            "prediction": "完全串人了",
+            "reference": "机主原话",
+            "sample_score": 1.25,
+            "error_type": "high_error",
+        }
+    )
+    records.append(
+        {
+            "id": "pos_fr",
+            "prediction": "",
+            "reference": "机主说话被误拒",
+            "sample_score": 1.0,
+            "error_type": "false_rejection",
+        }
+    )
+    records.append(
+        {
+            "id": "pos_minor",
+            "prediction": "今天天气挺错",
+            "reference": "今天天气不错",
+            "sample_score": 1.0 / 6.0,
+            "error_type": "minor_error",
+        }
+    )
+
+    selected = ts_cer.select_badcases(records, limit=6)
+    selected_types = {r["error_type"] for r in selected}
+    # All 4 error types must appear in Top-6 rather than being flooded by 6 false_alarms
+    assert selected_types == {"high_error", "false_rejection", "false_alarm", "minor_error"}
+    assert selected[0]["id"] == "pos_high"
+    assert selected[1]["id"] == "pos_fr"
+
+    # 4. Offline refresh on existing eval_results.jsonl without re-running GPU inference
+    run_dir = tmp_path / "zh_run"
+    run_dir.mkdir()
+    summary_p = run_dir / "eval_summary.json"
+    summary_p.write_text(
+        json.dumps({"metric_name": "ts_cer", "text_normalizer": "default", "metrics": {}}),
+        encoding="utf-8",
+    )
+    with (run_dir / "eval_results.jsonl").open("w", encoding="utf-8") as f:
+        for r in records:
+            old_rec = {k: v for k, v in r.items() if k != "error_type"}
+            if old_rec["reference"] == "":
+                old_rec["sample_score"] = 24.0  # legacy unnormalized score
+            f.write(json.dumps(old_rec, ensure_ascii=False) + "\n")
+
+    refresh_eval_run(summary_p, num_badcases=6)
+    refreshed_summary = json.loads(summary_p.read_text(encoding="utf-8"))
+    assert refreshed_summary["error_breakdown"] == {
+        "false_alarm": 10,
+        "false_rejection": 1,
+        "high_error": 1,
+        "minor_error": 1,
+    }
+    refreshed_badcases = [
+        json.loads(line) for line in (run_dir / "badcases.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert refreshed_badcases[0]["error_type"] == "high_error"
+    assert all(r["sample_score"] <= 1.25 for r in refreshed_badcases)

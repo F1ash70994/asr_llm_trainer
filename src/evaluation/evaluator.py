@@ -154,10 +154,15 @@ class DistributedEvaluator:
             references = [r["reference"] for r in ordered_records]
             metric_scores = self.metric.compute(predictions, references)
 
+            error_counts: Dict[str, int] = {}
             for rec in ordered_records:
                 rec["sample_score"] = float(
                     self.metric.score_sample(rec["prediction"], rec["reference"])
                 )
+                err_type = self.metric.classify_sample(rec["prediction"], rec["reference"])
+                if err_type is not None:
+                    rec["error_type"] = err_type
+                    error_counts[err_type] = error_counts.get(err_type, 0) + 1
 
             total_audio_sec = sum(float(r["duration"]) for r in ordered_records)
             avg_rtf = (
@@ -175,6 +180,8 @@ class DistributedEvaluator:
                 "effective_system_rtf": effective_rtf,
                 "metrics": metric_scores,
             }
+            if error_counts:
+                summary["error_breakdown"] = dict(sorted(error_counts.items()))
 
             # Optional per-subgroup metric breakdown (e.g., scenario / snr_db for TS-ASR stress tests)
             subgroup_key: Optional[str] = None
@@ -237,10 +244,18 @@ class DistributedEvaluator:
             for rec in records:
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
-        # Rank worst samples first (descending error for WER/CER; ascending score for Acc/BLEU)
-        reverse_sort = not self.metric.higher_is_better
-        worst_first = sorted(records, key=lambda r: r["sample_score"], reverse=reverse_sort)
-        badcases = worst_first[: self.num_badcases] if self.num_badcases > 0 else []
+        # Use metric-specific badcase selector when provided (e.g., TS-ASR balanced failure modes),
+        # otherwise preserve standard worst-score-first sorting for general ASR/QA metrics.
+        if self.num_badcases <= 0:
+            badcases = []
+        else:
+            custom_badcases = self.metric.select_badcases(records, self.num_badcases)
+            if custom_badcases is not None:
+                badcases = custom_badcases
+            else:
+                reverse_sort = not self.metric.higher_is_better
+                worst_first = sorted(records, key=lambda r: r["sample_score"], reverse=reverse_sort)
+                badcases = worst_first[: self.num_badcases]
 
         badcase_path = self.output_dir / "badcases.jsonl"
         with badcase_path.open("w", encoding="utf-8") as f:

@@ -8,7 +8,7 @@ import re
 import unicodedata
 from abc import ABC, abstractmethod
 from collections import Counter
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from src.core.registry import METRIC_REGISTRY
 
@@ -281,6 +281,18 @@ class BaseMetric(ABC):
     def is_worse(self, score_a: float, score_b: float) -> bool:
         """Return True if ``score_a`` is worse than ``score_b``."""
         return score_a < score_b if self.higher_is_better else score_a > score_b
+
+    def classify_sample(self, prediction: str, reference: str) -> Optional[str]:
+        """Optional per-sample error category (overridden by specialized metrics such as TS-ASR)."""
+        return None
+
+    def select_badcases(
+        self,
+        records: Sequence[Dict[str, Any]],
+        limit: int,
+    ) -> Optional[List[Dict[str, Any]]]:
+        """Optional custom badcase selector (returning ``None`` falls back to standard score sorting)."""
+        return None
 
 
 @METRIC_REGISTRY.register("wer")
@@ -655,12 +667,86 @@ class _BaseTargetSpeakerASRMetric(BaseMetric):
         }
 
     def score_sample(self, prediction: str, reference: str) -> float:
+        """Compute scale-aligned per-sample error for TS-ASR.
+
+        - Positive sample: ``edits / len(ref_toks)`` (0.0 = exact, 1.0 = full miss / false rejection,
+          >1.0 when hallucinated/confused speech exceeds reference length).
+        - Negative sample (empty reference): ``0.0`` if correctly rejected else ``1.0`` (aligned with
+          full failure on positive samples so long false alarms do not crowd out positive badcases).
+        """
         ref_toks = self._tokenize(reference)
         hyp_toks = self._tokenize(prediction)
         if not ref_toks:
-            return 0.0 if not hyp_toks else float(len(hyp_toks))
+            return 0.0 if not hyp_toks else 1.0
         _, _, _, edits = _edit_distance_ops(ref_toks, hyp_toks)
         return edits / len(ref_toks)
+
+    def classify_sample(self, prediction: str, reference: str) -> str:
+        """Classify a TS-ASR sample into ``ok``, ``false_alarm``, ``false_rejection``, ``high_error``, or ``minor_error``."""
+        ref_toks = self._tokenize(reference)
+        hyp_toks = self._tokenize(prediction)
+        if not ref_toks:
+            return "ok" if not hyp_toks else "false_alarm"
+        if not hyp_toks:
+            return "false_rejection"
+        _, _, _, edits = _edit_distance_ops(ref_toks, hyp_toks)
+        if edits == 0:
+            return "ok"
+        err_rate = edits / len(ref_toks)
+        return "high_error" if err_rate >= 0.5 else "minor_error"
+
+    def select_badcases(
+        self,
+        records: Sequence[Dict[str, Any]],
+        limit: int,
+    ) -> List[Dict[str, Any]]:
+        """Select balanced TS-ASR badcases across failure modes via round-robin over severity buckets."""
+        if limit <= 0:
+            return []
+
+        bucket_order = ("high_error", "false_rejection", "false_alarm", "minor_error")
+        buckets: Dict[str, List[Dict[str, Any]]] = {k: [] for k in bucket_order}
+
+        for rec in records:
+            err_type = rec.get("error_type") or self.classify_sample(
+                str(rec.get("prediction", "")), str(rec.get("reference", ""))
+            )
+            if err_type in buckets:
+                buckets[err_type].append(rec)
+
+        buckets["high_error"].sort(
+            key=lambda r: (float(r.get("sample_score", 0.0)), len(str(r.get("reference", "")))),
+            reverse=True,
+        )
+        buckets["false_rejection"].sort(
+            key=lambda r: (len(str(r.get("reference", ""))), float(r.get("sample_score", 0.0))),
+            reverse=True,
+        )
+        buckets["false_alarm"].sort(
+            key=lambda r: len(self._tokenize(str(r.get("prediction", "")))),
+            reverse=True,
+        )
+        buckets["minor_error"].sort(
+            key=lambda r: float(r.get("sample_score", 0.0)),
+            reverse=True,
+        )
+
+        # Round-robin across non-empty buckets so no single error type dominates badcases.jsonl
+        selected: List[Dict[str, Any]] = []
+        cursors = {k: 0 for k in bucket_order}
+        while len(selected) < limit:
+            progressed = False
+            for b_name in bucket_order:
+                idx = cursors[b_name]
+                if idx < len(buckets[b_name]):
+                    selected.append(buckets[b_name][idx])
+                    cursors[b_name] = idx + 1
+                    progressed = True
+                    if len(selected) >= limit:
+                        break
+            if not progressed:
+                break
+        return selected
 
 
 @METRIC_REGISTRY.register("ts_wer", aliases=["ts-wer"])
