@@ -353,3 +353,54 @@ def test_grpo_reward_and_single_step(tmp_path: Path) -> None:
     stats = engine.train()
     assert stats["global_step"] == 1
     assert (tmp_path / "grpo_ckpt" / "final" / "metadata.json").is_file()
+
+
+def test_librispeech_pc_text_override_map_and_hf_dataset(tmp_path: Path) -> None:
+    from src.data.datasets.hf_dataset import HuggingFaceAudioDataset
+    from src.data.text_override import load_text_override_map
+
+    pc_dir = tmp_path / "librispeech_pc"
+    pc_dir.mkdir()
+    # OpenSLR 145 NeMo manifest format: audio_filepath + restored punctuation/capitalization text
+    (pc_dir / "train-clean-100.json").write_text(
+        json.dumps(
+            {
+                "audio_filepath": "/data/LibriSpeech/train-clean-100/374/180298/374-180298-0000.wav",
+                "text": "Chapter sixteen. I might have told you of the beginning.",
+                "duration": 5.0,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    override_map = load_text_override_map(pc_dir)
+    assert override_map["374-180298-0000"] == "Chapter sixteen. I might have told you of the beginning."
+
+    class _FakeHF:
+        column_names = ["id", "audio", "text"]
+
+        def __init__(self) -> None:
+            wav = np.zeros(16000, dtype=np.float32)
+            self._rows = [
+                {"id": "374-180298-0000", "audio": {"array": wav, "sampling_rate": 16000}, "text": "CHAPTER SIXTEEN I MIGHT HAVE TOLD YOU OF THE BEGINNING"},
+                {"id": "999-000000-0001", "audio": {"array": wav, "sampling_rate": 16000}, "text": "UNMATCHED ALL CAPS"},
+            ]
+
+        def __len__(self) -> int:
+            return len(self._rows)
+
+        def __getitem__(self, key: Any) -> Any:
+            if isinstance(key, str):
+                return [r[key] for r in self._rows]
+            return self._rows[key]
+
+    proc = AudioProcessor(sample_rate=16000, feature_type="fbank", n_mels=16)
+    ds = HuggingFaceAudioDataset(
+        processor=proc,
+        hf_dataset=_FakeHF(),
+        text_override_path=str(pc_dir),
+        drop_unmatched_text_override=True,
+    )
+    assert len(ds) == 1
+    assert ds[0].target == "Chapter sixteen. I might have told you of the beginning."

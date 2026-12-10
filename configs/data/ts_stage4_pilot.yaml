@@ -1,4 +1,4 @@
-# Stage 4 Data Config (Pilot): Controlled-Ratio High-Quality SFT & GRPO Refinement
+# Stage 4 Data Config: Controlled-Ratio High-Quality SFT & GRPO Refinement (~1,822 hours, ~3,700 speakers)
 # Raises negative sample ratio (0.10 -> 0.15) and balances single (0.45) / multi (0.40) to sharpen RR vs FRR.
 
 prompt:
@@ -20,21 +20,46 @@ data:
     max_duration: 25.0
     default_prompt: "Based on the reference speech at the start, only transcribe the target speaker's speech into text."
     sources:
-      - format: "huggingface"
-        alias: "aishell1_zh"
-        path: "/lizhou/data/AISHELL-1"
-        split: "train"
-        weight: 2.0
+      - format: "jsonl"
+        alias: "magicdata_zh"
+        manifest_path: "/lizhou/data/MagicData/manifests/train_punc.jsonl"
+        weight: 1.0
         field_map:
-          id: "WavPath"
-          audio: "audio"
+          id: "id"
+          audio: "audio_path"
           target: "text"
+          speaker_id: "speaker_id"
+          duration: "duration"
+      - format: "jsonl"
+        alias: "aishell1_zh"
+        manifest_path: "/lizhou/data/AISHELL-1_full/manifests/train_punc.jsonl"
+        weight: 1.0
+        field_map:
+          id: "id"
+          audio: "audio_path"
+          target: "text"
+          speaker_id: "speaker_id"
+          duration: "duration"
       - format: "huggingface"
-        alias: "librispeech_en"
+        alias: "librispeech_clean"
         path: "/lizhou/data/librispeech_asr"
         subset: "clean"
         split: "train.100+train.360"
         weight: 1.0
+        text_override_path: "/lizhou/data/librispeech_pc"
+        drop_unmatched_text_override: true
+        field_map:
+          id: "id"
+          audio: "audio"
+          target: "text"
+      - format: "huggingface"
+        alias: "librispeech_other"
+        path: "/lizhou/data/librispeech_asr"
+        subset: "other"
+        split: "train.500"
+        weight: 1.0
+        text_override_path: "/lizhou/data/librispeech_pc"
+        drop_unmatched_text_override: true
         field_map:
           id: "id"
           audio: "audio"
@@ -57,5 +82,5 @@ data:
 dataloader:
   num_workers: 4
   pin_memory: true
-  persistent_workers: true
+  persistent_workers: false
   prefetch_factor: 2

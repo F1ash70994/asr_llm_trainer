@@ -1,6 +1,7 @@
-# Stage 1 Data Config (Pilot): Standard Single-Speaker Bilingual ASR (no reference audio)
-# Scales seamlessly to 10k-100k+ hours by adding more corpora (WenetSpeech, GigaSpeech, LibriHeavy, AISHELL-2)
-# into `datasets:` below.
+# Stage 1 Data Config: Bilingual Single-Speaker ASR Alignment (~1,822 hours, natural ~47% ZH : 53% EN)
+#   - ZH (~862h): MagicData train_punc (~712h, 1017 spk) + AISHELL-1 (~150h, 340 spk)
+#   - EN (~960h): LibriSpeech clean (~460h) + LibriSpeech other (~500h)
+# All sources use weight=1.0 (zero artificial oversampling).
 
 data:
   train:
@@ -9,20 +10,50 @@ data:
     min_duration: 0.3
     max_duration: 30.0
     datasets:
-      - name: "huggingface"
-        path: "/lizhou/data/AISHELL-1"
-        split: "train"
-        weight: 2.0                       # 120k utts (~150h) x2 = ~240k utts (~300h)
+      # 1. MagicData ZH (~712h, smartphone-recorded Mandarin with punctuation)
+      - name: "jsonl"
+        manifest_path: "/lizhou/data/MagicData/manifests/train_punc.jsonl"
+        weight: 1.0
         default_prompt: "Transcribe the audio accurately."
         field_map:
-          id: "WavPath"
-          audio: "audio"
+          id: "id"
+          audio: "audio_path"
           target: "text"
+          duration: "duration"
+
+      # 2. AISHELL-1 ZH (~150h, with punctuation matching MagicData)
+      - name: "jsonl"
+        manifest_path: "/lizhou/data/AISHELL-1_full/manifests/train_punc.jsonl"
+        weight: 1.0
+        default_prompt: "Transcribe the audio accurately."
+        field_map:
+          id: "id"
+          audio: "audio_path"
+          target: "text"
+          duration: "duration"
+
+      # 3. LibriSpeech EN clean (~460h, labels overridden with LibriSpeech-PC OpenSLR 145 punctuation & casing)
       - name: "huggingface"
         path: "/lizhou/data/librispeech_asr"
         subset: "clean"
         split: "train.100+train.360"
-        weight: 1.0                       # 132.5k utts (~460h) x1 = ~132.5k utts (~460h)
+        weight: 1.0
+        text_override_path: "/lizhou/data/librispeech_pc"
+        drop_unmatched_text_override: true
+        default_prompt: "Transcribe the audio accurately."
+        field_map:
+          id: "id"
+          audio: "audio"
+          target: "text"
+
+      # 4. LibriSpeech EN other (~500h, labels overridden with LibriSpeech-PC OpenSLR 145 punctuation & casing)
+      - name: "huggingface"
+        path: "/lizhou/data/librispeech_asr"
+        subset: "other"
+        split: "train.500"
+        weight: 1.0
+        text_override_path: "/lizhou/data/librispeech_pc"
+        drop_unmatched_text_override: true
         default_prompt: "Transcribe the audio accurately."
         field_map:
           id: "id"
@@ -30,18 +61,19 @@ data:
           target: "text"
 
   val:
-    name: "huggingface"
-    path: "/lizhou/data/AISHELL-1"
-    split: "validation"
-    max_samples: 500
+    name: "jsonl"
+    manifest_path: "/lizhou/data/AISHELL-1_full/manifests/dev_punc.jsonl"
     default_prompt: "Transcribe the audio accurately."
+    min_duration: 0.3
+    max_duration: 30.0
     field_map:
-      id: "WavPath"
-      audio: "audio"
+      id: "id"
+      audio: "audio_path"
       target: "text"
+      duration: "duration"
 
   sampler:
-    max_audio_seconds_per_batch: 240.0    # H200 141GB handles large batches comfortably
+    max_audio_seconds_per_batch: 240.0    # Dual H200 (141GB/GPU); can increase to 360~480s for higher throughput
     max_batch_size: 32
     min_batch_size: 1
     mega_batch_mult: 50
@@ -50,5 +82,5 @@ data:
 dataloader:
   num_workers: 4
   pin_memory: true
-  persistent_workers: false               # Avoids NCCL shutdown hangs at exit
+  persistent_workers: false               # Avoids NCCL/NFS shutdown hangs at training exit
   prefetch_factor: 2

@@ -1,6 +1,5 @@
-# Stage 2 Data Config (Pilot): Online Dynamic-Mixing TS-ASR with Feature-Level Segment Embedding
-# Follows Xiaomi-CocktailASR-1 Stage 2 (50% multi-speaker mixing + single-speaker pairs + negative samples)
-# and explicitly covers negative SIR down to -10 dB to eliminate Chinese negative-SIR false rejections.
+# Stage 2 Data Config: Online Dynamic-Mixing TS-ASR (~1,822 hours, ~3,700 speakers, ~47% ZH : 53% EN)
+# Uses Feature-Level Separate Conv + BERT Segment Embedding (seg_id=0 ref / seg_id=1 mix, zero silence gap).
 
 prompt:
   default_user_prompt: "Based on the reference speech at the start, only transcribe the target speaker's speech into text."
@@ -8,7 +7,7 @@ prompt:
 data:
   train:
     name: "ts_asr_dynamic"
-    concat_mode: "segment"                # ref_feats (seg_id=0) + mix_feats (seg_id=1), NO 1s silence
+    concat_mode: "segment"                # Separate Conv1/Conv2 + BERT seg_id=0 (ref) / seg_id=1 (mix)
     ref_min_sec: 1.0
     ref_max_sec: 4.0
     single_prob: 0.40                     # Single-speaker positive pairs (prevents over-suppression)
@@ -23,21 +22,53 @@ data:
     max_duration: 25.0
     default_prompt: "Based on the reference speech at the start, only transcribe the target speaker's speech into text."
     sources:
-      - format: "huggingface"
-        alias: "aishell1_zh"
-        path: "/lizhou/data/AISHELL-1"
-        split: "train"
-        weight: 2.0
+      # 1. MagicData ZH (~712h, 1017 speakers, smartphone-recorded with punctuation)
+      - format: "jsonl"
+        alias: "magicdata_zh"
+        manifest_path: "/lizhou/data/MagicData/manifests/train_punc.jsonl"
+        weight: 1.0
         field_map:
-          id: "WavPath"
-          audio: "audio"
+          id: "id"
+          audio: "audio_path"
           target: "text"
+          speaker_id: "speaker_id"
+          duration: "duration"
+
+      # 2. AISHELL-1 ZH (~150h, 340 speakers, with punctuation)
+      - format: "jsonl"
+        alias: "aishell1_zh"
+        manifest_path: "/lizhou/data/AISHELL-1_full/manifests/train_punc.jsonl"
+        weight: 1.0
+        field_map:
+          id: "id"
+          audio: "audio_path"
+          target: "text"
+          speaker_id: "speaker_id"
+          duration: "duration"
+
+      # 3. LibriSpeech EN clean (~460h, LibriSpeech-PC restored punctuation & casing)
       - format: "huggingface"
-        alias: "librispeech_en"
+        alias: "librispeech_clean"
         path: "/lizhou/data/librispeech_asr"
         subset: "clean"
         split: "train.100+train.360"
         weight: 1.0
+        text_override_path: "/lizhou/data/librispeech_pc"
+        drop_unmatched_text_override: true
+        field_map:
+          id: "id"
+          audio: "audio"
+          target: "text"
+
+      # 4. LibriSpeech EN other (~500h, LibriSpeech-PC restored punctuation & casing)
+      - format: "huggingface"
+        alias: "librispeech_other"
+        path: "/lizhou/data/librispeech_asr"
+        subset: "other"
+        split: "train.500"
+        weight: 1.0
+        text_override_path: "/lizhou/data/librispeech_pc"
+        drop_unmatched_text_override: true
         field_map:
           id: "id"
           audio: "audio"
@@ -60,5 +91,5 @@ data:
 dataloader:
   num_workers: 6
   pin_memory: true
-  persistent_workers: true
+  persistent_workers: false
   prefetch_factor: 2

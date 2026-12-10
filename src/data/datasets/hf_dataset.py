@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Union
 from src.core.registry import DATASET_REGISTRY
 from src.data.datasets.base import AudioRecord, AudioSample, BaseAudioDataset
 from src.data.processor import AudioProcessor
+from src.data.text_override import load_text_override_map
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +49,8 @@ class HuggingFaceAudioDataset(BaseAudioDataset):
         default_duration: float = 5.0,
         max_samples: Optional[int] = None,
         trust_remote_code: bool = False,
+        text_override_path: Optional[str] = None,
+        drop_unmatched_text_override: bool = True,
         is_training: bool = True,
     ) -> None:
         super().__init__(
@@ -60,6 +63,10 @@ class HuggingFaceAudioDataset(BaseAudioDataset):
         )
         self.field_map = dict(field_map or {})
         self.default_duration = float(default_duration)
+        self._text_override: Optional[Dict[str, str]] = (
+            load_text_override_map(text_override_path) if text_override_path else None
+        )
+        self.drop_unmatched_text_override = bool(drop_unmatched_text_override)
 
         if hf_dataset is not None:
             ds = hf_dataset
@@ -154,14 +161,20 @@ class HuggingFaceAudioDataset(BaseAudioDataset):
     def _build_index_and_durations(self) -> tuple[List[int], List[float]]:
         total = len(self._dataset)
         dur_col = self.field_map.get("duration", "duration")
+        id_col = self.field_map.get("id", "id")
         column_names = getattr(self._dataset, "column_names", None)
 
         raw_durations: Optional[Sequence[Any]] = None
         if column_names is not None and dur_col in column_names:
             raw_durations = self._dataset[dur_col]
 
+        raw_ids: Optional[Sequence[Any]] = None
+        if self._text_override is not None and column_names is not None and id_col in column_names:
+            raw_ids = self._dataset[id_col]
+
         indices: List[int] = []
         durations: List[float] = []
+        dropped_unmatched = 0
         for idx in range(total):
             dur = (
                 float(raw_durations[idx])
@@ -170,8 +183,21 @@ class HuggingFaceAudioDataset(BaseAudioDataset):
             )
             if not self._within_duration_bounds(dur):
                 continue
+            if self._text_override is not None and self.drop_unmatched_text_override:
+                utt_key = Path(str(raw_ids[idx])).stem if raw_ids is not None else f"hf_{idx}"
+                if utt_key not in self._text_override and str(raw_ids[idx] if raw_ids is not None else utt_key) not in self._text_override:
+                    dropped_unmatched += 1
+                    continue
             indices.append(idx)
             durations.append(dur if dur > 0.0 else self.default_duration)
+
+        if dropped_unmatched > 0:
+            logger.info(
+                "text_override matched %d / %d samples (dropped %d unmatched).",
+                len(indices),
+                len(indices) + dropped_unmatched,
+                dropped_unmatched,
+            )
         return indices, durations
 
     def __len__(self) -> int:
@@ -207,8 +233,14 @@ class HuggingFaceAudioDataset(BaseAudioDataset):
             else:
                 target_val = ""
 
+        utt_id_str = str(row.get(id_col, f"hf_{raw_idx}"))
+        if self._text_override is not None:
+            overridden = self._text_override.get(utt_id_str) or self._text_override.get(Path(utt_id_str).stem)
+            if overridden is not None:
+                target_val = overridden
+
         record = AudioRecord(
-            id=str(row.get(id_col, f"hf_{raw_idx}")),
+            id=utt_id_str,
             audio=audio_val,
             duration=float(row.get(dur_col, 0.0) or 0.0),
             prompt=str(row[prompt_col]) if row.get(prompt_col) else None,

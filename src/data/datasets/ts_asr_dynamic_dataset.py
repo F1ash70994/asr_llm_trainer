@@ -35,6 +35,7 @@ from src.data.datasets.ts_asr_dataset import (
     crop_reference_waveform,
 )
 from src.data.processor import AudioProcessor
+from src.data.text_override import load_text_override_map
 
 logger = logging.getLogger(__name__)
 
@@ -143,6 +144,11 @@ class _CorpusBackend:
         self.weight = float(spec.get("weight", 1.0))
         self.max_samples = int(spec["max_samples"]) if spec.get("max_samples") else None
         self.audio_root = Path(spec["audio_root"]) if spec.get("audio_root") else None
+        override_path = spec.get("text_override_path")
+        self._text_override: Optional[Dict[str, str]] = (
+            load_text_override_map(override_path) if override_path else None
+        )
+        self.drop_unmatched_text_override = bool(spec.get("drop_unmatched_text_override", True))
 
         self._hf_ds: Any = None
         self._jsonl_rows: Optional[List[Dict[str, Any]]] = None
@@ -268,11 +274,19 @@ class _CorpusBackend:
         raw_spks = ds[spk_col] if spk_col and spk_col in cols else None
         raw_durs = ds[dur_col] if dur_col and dur_col in cols else None
 
+        dropped_unmatched = 0
         for idx in range(len(ds)):
+            utt_id = str(raw_ids[idx]) if raw_ids is not None else f"{self.name}_{idx}"
             text = str(raw_texts[idx] or "").strip()
+            if self._text_override is not None:
+                overridden = self._text_override.get(utt_id) or self._text_override.get(Path(utt_id).stem)
+                if overridden is not None:
+                    text = overridden
+                elif self.drop_unmatched_text_override:
+                    dropped_unmatched += 1
+                    continue
             if not text:
                 continue
-            utt_id = str(raw_ids[idx]) if raw_ids is not None else f"{self.name}_{idx}"
             explicit_spk = raw_spks[idx] if raw_spks is not None else None
             spk = _infer_spk_from_fields(explicit_spk=explicit_spk, utt_id=utt_id, audio_path=utt_id)
             dur = float(raw_durs[idx]) if (raw_durs is not None and raw_durs[idx]) else self.default_duration
@@ -285,6 +299,14 @@ class _CorpusBackend:
                     text=text,
                     duration=dur,
                 )
+            )
+        if dropped_unmatched > 0:
+            logger.info(
+                "[%s] text_override matched %d / %d samples (dropped %d unmatched).",
+                self.name,
+                len(self.entries),
+                len(self.entries) + dropped_unmatched,
+                dropped_unmatched,
             )
 
     def load_waveform(self, row_idx: int, processor: AudioProcessor) -> Tuple[torch.Tensor, float]:
