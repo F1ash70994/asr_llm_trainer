@@ -124,6 +124,11 @@ class MixtureAudioDataset(BaseAudioDataset):
             sum(self._durations) / 3600.0,
         )
 
+    def set_epoch(self, epoch: int) -> None:
+        for child in self.sub_datasets:
+            if hasattr(child, "set_epoch"):
+                child.set_epoch(epoch)
+
     def __len__(self) -> int:
         return len(self._index_map)
 

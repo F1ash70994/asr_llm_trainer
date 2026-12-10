@@ -100,12 +100,21 @@ class _CorpusBackend:
                 if not line:
                     continue
                 obj = json.loads(line)
+                tar_path = obj.get("tar_path")
+                tar_offset = obj.get("tar_offset")
+                tar_size = obj.get("tar_size")
+
                 raw_audio = obj.get(audio_col) or obj.get("audio_filepath") or obj.get("audio_path")
-                if not raw_audio:
+                if not raw_audio and not (tar_path and tar_offset is not None and tar_size is not None):
                     continue
-                p = Path(str(raw_audio))
-                if not p.is_absolute() and self.audio_root is not None:
-                    p = self.audio_root / p
+                if raw_audio:
+                    p = Path(str(raw_audio))
+                    if not p.is_absolute() and self.audio_root is not None:
+                        p = self.audio_root / p
+                    audio_str = str(p)
+                else:
+                    audio_str = str(tar_path)
+
                 utt_id = str(obj.get(id_col, f"{self.name}_{idx}"))
                 text = str(obj.get(text_col) if obj.get(text_col) is not None else obj.get("target", "")).strip()
                 dur = float(obj.get(dur_col, 0.0) or 0.0)
@@ -119,10 +128,29 @@ class _CorpusBackend:
                         continue
                 if not text:
                     continue
-                spk = infer_speaker_id(explicit_spk=obj.get(spk_col), row=obj, utt_id=utt_id, audio_path=str(p))
+                spk = infer_speaker_id(explicit_spk=obj.get(spk_col), row=obj, utt_id=utt_id, audio_path=audio_str)
                 dur = dur or self.default_duration
                 row_idx = len(rows)
-                rows.append({"audio": str(p)})
+                if tar_path and tar_offset is not None and tar_size is not None:
+                    tp = Path(str(tar_path))
+                    if not tp.is_absolute() and self.audio_root is not None:
+                        tp = self.audio_root / tp
+                    rows.append(
+                        {
+                            "tar_path": str(tp),
+                            "tar_offset": int(tar_offset),
+                            "tar_size": int(tar_size),
+                        }
+                    )
+                else:
+                    row_info: Dict[str, Any] = {"audio": audio_str}
+                    if obj.get("start") is not None:
+                        row_info["start"] = float(obj["start"])
+                    if obj.get("end") is not None:
+                        row_info["end"] = float(obj["end"])
+                    if obj.get("channel") is not None:
+                        row_info["channel"] = int(obj["channel"])
+                    rows.append(row_info)
                 self.entries.append(
                     _SourceEntry(
                         source_idx=self.source_idx,
@@ -200,7 +228,18 @@ class _CorpusBackend:
 
     def load_waveform(self, row_idx: int, processor: AudioProcessor) -> Tuple[torch.Tensor, float]:
         if self._jsonl_rows is not None:
-            return processor.load_audio(self._jsonl_rows[row_idx]["audio"])
+            row = self._jsonl_rows[row_idx]
+            if "tar_path" in row:
+                with open(row["tar_path"], "rb") as tf:
+                    tf.seek(row["tar_offset"])
+                    raw_bytes = tf.read(row["tar_size"])
+                return processor.load_audio({"bytes": raw_bytes})
+            return processor.load_audio(
+                row["audio"],
+                start_sec=row.get("start"),
+                end_sec=row.get("end"),
+                channel=row.get("channel"),
+            )
         audio_obj = self._hf_ds[row_idx][self._audio_col]
         return processor.load_audio(audio_obj)
 
@@ -235,7 +274,7 @@ class DynamicCocktailTSASRDataset(BaseAudioDataset):
         two_spk_ratio: float = 0.70,
         sir_min_db: float = -10.0,
         sir_max_db: float = 10.0,
-        noise_dir: Optional[str] = None,
+        noise_dir: Optional[Union[str, Sequence[str]]] = None,
         noise_prob: float = 0.0,
         noise_snr_min_db: float = 0.0,
         noise_snr_max_db: float = 20.0,
@@ -331,17 +370,19 @@ class DynamicCocktailTSASRDataset(BaseAudioDataset):
             min(self.max_total_duration, e.duration + self.ref_max_sec) for e in self.items
         ]
 
-        # Optional background noise file list
+        # Optional background noise file list (supports a single dir/file or list of dirs/files)
         self.noise_files: List[str] = []
         if noise_dir:
-            nd = Path(noise_dir)
-            if nd.is_dir():
-                for ext in ("*.wav", "*.flac", "*.mp3", "*.ogg"):
-                    self.noise_files.extend(str(p) for p in sorted(nd.rglob(ext)))
-            elif nd.is_file():
-                self.noise_files = [
-                    line.strip() for line in nd.read_text(encoding="utf-8").splitlines() if line.strip()
-                ]
+            noise_specs = [noise_dir] if isinstance(noise_dir, (str, Path)) else list(noise_dir)
+            for ns in noise_specs:
+                nd = Path(str(ns))
+                if nd.is_dir():
+                    for ext in ("*.wav", "*.flac", "*.mp3", "*.ogg"):
+                        self.noise_files.extend(str(p) for p in sorted(nd.rglob(ext)))
+                elif nd.is_file():
+                    self.noise_files.extend(
+                        line.strip() for line in nd.read_text(encoding="utf-8").splitlines() if line.strip()
+                    )
 
         logger.info(
             "Loaded DynamicCocktailTSASRDataset: %d items, %d speakers across %d source(s) "

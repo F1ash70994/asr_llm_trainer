@@ -1,0 +1,684 @@
+#!/usr/bin/env python3
+"""Prepare zero-copy real multi-speaker TS-ASR manifests (AISHELL-4, MagicData-RAMC, AliMeeting).
+
+Zero extra WAV disk space required: outputs lightweight JSONL records containing ``mix_audio``
+with ``(start, end, channel)`` and leakage-free ``ref_audio`` with ``(ref_start, ref_end, ref_channel)``
+that ``CocktailTSASRDataset`` slices on-the-fly via ``soundfile``.
+
+Features:
+    - Utterance-aligned windowing (5s ~ 22s) so no target utterance is clipped mid-sentence.
+    - Leakage-free enrollment: ``ref`` is always a non-overlapping solo utterance (or near-field
+      headset track for AliMeeting) strictly outside the ``[start, end]`` mix window.
+    - Realistic hard negative samples: same-session silent participants (same room/channel) with
+      ``target = ""`` so the model cannot cheat via background noise fingerprinting.
+    - Automatic multi-channel rotation (channels 0..7) on 8-mic far-field arrays (AISHELL-4 / AliMeeting).
+
+Example:
+    python scripts/prepare_real_ts_data.py \
+      --aishell4_manifest /lizhou/data/AISHELL-4/manifests/train.jsonl \
+      --ramc_manifest /lizhou/data/MagicData-RAMC/manifests/train.jsonl \
+      --alimeeting_root /lizhou/data/AliMeeting \
+      --output_dir data/real_ts_train
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import random
+import re
+import sys
+from collections import defaultdict
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from src.data.datasets.ts_asr_dataset import COCKTAIL_STANDARD_PROMPT
+
+logging.basicConfig(level=logging.INFO, format="[%(asctime)s][%(levelname)s] %(message)s")
+logger = logging.getLogger(__name__)
+
+# Common corpus non-speech / noise markup tags to strip before checking non-empty text
+_NOISE_TAG_RE = re.compile(
+    r"(<[^>]+>|\[[^\]]+\]|\([^)]*\)|\*+|SIL|NOISE|LAUGHTER|MUSIC|APPLAUSE)",
+    flags=re.IGNORECASE,
+)
+_WHITESPACE_RE = re.compile(r"\s+")
+
+
+def clean_transcript(text: str) -> str:
+    """Strip corpus noise/markup tags and collapse whitespace."""
+    cleaned = _NOISE_TAG_RE.sub("", str(text or ""))
+    cleaned = _WHITESPACE_RE.sub(" ", cleaned).strip()
+    # Collapse spaces between CJK characters
+    cleaned = re.sub(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])", "", cleaned)
+    return cleaned
+
+
+@dataclass
+class SessionUtterance:
+    session_id: str
+    speaker_id: str
+    audio_path: str
+    start: float
+    end: float
+    text: str
+    num_channels: int = 1
+    ref_audio_path: Optional[str] = None
+    ref_num_channels: int = 1
+
+    @property
+    def duration(self) -> float:
+        return max(0.0, self.end - self.start)
+
+
+def parse_textgrid(path: Path) -> List[Tuple[str, float, float, str]]:
+    """Zero-dependency Praat TextGrid parser returning ``(tier_name, xmin, xmax, text)`` tuples."""
+    content = path.read_text(encoding="utf-8", errors="ignore")
+    lines = [ln.strip() for ln in content.splitlines()]
+    entries: List[Tuple[str, float, float, str]] = []
+
+    current_tier = ""
+    xmin: Optional[float] = None
+    xmax: Optional[float] = None
+
+    # Long-form TextGrid parsing (standard in AliMeeting / AISHELL-4)
+    if any("item [" in ln or "intervals [" in ln for ln in lines[:40]):
+        for ln in lines:
+            if ln.startswith("name ="):
+                m = re.search(r'name\s*=\s*"([^"]*)"', ln)
+                if m:
+                    current_tier = m.group(1).strip()
+            elif ln.startswith("xmin ="):
+                try:
+                    xmin = float(ln.split("=", 1)[1].strip())
+                except ValueError:
+                    xmin = None
+            elif ln.startswith("xmax ="):
+                try:
+                    xmax = float(ln.split("=", 1)[1].strip())
+                except ValueError:
+                    xmax = None
+            elif ln.startswith("text ="):
+                m = re.search(r'text\s*=\s*"(.*)"', ln)
+                txt = m.group(1).strip() if m else ""
+                if current_tier and xmin is not None and xmax is not None and xmax > xmin and txt:
+                    entries.append((current_tier, xmin, xmax, txt))
+                xmin = None
+                xmax = None
+        return entries
+
+    # Short-form TextGrid fallback
+    idx = 0
+    n = len(lines)
+    while idx < n:
+        if lines[idx] == '"IntervalTier"' and idx + 4 < n:
+            current_tier = lines[idx + 1].strip('"').strip()
+            try:
+                num_intervals = int(lines[idx + 4])
+            except ValueError:
+                idx += 1
+                continue
+            pos = idx + 5
+            for _ in range(num_intervals):
+                if pos + 2 >= n:
+                    break
+                try:
+                    s_val = float(lines[pos])
+                    e_val = float(lines[pos + 1])
+                except ValueError:
+                    break
+                txt = lines[pos + 2].strip('"').strip()
+                if current_tier and e_val > s_val and txt:
+                    entries.append((current_tier, s_val, e_val, txt))
+                pos += 3
+            idx = pos
+        else:
+            idx += 1
+    return entries
+
+
+def load_jsonl_sessions(
+    manifest_path: Path,
+    *,
+    dataset_tag: str,
+    num_channels: int = 1,
+) -> Dict[str, List[SessionUtterance]]:
+    """Load session-grouped utterances from AISHELL-4 or MagicData-RAMC JSONL manifests."""
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"Manifest not found: {manifest_path}")
+
+    sessions: Dict[str, List[SessionUtterance]] = defaultdict(list)
+    skipped = 0
+    with manifest_path.open("r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            obj = json.loads(line)
+            audio_path = str(obj.get("audio_path") or obj.get("audio_filepath") or "").strip()
+            if not audio_path:
+                skipped += 1
+                continue
+            start = float(obj.get("start", 0.0) or 0.0)
+            end = float(obj.get("end", start + float(obj.get("duration", 0.0) or 0.0)) or 0.0)
+            if end <= start + 0.1:
+                skipped += 1
+                continue
+            text = clean_transcript(obj.get("text") or obj.get("target") or "")
+            if not text:
+                skipped += 1
+                continue
+            sess_id = str(obj.get("session_id") or Path(audio_path).stem)
+            spk_id = str(obj.get("speaker_id") or "spk0")
+            sessions[f"{dataset_tag}:{sess_id}"].append(
+                SessionUtterance(
+                    session_id=f"{dataset_tag}:{sess_id}",
+                    speaker_id=f"{dataset_tag}:{sess_id}:{spk_id}",
+                    audio_path=audio_path,
+                    start=start,
+                    end=end,
+                    text=text,
+                    num_channels=num_channels,
+                )
+            )
+
+    total_utts = sum(len(v) for v in sessions.values())
+    logger.info(
+        "[%s] Loaded %d utterances across %d sessions from %s (skipped %d empty/invalid).",
+        dataset_tag,
+        total_utts,
+        len(sessions),
+        manifest_path,
+        skipped,
+    )
+    return sessions
+
+
+def _extract_alimeeting_session_key(stem: str) -> str:
+    """Extract canonical meeting key ``Rxxxx_Mxxxx_MSxxx`` from AliMeeting file stems."""
+    m = re.search(r"(R\d+_M\d+_MS\d+)", stem)
+    if m:
+        return m.group(1)
+    m2 = re.search(r"(R\d+_M\d+)", stem)
+    return m2.group(1) if m2 else stem
+
+
+def _extract_alimeeting_spk_key(text: str) -> Optional[str]:
+    """Extract canonical speaker ID ``SPKxxxx`` from TextGrid tier or near-field filename."""
+    m = re.search(r"(SPK\d+)", text, flags=re.IGNORECASE)
+    return m.group(1).upper() if m else None
+
+
+def load_alimeeting_sessions(
+    alimeeting_root: Path,
+    *,
+    far_subdir: str = "Train_Ali_far",
+    near_subdir: str = "Train_Ali_near",
+    dataset_tag: str = "alimeeting",
+    far_num_channels: int = 8,
+) -> Dict[str, List[SessionUtterance]]:
+    """Load AliMeeting sessions pairing far-field 8-ch audio with near-field headset enrollment."""
+    far_dir = alimeeting_root / far_subdir
+    near_dir = alimeeting_root / near_subdir
+    if not far_dir.is_dir():
+        raise FileNotFoundError(f"AliMeeting far-field directory not found: {far_dir}")
+
+    # Index far-field WAVs by session key
+    far_wavs: Dict[str, Path] = {}
+    for wp in sorted(far_dir.rglob("*.wav")):
+        key = _extract_alimeeting_session_key(wp.stem)
+        far_wavs.setdefault(key, wp)
+
+    # Index near-field per-speaker headset WAVs by (session_key, spk_key)
+    near_wavs: Dict[Tuple[str, str], Path] = {}
+    if near_dir.is_dir():
+        for wp in sorted(near_dir.rglob("*.wav")):
+            s_key = _extract_alimeeting_session_key(wp.stem)
+            spk_key = _extract_alimeeting_spk_key(wp.stem)
+            if spk_key:
+                near_wavs[(s_key, spk_key)] = wp
+
+    # Prefer far-field TextGrids; if absent, fall back to near-field TextGrids
+    tg_files = sorted(far_dir.rglob("*.TextGrid"))
+    using_near_tg = False
+    if not tg_files and near_dir.is_dir():
+        tg_files = sorted(near_dir.rglob("*.TextGrid"))
+        using_near_tg = True
+
+    sessions: Dict[str, List[SessionUtterance]] = defaultdict(list)
+    matched_near_refs = 0
+    total_utts = 0
+
+    for tg_path in tg_files:
+        s_key = _extract_alimeeting_session_key(tg_path.stem)
+        far_wp = far_wavs.get(s_key)
+        if far_wp is None:
+            continue
+
+        file_spk_key = _extract_alimeeting_spk_key(tg_path.stem) if using_near_tg else None
+        intervals = parse_textgrid(tg_path)
+        for tier_name, xmin, xmax, raw_txt in intervals:
+            if xmax <= xmin + 0.1:
+                continue
+            text = clean_transcript(raw_txt)
+            if not text:
+                continue
+            spk_key = _extract_alimeeting_spk_key(tier_name) or file_spk_key or tier_name
+            near_wp = near_wavs.get((s_key, spk_key))
+            if near_wp is not None:
+                matched_near_refs += 1
+            sessions[f"{dataset_tag}:{s_key}"].append(
+                SessionUtterance(
+                    session_id=f"{dataset_tag}:{s_key}",
+                    speaker_id=f"{dataset_tag}:{s_key}:{spk_key}",
+                    audio_path=str(far_wp),
+                    start=xmin,
+                    end=xmax,
+                    text=text,
+                    num_channels=far_num_channels,
+                    ref_audio_path=str(near_wp) if near_wp is not None else None,
+                    ref_num_channels=1,
+                )
+            )
+            total_utts += 1
+
+    logger.info(
+        "[%s] Loaded %d utterances across %d sessions from %s (near-field headset matched: %d).",
+        dataset_tag,
+        total_utts,
+        len(sessions),
+        far_dir,
+        matched_near_refs,
+    )
+    return sessions
+
+
+def _intervals_overlap(a_start: float, a_end: float, b_start: float, b_end: float, margin: float = 0.05) -> bool:
+    return min(a_end, b_end) > max(a_start, b_start) + margin
+
+
+def _find_clean_refs_per_speaker(
+    utts: Sequence[SessionUtterance],
+    *,
+    min_ref_sec: float = 1.5,
+) -> Dict[str, List[SessionUtterance]]:
+    """Return clean non-overlapping enrollment utterances for each speaker in a session."""
+    by_spk: Dict[str, List[SessionUtterance]] = defaultdict(list)
+    for idx, u in enumerate(utts):
+        if u.duration < min_ref_sec:
+            continue
+        # Dedicated near-field headset track is already clean single-speaker speech
+        if u.ref_audio_path is not None:
+            by_spk[u.speaker_id].append(u)
+            continue
+        # Otherwise require strictly zero overlap with any other speaker in the session
+        is_clean = True
+        for j, other in enumerate(utts):
+            if j == idx or other.speaker_id == u.speaker_id:
+                continue
+            if _intervals_overlap(u.start, u.end, other.start, other.end):
+                is_clean = False
+                break
+            if other.start > u.end + 0.5:
+                break
+        if is_clean:
+            by_spk[u.speaker_id].append(u)
+    return by_spk
+
+
+def _cluster_into_windows(
+    utts: Sequence[SessionUtterance],
+    *,
+    min_window_sec: float = 4.0,
+    target_window_sec: float = 16.0,
+    max_window_sec: float = 23.0,
+    max_gap_sec: float = 2.0,
+) -> List[List[SessionUtterance]]:
+    """Group chronologically sorted utterances into utterance-aligned acoustic windows (zero mid-word clipping)."""
+    windows: List[List[SessionUtterance]] = []
+    cur: List[SessionUtterance] = []
+    win_start = 0.0
+    win_end = 0.0
+
+    for u in utts:
+        if u.duration > max_window_sec:
+            continue
+        if not cur:
+            cur = [u]
+            win_start = u.start
+            win_end = u.end
+            continue
+
+        gap = u.start - win_end
+        new_end = max(win_end, u.end)
+        new_span = new_end - win_start
+
+        # Always merge overlapping utterances if within hard cap; otherwise respect gap & target span
+        overlaps_cur = u.start < win_end
+        if new_span <= max_window_sec and (overlaps_cur or (gap <= max_gap_sec and new_span <= target_window_sec)):
+            cur.append(u)
+            win_end = new_end
+        else:
+            if (win_end - win_start) >= min_window_sec:
+                windows.append(cur)
+            cur = [u]
+            win_start = u.start
+            win_end = u.end
+
+    if cur and (win_end - win_start) >= min_window_sec:
+        windows.append(cur)
+    return windows
+
+
+def _join_utterance_texts(texts: Sequence[str]) -> str:
+    non_empty = [t.strip() for t in texts if t and t.strip()]
+    if not non_empty:
+        return ""
+    sample = non_empty[0]
+    is_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in sample)
+    return ("" if is_cjk else " ").join(non_empty)
+
+
+def build_real_ts_records(
+    sessions: Dict[str, List[SessionUtterance]],
+    *,
+    dataset_tag: str,
+    min_ref_sec: float = 1.5,
+    max_ref_sec: float = 4.0,
+    min_window_sec: float = 4.0,
+    target_window_sec: float = 16.0,
+    max_window_sec: float = 23.0,
+    neg_ratio: float = 0.15,
+    keep_single_ratio: float = 0.35,
+    seed: int = 42,
+) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
+    """Generate zero-copy real multi-speaker positive & hard-negative TS-ASR JSONL records."""
+    rng = random.Random(seed)
+    records: List[Dict[str, Any]] = []
+    stats: Dict[str, int] = defaultdict(int)
+
+    # First compute clean refs for every session so cross-session fallback negatives are available
+    all_session_refs: Dict[str, Dict[str, List[SessionUtterance]]] = {}
+    all_spks_with_refs: List[Tuple[str, str]] = []
+    for sess_id, raw_utts in sorted(sessions.items()):
+        sorted_utts = sorted(raw_utts, key=lambda x: (x.start, x.end))
+        sessions[sess_id] = sorted_utts
+        clean_refs = _find_clean_refs_per_speaker(sorted_utts, min_ref_sec=min_ref_sec)
+        all_session_refs[sess_id] = clean_refs
+        for spk, r_list in clean_refs.items():
+            if r_list:
+                all_spks_with_refs.append((sess_id, spk))
+
+    for sess_id, sorted_utts in sorted(sessions.items()):
+        clean_refs = all_session_refs[sess_id]
+        if not clean_refs:
+            continue
+
+        windows = _cluster_into_windows(
+            sorted_utts,
+            min_window_sec=min_window_sec,
+            target_window_sec=target_window_sec,
+            max_window_sec=max_window_sec,
+        )
+
+        for w_idx, win_utts in enumerate(windows):
+            win_start = min(u.start for u in win_utts)
+            win_end = max(u.end for u in win_utts)
+            win_dur = win_end - win_start
+            if win_dur <= 0.5 or win_dur > max_window_sec + 1.0:
+                continue
+
+            # Check whether real acoustic overlap occurs inside this window
+            has_overlap = False
+            for i in range(len(win_utts)):
+                for j in range(i + 1, len(win_utts)):
+                    if win_utts[i].speaker_id != win_utts[j].speaker_id and _intervals_overlap(
+                        win_utts[i].start, win_utts[i].end, win_utts[j].start, win_utts[j].end
+                    ):
+                        has_overlap = True
+                        break
+                if has_overlap:
+                    break
+
+            by_active_spk: Dict[str, List[SessionUtterance]] = defaultdict(list)
+            for u in win_utts:
+                by_active_spk[u.speaker_id].append(u)
+
+            active_spks = sorted(by_active_spk.keys())
+            num_active = len(active_spks)
+            if has_overlap:
+                scenario = "real_overlap"
+            elif num_active >= 2:
+                scenario = "real_multi_turn"
+            else:
+                scenario = "real_single"
+                # Downsample pure single-speaker windows to enrich overlap/multi-speaker density
+                if rng.random() > keep_single_ratio:
+                    stats["skipped_single_downsample"] += 1
+                    continue
+
+            mix_audio = win_utts[0].audio_path
+            num_ch = win_utts[0].num_channels
+
+            # Emit positive TS-ASR record for each active speaker in the window
+            for spk in active_spks:
+                # Leakage-free: reference must be strictly outside [win_start, win_end]
+                ref_candidates = [
+                    r
+                    for r in clean_refs.get(spk, [])
+                    if r.end <= win_start - 0.1 or r.start >= win_end + 0.1
+                ]
+                if not ref_candidates:
+                    stats["skipped_no_clean_ref"] += 1
+                    continue
+
+                ref_u = rng.choice(ref_candidates)
+                ref_dur = min(max_ref_sec, ref_u.duration)
+                ref_start = ref_u.start
+                ref_end = min(ref_u.end, ref_u.start + max_ref_sec)
+
+                target_text = _join_utterance_texts([u.text for u in by_active_spk[spk]])
+                if not target_text:
+                    continue
+
+                mix_ch = rng.randrange(num_ch) if num_ch > 1 else None
+                ref_audio = ref_u.ref_audio_path or ref_u.audio_path
+                ref_ch = (
+                    (rng.randrange(ref_u.ref_num_channels) if ref_u.ref_num_channels > 1 else None)
+                    if ref_u.ref_audio_path
+                    else mix_ch
+                )
+
+                rec: Dict[str, Any] = {
+                    "id": f"{dataset_tag}_{Path(mix_audio).stem}_w{w_idx:04d}_{spk.split(':')[-1]}",
+                    "mix_audio": mix_audio,
+                    "start": round(win_start, 3),
+                    "end": round(win_end, 3),
+                    "ref_audio": ref_audio,
+                    "ref_start": round(ref_start, 3),
+                    "ref_end": round(ref_end, 3),
+                    "target": target_text,
+                    "duration": round(win_dur + ref_dur, 3),
+                    "prompt": COCKTAIL_STANDARD_PROMPT,
+                    "scenario": scenario,
+                    "num_interferers": max(0, num_active - 1),
+                    "is_negative": False,
+                    "speaker_id": spk,
+                    "source": dataset_tag,
+                }
+                if mix_ch is not None:
+                    rec["channel"] = mix_ch
+                if ref_ch is not None:
+                    rec["ref_channel"] = ref_ch
+                records.append(rec)
+                stats[scenario] += 1
+
+            # Emit hard negative record (same-session silent participant preferred -> zero channel shortcut)
+            if neg_ratio > 0.0 and rng.random() < neg_ratio:
+                silent_same_sess = [s for s in clean_refs.keys() if s not in by_active_spk and clean_refs[s]]
+                neg_ref_u: Optional[SessionUtterance] = None
+                neg_spk = ""
+                if silent_same_sess:
+                    neg_spk = rng.choice(silent_same_sess)
+                    neg_ref_u = rng.choice(clean_refs[neg_spk])
+                elif all_spks_with_refs:
+                    other_pool = [(s_id, sp) for (s_id, sp) in all_spks_with_refs if s_id != sess_id]
+                    if other_pool:
+                        other_sess, neg_spk = rng.choice(other_pool)
+                        neg_ref_u = rng.choice(all_session_refs[other_sess][neg_spk])
+
+                if neg_ref_u is not None:
+                    ref_dur = min(max_ref_sec, neg_ref_u.duration)
+                    mix_ch = rng.randrange(num_ch) if num_ch > 1 else None
+                    ref_audio = neg_ref_u.ref_audio_path or neg_ref_u.audio_path
+                    ref_ch = (
+                        (rng.randrange(neg_ref_u.ref_num_channels) if neg_ref_u.ref_num_channels > 1 else None)
+                        if neg_ref_u.ref_audio_path
+                        else (rng.randrange(neg_ref_u.num_channels) if neg_ref_u.num_channels > 1 else None)
+                    )
+                    neg_rec: Dict[str, Any] = {
+                        "id": f"{dataset_tag}_{Path(mix_audio).stem}_w{w_idx:04d}_neg_{neg_spk.split(':')[-1]}",
+                        "mix_audio": mix_audio,
+                        "start": round(win_start, 3),
+                        "end": round(win_end, 3),
+                        "ref_audio": ref_audio,
+                        "ref_start": round(neg_ref_u.start, 3),
+                        "ref_end": round(min(neg_ref_u.end, neg_ref_u.start + max_ref_sec), 3),
+                        "target": "",
+                        "duration": round(win_dur + ref_dur, 3),
+                        "prompt": COCKTAIL_STANDARD_PROMPT,
+                        "scenario": "real_negative",
+                        "num_interferers": num_active,
+                        "is_negative": True,
+                        "speaker_id": neg_spk,
+                        "source": dataset_tag,
+                    }
+                    if mix_ch is not None:
+                        neg_rec["channel"] = mix_ch
+                    if ref_ch is not None:
+                        neg_rec["ref_channel"] = ref_ch
+                    records.append(neg_rec)
+                    stats["real_negative"] += 1
+
+    return records, dict(stats)
+
+
+def write_jsonl(path: Path, records: Sequence[Dict[str, Any]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as f:
+        for rec in records:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    total_hours = sum(float(r.get("duration", 0.0)) for r in records) / 3600.0
+    logger.info("Wrote %d records (%.2f hours) -> %s", len(records), total_hours, path)
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Build zero-copy real multi-speaker TS-ASR JSONL manifests (AISHELL-4, MagicData-RAMC, AliMeeting)."
+    )
+    parser.add_argument("--aishell4_manifest", type=str, default=None, help="AISHELL-4 train.jsonl path.")
+    parser.add_argument("--aishell4_test_manifest", type=str, default=None, help="Optional AISHELL-4 test.jsonl path.")
+    parser.add_argument("--ramc_manifest", type=str, default=None, help="MagicData-RAMC train.jsonl path.")
+    parser.add_argument("--alimeeting_root", type=str, default=None, help="AliMeeting root directory.")
+    parser.add_argument("--output_dir", type=str, default="data/real_ts_train", help="Output directory for JSONL manifests.")
+    parser.add_argument("--min_ref_sec", type=float, default=1.5)
+    parser.add_argument("--max_ref_sec", type=float, default=4.0)
+    parser.add_argument("--min_window_sec", type=float, default=4.0)
+    parser.add_argument("--target_window_sec", type=float, default=16.0)
+    parser.add_argument("--max_window_sec", type=float, default=23.0)
+    parser.add_argument("--neg_ratio", type=float, default=0.15)
+    parser.add_argument("--keep_single_ratio", type=float, default=0.35)
+    parser.add_argument("--seed", type=int, default=42)
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    out_dir = Path(args.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    combined_train: List[Dict[str, Any]] = []
+
+    if args.aishell4_manifest:
+        sess = load_jsonl_sessions(Path(args.aishell4_manifest), dataset_tag="aishell4", num_channels=8)
+        recs, stats = build_real_ts_records(
+            sess,
+            dataset_tag="aishell4",
+            min_ref_sec=args.min_ref_sec,
+            max_ref_sec=args.max_ref_sec,
+            min_window_sec=args.min_window_sec,
+            target_window_sec=args.target_window_sec,
+            max_window_sec=args.max_window_sec,
+            neg_ratio=args.neg_ratio,
+            keep_single_ratio=args.keep_single_ratio,
+            seed=args.seed,
+        )
+        logger.info("[aishell4] Breakdown: %s", stats)
+        write_jsonl(out_dir / "aishell4_train.jsonl", recs)
+        combined_train.extend(recs)
+
+    if args.ramc_manifest:
+        sess = load_jsonl_sessions(Path(args.ramc_manifest), dataset_tag="ramc", num_channels=1)
+        recs, stats = build_real_ts_records(
+            sess,
+            dataset_tag="ramc",
+            min_ref_sec=args.min_ref_sec,
+            max_ref_sec=args.max_ref_sec,
+            min_window_sec=args.min_window_sec,
+            target_window_sec=args.target_window_sec,
+            max_window_sec=args.max_window_sec,
+            neg_ratio=args.neg_ratio,
+            keep_single_ratio=args.keep_single_ratio,
+            seed=args.seed + 1,
+        )
+        logger.info("[ramc] Breakdown: %s", stats)
+        write_jsonl(out_dir / "ramc_train.jsonl", recs)
+        combined_train.extend(recs)
+
+    if args.alimeeting_root:
+        sess = load_alimeeting_sessions(Path(args.alimeeting_root), dataset_tag="alimeeting")
+        recs, stats = build_real_ts_records(
+            sess,
+            dataset_tag="alimeeting",
+            min_ref_sec=args.min_ref_sec,
+            max_ref_sec=args.max_ref_sec,
+            min_window_sec=args.min_window_sec,
+            target_window_sec=args.target_window_sec,
+            max_window_sec=args.max_window_sec,
+            neg_ratio=args.neg_ratio,
+            keep_single_ratio=args.keep_single_ratio,
+            seed=args.seed + 2,
+        )
+        logger.info("[alimeeting] Breakdown: %s", stats)
+        write_jsonl(out_dir / "alimeeting_train.jsonl", recs)
+        combined_train.extend(recs)
+
+    if combined_train:
+        write_jsonl(out_dir / "all_real_train.jsonl", combined_train)
+
+    if args.aishell4_test_manifest:
+        sess = load_jsonl_sessions(Path(args.aishell4_test_manifest), dataset_tag="aishell4_test", num_channels=8)
+        recs, stats = build_real_ts_records(
+            sess,
+            dataset_tag="aishell4_test",
+            min_ref_sec=args.min_ref_sec,
+            max_ref_sec=args.max_ref_sec,
+            min_window_sec=args.min_window_sec,
+            target_window_sec=args.target_window_sec,
+            max_window_sec=args.max_window_sec,
+            neg_ratio=0.15,
+            keep_single_ratio=0.30,
+            seed=args.seed + 100,
+        )
+        logger.info("[aishell4_test] Breakdown: %s", stats)
+        write_jsonl(out_dir / "aishell4_test.jsonl", recs)
+
+
+if __name__ == "__main__":
+    main()

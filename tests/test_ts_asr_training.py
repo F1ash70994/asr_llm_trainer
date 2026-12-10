@@ -544,6 +544,171 @@ def test_read_hf_column_avoids_per_row_lazy_indexing() -> None:
     assert lazy_col.per_item_calls == 0
 
 
+def test_prepare_real_ts_data_and_zero_copy_slicing(tmp_path: Path) -> None:
+    """Verify real multi-speaker windowing (AISHELL-4/RAMC/AliMeeting) + zero-copy ref/mix slicing."""
+    from scripts.prepare_real_ts_data import (
+        build_real_ts_records,
+        load_jsonl_sessions,
+        parse_textgrid,
+        write_jsonl,
+    )
+
+    sr = 16000
+    # Create a 20s 2-channel meeting WAV
+    t = np.linspace(0, 20.0, int(20.0 * sr), dtype=np.float32)
+    stereo = np.stack([0.1 * np.sin(2 * np.pi * 220 * t), 0.1 * np.sin(2 * np.pi * 440 * t)], axis=1)
+    meeting_wav = tmp_path / "meeting_01.wav"
+    sf.write(str(meeting_wav), stereo, sr)
+
+    # Create JSONL session manifest: spkA & spkB overlap in [0.5, 6.0], each has solo clean utterance later
+    raw_manifest = tmp_path / "raw_session.jsonl"
+    raw_utts = [
+        {"id": "u0", "audio_path": str(meeting_wav), "start": 0.5, "end": 4.5, "speaker_id": "spkA", "session_id": "S1", "text": "大家好今天开会。"},
+        {"id": "u1", "audio_path": str(meeting_wav), "start": 2.5, "end": 6.0, "speaker_id": "spkB", "session_id": "S1", "text": "收到我补充一下。"},
+        {"id": "u2", "audio_path": str(meeting_wav), "start": 10.0, "end": 12.5, "speaker_id": "spkA", "session_id": "S1", "text": "这是干净独白甲。"},
+        {"id": "u3", "audio_path": str(meeting_wav), "start": 13.5, "end": 16.0, "speaker_id": "spkB", "session_id": "S1", "text": "这是干净独白乙。"},
+        {"id": "u4", "audio_path": str(meeting_wav), "start": 17.0, "end": 19.5, "speaker_id": "spkC", "session_id": "S1", "text": "这是沉默参与者丙。"},
+    ]
+    with raw_manifest.open("w", encoding="utf-8") as f:
+        for r in raw_utts:
+            f.write(json.dumps(r, ensure_ascii=False) + "\n")
+
+    sessions = load_jsonl_sessions(raw_manifest, dataset_tag="test_real", num_channels=2)
+    records, stats = build_real_ts_records(
+        sessions,
+        dataset_tag="test_real",
+        min_ref_sec=1.5,
+        min_window_sec=2.0,
+        target_window_sec=8.0,
+        max_window_sec=10.0,
+        neg_ratio=1.0,
+        keep_single_ratio=1.0,
+        seed=42,
+    )
+    assert stats.get("real_overlap", 0) >= 2
+    assert stats.get("real_negative", 0) >= 1
+
+    # Verify zero leakage: ref window must never overlap mix window
+    for rec in records:
+        if not rec["is_negative"]:
+            assert rec["ref_end"] <= rec["start"] or rec["ref_start"] >= rec["end"]
+
+    out_jsonl = tmp_path / "real_ts.jsonl"
+    write_jsonl(out_jsonl, records)
+
+    proc = AudioProcessor(sample_rate=sr, feature_type="whisper_mel", n_mels=16)
+    ds = build_dataset(
+        {"name": "ts_asr", "manifest_path": str(out_jsonl), "concat_mode": "segment", "ref_max_sec": 3.0},
+        processor=proc,
+        is_training=True,
+    )
+    assert len(ds) == len(records)
+    sample = ds[0]
+    assert sample.audio_segment_ids is not None
+    assert (sample.audio_segment_ids == 0).sum() > 0
+    assert (sample.audio_segment_ids == 1).sum() > 0
+
+    # Also verify Praat TextGrid parser used for AliMeeting
+    tg = tmp_path / "sample.TextGrid"
+    tg.write_text(
+        'File type = "ooTextFile"\nObject class = "TextGrid"\n'
+        'item [1]:\n    class = "IntervalTier"\n    name = "SPK0001"\n'
+        '    intervals [1]:\n        xmin = 1.0\n        xmax = 3.5\n        text = "测试句子"\n',
+        encoding="utf-8",
+    )
+    parsed = parse_textgrid(tg)
+    assert parsed == [("SPK0001", 1.0, 3.5, "测试句子")]
+
+
+def test_index_emilia_tars_and_tar_seek_dynamic_dataset(tmp_path: Path) -> None:
+    """Verify zero-unpack tar byte-offset indexing + tar seek + multi-dir MUSAN noise + Mixture set_epoch."""
+    import io
+    import tarfile
+
+    from scripts.index_emilia_tars import index_language_split
+
+    sr = 16000
+    t = np.linspace(0, 2.0, int(2.0 * sr), dtype=np.float32)
+
+    tar_dir = tmp_path / "ZH"
+    tar_dir.mkdir()
+    tar_path = tar_dir / "ZH-B000000.tar"
+    with tarfile.open(tar_path, "w") as tf:
+        items = [
+            ("ZH_B0_S0_W0", "ZH_B0_S0", "你好世界第一句。", 2.0, 3.5),
+            ("ZH_B0_S0_W1", "ZH_B0_S0", "你好世界第二句。", 2.0, 3.5),
+            ("ZH_B0_S1_W0", "ZH_B0_S1", "另一个人第一句。", 2.0, 3.4),
+            ("ZH_B0_S1_W1", "ZH_B0_S1", "另一个人第二句。", 2.0, 3.4),
+            ("ZH_B0_S2_W0", "ZH_B0_S2", "单条说话人应过滤。", 2.0, 3.6),
+            ("ZH_B0_S1_W2", "ZH_B0_S1", "低质噪声音频应过滤。", 2.0, 1.8),
+        ]
+        for uid, spk, txt, dur, dnsmos in items:
+            buf = io.BytesIO()
+            sf.write(buf, 0.1 * np.sin(2 * np.pi * 300 * t), sr, format="WAV")
+            wav_bytes = buf.getvalue()
+            ti = tarfile.TarInfo(name=f"{uid}.wav")
+            ti.size = len(wav_bytes)
+            tf.addfile(ti, io.BytesIO(wav_bytes))
+
+            meta_bytes = json.dumps(
+                {"id": uid, "speaker": spk, "text": txt, "duration": dur, "dnsmos": dnsmos, "language": "zh"},
+                ensure_ascii=False,
+            ).encode("utf-8")
+            mi = tarfile.TarInfo(name=f"{uid}.json")
+            mi.size = len(meta_bytes)
+            tf.addfile(mi, io.BytesIO(meta_bytes))
+
+    idx_jsonl = tmp_path / "emilia_zh.jsonl"
+    summary = index_language_split(
+        tar_dir,
+        output_path=idx_jsonl,
+        max_tars=1,
+        min_duration=1.0,
+        max_duration=25.0,
+        min_dnsmos=3.0,
+        min_utts_per_speaker=2,
+        workers=1,
+    )
+    # 4 kept (S0 x2, S1 x2); S2 dropped as singleton; S1_W2 dropped by dnsmos<3.0
+    assert summary["kept_records"] == 4
+    assert summary["kept_speakers"] == 2
+
+    # Create multi-dir noise pool (simulating musan/noise + musan/music)
+    n1 = tmp_path / "musan_noise"
+    n2 = tmp_path / "musan_music"
+    n1.mkdir()
+    n2.mkdir()
+    sf.write(str(n1 / "n1.wav"), 0.02 * np.random.randn(2 * sr).astype(np.float32), sr)
+    sf.write(str(n2 / "m1.wav"), 0.02 * np.random.randn(2 * sr).astype(np.float32), sr)
+
+    proc = AudioProcessor(sample_rate=sr, feature_type="whisper_mel", n_mels=16)
+    mix_ds = build_dataset(
+        {
+            "name": "mixture",
+            "datasets": [
+                {
+                    "name": "ts_asr_dynamic",
+                    "weight": 1.0,
+                    "concat_mode": "segment",
+                    "ref_min_sec": 1.0,
+                    "ref_max_sec": 1.5,
+                    "noise_dir": [str(n1), str(n2)],
+                    "noise_prob": 1.0,
+                    "sources": [{"format": "jsonl", "manifest_path": str(idx_jsonl)}],
+                }
+            ],
+        },
+        processor=proc,
+        is_training=True,
+    )
+    assert len(mix_ds) == 4
+    mix_ds.set_epoch(2)
+    sample = mix_ds[0]
+    assert sample.audio_segment_ids is not None
+    assert (sample.audio_segment_ids == 0).sum() > 0
+    assert (sample.audio_segment_ids == 1).sum() > 0
+
+
 def test_sampler_exact_resume_skip_batches() -> None:
     """Verify index-level skip_batches yields exact remaining suffix and resets on next epoch."""
     from src.data.sampler import DistributedLengthGroupedSampler

@@ -312,7 +312,12 @@ class CocktailTSASRDataset(RecordAudioDataset):
         audio_segment_ids: Optional[torch.Tensor] = None
 
         if self.concat_mode == "segment" and ref_path:
-            ref_wav, _ = self.processor.load_audio(ref_path)
+            ref_wav, _ = self.processor.load_audio(
+                ref_path,
+                start_sec=meta.get("ref_start"),
+                end_sec=meta.get("ref_end"),
+                channel=meta.get("ref_channel"),
+            )
             ref_seg, ref_used_sec = crop_reference_waveform(
                 ref_wav,
                 sample_rate=self.processor.sample_rate,
@@ -337,7 +342,12 @@ class CocktailTSASRDataset(RecordAudioDataset):
             )
             duration = float(record.duration) if record.duration > 0.0 else mix_dur
         elif self.concat_mode == "concat" and ref_path:
-            ref_wav, _ = self.processor.load_audio(ref_path)
+            ref_wav, _ = self.processor.load_audio(
+                ref_path,
+                start_sec=meta.get("ref_start"),
+                end_sec=meta.get("ref_end"),
+                channel=meta.get("ref_channel"),
+            )
             combined_wav, ref_used_sec = concat_reference_and_mixture(
                 ref_wav,
                 mix_wav,
