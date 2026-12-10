@@ -23,52 +23,81 @@ def mix_waveforms_at_sir(
     random_offset: bool = True,
     noise_wav: Optional[np.ndarray] = None,
     noise_snr_db: Optional[float] = None,
+    max_length: Optional[int] = None,
 ) -> np.ndarray:
     """Mix target waveform with 1..K interferers at exact RMS ``sir_db`` plus optional background noise.
 
-    ``sir_db = 20 * log10(rms(target) / rms(sum_interferers))``.
-    Negative ``sir_db`` (e.g. -5 or -10 dB) means the interfering speakers are louder than the target.
+    Length alignment:
+        - Never clips a longer interferer down to ``len(target_wav)``. Instead, the output canvas
+          takes ``max(len(target_wav), max(len(iw)))`` (capped at ``max_length`` if given) and
+          inserts the shorter waveform(s) — including ``target_wav`` itself when an interferer is
+          longer — at a random offset. This preserves realistic leading/trailing interferer-only
+          speech so the model cannot cheat by assuming the target always starts at t=0.
+        - ``sir_db = 20 * log10(rms(active_target) / rms(interferers_on_overlap))`` is computed
+          strictly over active target speech (never diluted by zero-padding).
     """
-    t_len = len(target_wav)
-    mixed = target_wav.astype(np.float64)
-    t_rms = waveform_rms(mixed)
+    tgt = target_wav.astype(np.float64)
+    if max_length is not None and max_length > 0 and len(tgt) > int(max_length):
+        tgt = tgt[: int(max_length)]
+    t_len = len(tgt)
+    t_rms = waveform_rms(tgt)
 
-    if interferer_wavs and t_rms > 1e-6:
-        interf_sum = np.zeros(t_len, dtype=np.float64)
-        for iw in interferer_wavs:
-            if len(iw) == 0:
-                continue
-            buf = np.zeros(t_len, dtype=np.float64)
-            if len(iw) >= t_len:
-                start = rng.randint(0, len(iw) - t_len) if (random_offset and len(iw) > t_len) else 0
-                buf[:] = iw[start : start + t_len]
-            else:
-                max_off = t_len - len(iw)
-                offset = rng.randint(0, max_off) if (random_offset and max_off > 0) else 0
-                buf[offset : offset + len(iw)] = iw
-            iw_rms = waveform_rms(buf)
+    non_empty_interfs = [iw for iw in interferer_wavs if len(iw) > 0]
+    longest_interf = max((len(iw) for iw in non_empty_interfs), default=0)
+    mix_len = max(t_len, longest_interf)
+    if max_length is not None and max_length > 0:
+        mix_len = min(mix_len, max(t_len, int(max_length)))
+
+    # Place target speech onto canvas (random offset inside longer interferer speech)
+    if mix_len > t_len:
+        target_offset = rng.randint(0, mix_len - t_len) if random_offset else 0
+        mixed = np.zeros(mix_len, dtype=np.float64)
+        mixed[target_offset : target_offset + t_len] = tgt
+    else:
+        target_offset = 0
+        mixed = tgt.copy()
+
+    if non_empty_interfs and t_rms > 1e-6:
+        interf_sum = np.zeros(mix_len, dtype=np.float64)
+        for iw in non_empty_interfs:
+            iw_arr = iw.astype(np.float64)
+            iw_rms = waveform_rms(iw_arr)
             if iw_rms > 1e-6:
-                buf = buf / iw_rms
+                iw_arr = iw_arr / iw_rms
+
+            buf = np.zeros(mix_len, dtype=np.float64)
+            if len(iw_arr) >= mix_len:
+                start = rng.randint(0, len(iw_arr) - mix_len) if (random_offset and len(iw_arr) > mix_len) else 0
+                buf[:] = iw_arr[start : start + mix_len]
+            else:
+                max_off = mix_len - len(iw_arr)
+                offset = rng.randint(0, max_off) if (random_offset and max_off > 0) else 0
+                buf[offset : offset + len(iw_arr)] = iw_arr
             interf_sum += buf
 
-        i_rms = waveform_rms(interf_sum)
+        # Measure interferer energy on the overlap region with target (fallback to active interferer samples)
+        overlap_region = interf_sum[target_offset : target_offset + t_len]
+        i_rms = waveform_rms(overlap_region)
+        if i_rms <= 1e-6:
+            active_mask = np.abs(interf_sum) > 1e-8
+            i_rms = waveform_rms(interf_sum[active_mask]) if np.any(active_mask) else 0.0
         if i_rms > 1e-6:
             desired_i_rms = t_rms / (10.0 ** (sir_db / 20.0))
             mixed = mixed + interf_sum * (desired_i_rms / i_rms)
 
     if noise_wav is not None and len(noise_wav) > 0 and noise_snr_db is not None and t_rms > 1e-6:
-        if len(noise_wav) >= t_len:
-            start = rng.randint(0, len(noise_wav) - t_len) if (random_offset and len(noise_wav) > t_len) else 0
-            n_seg = noise_wav[start : start + t_len].astype(np.float64)
+        if len(noise_wav) >= mix_len:
+            start = rng.randint(0, len(noise_wav) - mix_len) if (random_offset and len(noise_wav) > mix_len) else 0
+            n_seg = noise_wav[start : start + mix_len].astype(np.float64)
         else:
-            reps = (t_len + len(noise_wav) - 1) // len(noise_wav)
-            n_seg = np.tile(noise_wav, reps)[:t_len].astype(np.float64)
+            reps = (mix_len + len(noise_wav) - 1) // len(noise_wav)
+            n_seg = np.tile(noise_wav, reps)[:mix_len].astype(np.float64)
         n_rms = waveform_rms(n_seg)
         if n_rms > 1e-6:
             desired_n_rms = t_rms / (10.0 ** (noise_snr_db / 20.0))
             mixed = mixed + n_seg * (desired_n_rms / n_rms)
 
-    peak = float(np.max(np.abs(mixed)))
+    peak = float(np.max(np.abs(mixed))) if mix_len > 0 else 0.0
     if peak > 0.99:
         mixed = mixed * (0.99 / peak)
     return mixed.astype(np.float32)

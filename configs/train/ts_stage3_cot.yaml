@@ -22,6 +22,8 @@ train:
   max_steps: -1
   grad_accum_steps: 4
   precision: "bf16"
+  fp32_master_weights: true
+  save_dtype: "bf16"
   max_grad_norm: 1.0
   weight_decay: 0.01
   lr: 2.0e-5

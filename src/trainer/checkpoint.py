@@ -14,6 +14,7 @@ import torch
 
 from src.core.config import ConfigDict
 from src.core.dist_utils import barrier, is_main_process
+from src.core.utils import resolve_torch_dtype
 from src.models.audio_llm import AudioLLM
 
 logger = logging.getLogger(__name__)
@@ -52,14 +53,47 @@ def _sanitize_peft_configs(peft_model: Any) -> None:
                     pass
 
 
-def _save_tensor_dict(state: Dict[str, torch.Tensor], path: Path) -> None:
-    cpu_state = {k: v.detach().cpu().contiguous() for k, v in state.items()}
+def _cast_state_dict(
+    state: Dict[str, torch.Tensor],
+    save_dtype: Optional[torch.dtype] = None,
+) -> Dict[str, torch.Tensor]:
+    out: Dict[str, torch.Tensor] = {}
+    for k, v in state.items():
+        t = v.detach().cpu()
+        if save_dtype is not None and t.is_floating_point():
+            t = t.to(dtype=save_dtype)
+        out[k] = t.contiguous()
+    return out
+
+
+def _save_tensor_dict(
+    state: Dict[str, torch.Tensor],
+    path: Path,
+    *,
+    save_dtype: Optional[torch.dtype] = None,
+) -> None:
+    cpu_state = _cast_state_dict(state, save_dtype=save_dtype)
     try:
         from safetensors.torch import save_file
 
         save_file(cpu_state, str(path))
     except ImportError:
         torch.save(cpu_state, str(path.with_suffix(".pt")))
+
+
+def _cast_saved_lora_weights(lora_dir: Path, save_dtype: torch.dtype) -> None:
+    """Cast PEFT-saved LoRA weights on disk to ``save_dtype`` without mutating live FP32 master weights."""
+    st_path = lora_dir / "adapter_model.safetensors"
+    if st_path.is_file():
+        from safetensors.torch import load_file, save_file
+
+        state = load_file(str(st_path), device="cpu")
+        save_file(_cast_state_dict(state, save_dtype=save_dtype), str(st_path))
+        return
+    bin_path = lora_dir / "adapter_model.bin"
+    if bin_path.is_file():
+        state = torch.load(str(bin_path), map_location="cpu", weights_only=True)
+        torch.save(_cast_state_dict(state, save_dtype=save_dtype), str(bin_path))
 
 
 def _load_tensor_dict(path: Path) -> Dict[str, torch.Tensor]:
@@ -180,10 +214,14 @@ class CheckpointManager:
         *,
         save_total_limit: int = 3,
         save_optimizer_state: bool = True,
+        save_dtype: Optional[Union[str, torch.dtype]] = None,
     ) -> None:
         self.output_dir = Path(output_dir)
         self.save_total_limit = max(0, int(save_total_limit))
         self.save_optimizer_state = bool(save_optimizer_state)
+        self.save_dtype: Optional[torch.dtype] = (
+            resolve_torch_dtype(save_dtype) if save_dtype not in (None, "", "auto") else None
+        )
         self._saved_step_dirs: List[Path] = []
 
         if is_main_process():
@@ -231,7 +269,9 @@ class CheckpointManager:
                 raw_model.adaptor, full_state=full_state, prefix="adaptor."
             )
             if adaptor_state:
-                _save_tensor_dict(adaptor_state, ckpt_dir / "adaptor.safetensors")
+                _save_tensor_dict(
+                    adaptor_state, ckpt_dir / "adaptor.safetensors", save_dtype=self.save_dtype
+                )
                 saved_components.append("adaptor")
 
             # 2. LLM (LoRA adapter vs non-LoRA trainable weights)
@@ -245,13 +285,17 @@ class CheckpointManager:
                     )
                 except TypeError:
                     raw_model.llm.model.save_pretrained(str(lora_dir))
+                if self.save_dtype is not None:
+                    _cast_saved_lora_weights(lora_dir, self.save_dtype)
                 saved_components.append("lora_adapter")
             else:
                 llm_state = _extract_trainable_state_dict(
                     raw_model.llm, full_state=full_state, prefix="llm."
                 )
                 if llm_state:
-                    _save_tensor_dict(llm_state, ckpt_dir / "llm_trainable.safetensors")
+                    _save_tensor_dict(
+                        llm_state, ckpt_dir / "llm_trainable.safetensors", save_dtype=self.save_dtype
+                    )
                     saved_components.append("llm_trainable")
 
             # 3. Encoder trainable subset (empty when encoder is frozen)
@@ -259,7 +303,9 @@ class CheckpointManager:
                 raw_model.encoder, full_state=full_state, prefix="encoder."
             )
             if enc_state:
-                _save_tensor_dict(enc_state, ckpt_dir / "encoder_trainable.safetensors")
+                _save_tensor_dict(
+                    enc_state, ckpt_dir / "encoder_trainable.safetensors", save_dtype=self.save_dtype
+                )
                 saved_components.append("encoder_trainable")
 
             # 3b. Carry forward frozen incremental weights from init_from_checkpoint

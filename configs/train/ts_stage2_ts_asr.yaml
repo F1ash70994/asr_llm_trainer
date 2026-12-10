@@ -23,6 +23,8 @@ train:
   max_steps: -1
   grad_accum_steps: 4
   precision: "bf16"
+  fp32_master_weights: true               # FP32 master weights + FP32 gradients/optimizer/loss
+  save_dtype: "bf16"                      # Persist checkpoints in BF16 (halves disk size, live weights stay FP32)
   max_grad_norm: 1.0
   weight_decay: 0.01
   lr: 5.0e-5

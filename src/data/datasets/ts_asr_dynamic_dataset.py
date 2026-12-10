@@ -494,6 +494,14 @@ class DynamicCocktailTSASRDataset(BaseAudioDataset):
             noise_wav_np = nw.numpy()
             noise_snr = rng.uniform(self.noise_snr_min_db, self.noise_snr_max_db)
 
+        # Compute mix cap upfront so target speech inserted into a longer interferer is never clipped off the right edge
+        sr = self.processor.sample_rate
+        max_mix_sec = max(
+            1.0,
+            self.max_total_duration - self.ref_max_sec - (self.silence_sec if self.concat_mode == "concat" else 0.0),
+        )
+        max_mix_samples = int(round(max_mix_sec * sr))
+
         if sample_type == "negative":
             # Target speaker is ABSENT: reference comes from a different speaker not in the mixture
             other_spks = self._sample_other_speakers(target_spk, target_entry.source_idx, 2, rng)
@@ -513,11 +521,18 @@ class DynamicCocktailTSASRDataset(BaseAudioDataset):
                     rng=rng,
                     noise_wav=noise_wav_np,
                     noise_snr_db=noise_snr,
+                    max_length=max_mix_samples,
                 )
                 mix_wav = torch.from_numpy(mixed_np)
             elif noise_wav_np is not None:
                 mixed_np = mix_waveforms_at_sir(
-                    mix_wav.numpy(), [], sir_db=0.0, rng=rng, noise_wav=noise_wav_np, noise_snr_db=noise_snr
+                    mix_wav.numpy(),
+                    [],
+                    sir_db=0.0,
+                    rng=rng,
+                    noise_wav=noise_wav_np,
+                    noise_snr_db=noise_snr,
+                    max_length=max_mix_samples,
                 )
                 mix_wav = torch.from_numpy(mixed_np)
             target_text = ""
@@ -538,6 +553,7 @@ class DynamicCocktailTSASRDataset(BaseAudioDataset):
                 rng=rng,
                 noise_wav=noise_wav_np,
                 noise_snr_db=noise_snr,
+                max_length=max_mix_samples,
             )
             mix_wav = torch.from_numpy(mixed_np)
             meta_sir = round(sir_db, 2)
@@ -548,7 +564,13 @@ class DynamicCocktailTSASRDataset(BaseAudioDataset):
             )
             if noise_wav_np is not None:
                 mixed_np = mix_waveforms_at_sir(
-                    mix_wav.numpy(), [], sir_db=0.0, rng=rng, noise_wav=noise_wav_np, noise_snr_db=noise_snr
+                    mix_wav.numpy(),
+                    [],
+                    sir_db=0.0,
+                    rng=rng,
+                    noise_wav=noise_wav_np,
+                    noise_snr_db=noise_snr,
+                    max_length=max_mix_samples,
                 )
                 mix_wav = torch.from_numpy(mixed_np)
             meta_sir = None
@@ -557,9 +579,6 @@ class DynamicCocktailTSASRDataset(BaseAudioDataset):
         ref_wav, _ = self._load_entry_wav(ref_entry)
 
         # Enforce max_total_duration so combined audio never overflows Whisper's 30s positional embeddings
-        sr = self.processor.sample_rate
-        max_mix_sec = max(1.0, self.max_total_duration - self.ref_max_sec - (self.silence_sec if self.concat_mode == "concat" else 0.0))
-        max_mix_samples = int(round(max_mix_sec * sr))
         if mix_wav.numel() > max_mix_samples:
             mix_wav = mix_wav[:max_mix_samples]
 

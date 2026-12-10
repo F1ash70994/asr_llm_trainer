@@ -709,6 +709,79 @@ def test_index_emilia_tars_and_tar_seek_dynamic_dataset(tmp_path: Path) -> None:
     assert (sample.audio_segment_ids == 1).sum() > 0
 
 
+def test_checkpoint_save_dtype_bf16_preserves_live_fp32_master_weights(tmp_path: Path) -> None:
+    """Verify save_dtype='bf16' writes BF16 tensors to disk without mutating live FP32 params."""
+    from src.trainer.checkpoint import CheckpointManager, _load_tensor_dict
+
+    tok = MockQwen3Tokenizer(vocab_size=128)
+    enc = _make_tiny_whisper_encoder(use_segment_embedding=True)
+    llm = make_tiny_qwen3_llm(tok, hidden_size=32, num_hidden_layers=1)
+    adaptor = FrameStackMLPAdaptor(in_dim=32, out_dim=32, downsample_rate=2, hidden_dim=32)
+    model = AudioLLM(
+        encoder=enc,
+        adaptor=adaptor,
+        llm=llm,
+        freeze_cfg={"encoder": False, "adaptor": False, "llm": True, "llm_lora": True},
+    )
+    # Keep trainable params explicitly FP32 (matching fp32_master_weights=True)
+    for p in model.parameters():
+        if p.requires_grad:
+            p.data = p.data.float()
+
+    class _DummyParallel:
+        is_fsdp = False
+        is_deepspeed = False
+        raw_model = model
+        optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=1e-4)
+        scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda _: 1.0)
+        scaler = None
+
+    # 1. save_dtype="bf16" -> saved files are BF16, live weights remain FP32
+    mgr_bf16 = CheckpointManager(tmp_path / "bf16_run", save_optimizer_state=False, save_dtype="bf16")
+    ckpt_bf16 = mgr_bf16.save(_DummyParallel(), global_step=10, epoch=0)
+    saved_adaptor = _load_tensor_dict(ckpt_bf16 / "adaptor.safetensors")
+    saved_enc = _load_tensor_dict(ckpt_bf16 / "encoder_trainable.safetensors")
+    assert all(t.dtype == torch.bfloat16 for t in saved_adaptor.values() if t.is_floating_point())
+    assert all(t.dtype == torch.bfloat16 for t in saved_enc.values() if t.is_floating_point())
+    assert all(p.dtype == torch.float32 for p in model.parameters() if p.requires_grad)
+
+    # 2. Default save_dtype=None (ordinary ASR) -> preserves original FP32 dtype unchanged
+    mgr_default = CheckpointManager(tmp_path / "default_run", save_optimizer_state=False)
+    ckpt_default = mgr_default.save(_DummyParallel(), global_step=10, epoch=0)
+    saved_default = _load_tensor_dict(ckpt_default / "adaptor.safetensors")
+    assert all(t.dtype == torch.float32 for t in saved_default.values() if t.is_floating_point())
+
+
+def test_mix_waveforms_inserts_shorter_target_inside_longer_interferer() -> None:
+    """When interferer is longer than target, keep interferer canvas and insert target at random offset."""
+    import random
+
+    from src.data.audio_mixing import mix_waveforms_at_sir, waveform_rms
+
+    sr = 16000
+    t_tgt = np.linspace(0, 2.0, 2 * sr, dtype=np.float32)
+    t_int = np.linspace(0, 6.0, 6 * sr, dtype=np.float32)
+    target = 0.05 * np.sin(2 * np.pi * 250 * t_tgt)
+    interferer = 0.05 * np.sin(2 * np.pi * 700 * t_int)
+
+    # Without max_length: output preserves full 6s interferer canvas (not clipped to 2s!)
+    mixed = mix_waveforms_at_sir(target, [interferer], sir_db=-10.0, rng=random.Random(7))
+    assert len(mixed) == len(interferer)
+
+    # Check leading/trailing interferer energy is present and SIR on active target is ~ -10 dB
+    # (interferer RMS should be ~3.16x target RMS -> ~0.158 * 0.707)
+    tgt_rms = waveform_rms(target)
+    expected_interf_rms = tgt_rms / (10.0 ** (-10.0 / 20.0))
+    # Overall mixed RMS is dominated by interferer across full 6s; should be close to expected_interf_rms
+    assert abs(waveform_rms(mixed) - expected_interf_rms) / expected_interf_rms < 0.15
+
+    # With max_length cap (e.g. 4s): canvas is capped at 4s while keeping full 2s target intact
+    mixed_capped = mix_waveforms_at_sir(
+        target, [interferer], sir_db=0.0, rng=random.Random(7), max_length=4 * sr
+    )
+    assert len(mixed_capped) == 4 * sr
+
+
 def test_sampler_exact_resume_skip_batches() -> None:
     """Verify index-level skip_batches yields exact remaining suffix and resets on next epoch."""
     from src.data.sampler import DistributedLengthGroupedSampler

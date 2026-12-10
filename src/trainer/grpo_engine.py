@@ -204,6 +204,7 @@ class GRPOTrainerEngine:
             output_dir=self.train_cfg.get("output_dir", "checkpoints/ts_stage4_grpo"),
             save_total_limit=int(self.train_cfg.get("save_total_limit", 3)),
             save_optimizer_state=False,
+            save_dtype=self.train_cfg.get("save_dtype"),
         )
         self.global_step = 0
 

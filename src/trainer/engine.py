@@ -64,6 +64,7 @@ class TrainerEngine:
             output_dir=self.train_cfg.get("output_dir", "checkpoints/default_run"),
             save_total_limit=int(self.train_cfg.get("save_total_limit", 3)),
             save_optimizer_state=bool(self.train_cfg.get("save_optimizer_state", True)),
+            save_dtype=self.train_cfg.get("save_dtype"),
         )
         self.metric_tracker = MetricTracker(ema_decay=float(self.log_cfg.get("ema_decay", 0.95)))
 
