@@ -10,23 +10,10 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from src.core.registry import ENCODER_REGISTRY
+from src.core.utils import resolve_torch_dtype
 from src.models.encoders.base import BaseAudioEncoder
 
 logger = logging.getLogger(__name__)
-
-
-def _resolve_dtype(dtype_str: Optional[str]) -> Optional[torch.dtype]:
-    if dtype_str is None:
-        return None
-    mapping = {
-        "bfloat16": torch.bfloat16,
-        "bf16": torch.bfloat16,
-        "float16": torch.float16,
-        "fp16": torch.float16,
-        "float32": torch.float32,
-        "fp32": torch.float32,
-    }
-    return mapping.get(str(dtype_str).lower())
 
 
 @ENCODER_REGISTRY.register("whisper")
@@ -59,7 +46,7 @@ class WhisperAudioEncoder(BaseAudioEncoder):
         self.pad_to_30s = bool(pad_to_30s)
         self.use_segment_embedding = bool(use_segment_embedding)
         self.drop_ref_output = bool(drop_ref_output)
-        dtype = _resolve_dtype(torch_dtype)
+        dtype = resolve_torch_dtype(torch_dtype)
 
         if model_config is not None:
             cfg = WhisperConfig(**model_config)

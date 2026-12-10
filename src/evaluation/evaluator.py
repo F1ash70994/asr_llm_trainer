@@ -16,15 +16,12 @@ from src.core.dist_utils import all_gather_object, broadcast_object, is_main_pro
 from src.core.logger import TensorBoardLogger
 from src.core.metrics import BaseMetric, resolve_text_normalizer_name
 from src.core.registry import METRIC_REGISTRY
+from src.data.collator import identity_collate
 from src.data.datasets.base import AudioSample, BaseAudioDataset
 from src.data.sampler import DistributedSortedEvalSampler
 from src.inference.predictor import AudioLLMPredictor
 
 logger = logging.getLogger(__name__)
-
-
-def _identity_collate(samples: List[AudioSample]) -> List[AudioSample]:
-    return samples
 
 
 class DistributedEvaluator:
@@ -79,7 +76,7 @@ class DistributedEvaluator:
             batch_size=self.batch_size,
             sampler=sampler,
             num_workers=self.num_workers,
-            collate_fn=_identity_collate,
+            collate_fn=identity_collate,
             pin_memory=False,
         )
 

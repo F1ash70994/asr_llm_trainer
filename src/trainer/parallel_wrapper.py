@@ -14,6 +14,7 @@ from torch.optim import Optimizer
 from torch.optim.lr_scheduler import LRScheduler
 
 from src.core.dist_utils import get_device, get_local_rank, get_world_size, is_dist_initialized
+from src.core.utils import resolve_torch_dtype
 from src.models.audio_llm import AudioLLM
 from src.trainer.optimizer import build_optimizer, build_scheduler, get_module_learning_rates
 
@@ -21,17 +22,11 @@ logger = logging.getLogger(__name__)
 
 
 def _resolve_precision_dtype(precision: str, device: torch.device) -> Optional[torch.dtype]:
-    prec = precision.lower()
     if device.type != "cuda":
         # On CPU dev/test environments keep fp32 unless explicitly running on CUDA
         return None
-    if prec == "bf16":
-        return torch.bfloat16
-    if prec == "fp16":
-        return torch.float16
-    if prec == "fp32":
-        return None
-    raise ValueError(f"Unsupported precision '{precision}'.")
+    dtype = resolve_torch_dtype(precision, strict=True)
+    return None if dtype == torch.float32 else dtype
 
 
 class ParallelEngine:

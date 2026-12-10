@@ -10,23 +10,10 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from src.core.registry import ENCODER_REGISTRY
+from src.core.utils import resolve_torch_dtype
 from src.models.encoders.base import BaseAudioEncoder, make_pad_mask
 
 logger = logging.getLogger(__name__)
-
-
-def _resolve_dtype(dtype_str: Optional[str]) -> Optional[torch.dtype]:
-    if dtype_str is None:
-        return None
-    mapping = {
-        "bfloat16": torch.bfloat16,
-        "bf16": torch.bfloat16,
-        "float16": torch.float16,
-        "fp16": torch.float16,
-        "float32": torch.float32,
-        "fp32": torch.float32,
-    }
-    return mapping.get(str(dtype_str).lower())
 
 
 @ENCODER_REGISTRY.register("wavlm", aliases=["hubert"])
@@ -48,7 +35,7 @@ class WavLMHubertEncoder(BaseAudioEncoder):
         from transformers import AutoModel, HubertConfig, HubertModel, WavLMConfig, WavLMModel
 
         self.use_weighted_layer_sum = bool(use_weighted_layer_sum)
-        dtype = _resolve_dtype(torch_dtype)
+        dtype = resolve_torch_dtype(torch_dtype)
 
         if model_config is not None:
             if model_type.lower() == "hubert":

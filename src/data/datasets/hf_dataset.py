@@ -8,8 +8,9 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Union
 
 from src.core.registry import DATASET_REGISTRY
 from src.data.datasets.base import AudioRecord, AudioSample, BaseAudioDataset
+from src.data.hf_utils import disable_hf_audio_decoding, load_hf_audio_table
 from src.data.processor import AudioProcessor
-from src.data.text_override import load_text_override_map
+from src.data.text_override import TextOverrideEntry, load_text_override_entries
 
 logger = logging.getLogger(__name__)
 
@@ -63,15 +64,15 @@ class HuggingFaceAudioDataset(BaseAudioDataset):
         )
         self.field_map = dict(field_map or {})
         self.default_duration = float(default_duration)
-        self._text_override: Optional[Dict[str, str]] = (
-            load_text_override_map(text_override_path) if text_override_path else None
+        self._text_override: Optional[Dict[str, TextOverrideEntry]] = (
+            load_text_override_entries(text_override_path) if text_override_path else None
         )
         self.drop_unmatched_text_override = bool(drop_unmatched_text_override)
 
         if hf_dataset is not None:
-            ds = hf_dataset
+            ds = disable_hf_audio_decoding(hf_dataset)
         else:
-            ds = self._load_hf_dataset(
+            ds = load_hf_audio_table(
                 path=path,
                 subset=subset,
                 split=split,
@@ -84,79 +85,24 @@ class HuggingFaceAudioDataset(BaseAudioDataset):
             limit = min(int(max_samples), len(ds))
             ds = ds.select(range(limit)) if hasattr(ds, "select") else ds[:limit]
 
-        ds = self._disable_hf_audio_decoding(ds)
         self._dataset = ds
         self._indices, self._durations = self._build_index_and_durations()
         logger.info(
-            "Loaded HuggingFaceAudioDataset (%s/%s/%s) with %d samples.",
+            "Loaded HuggingFaceAudioDataset (%s/%s/%s) with %d samples (total %.2f hours).",
             path or "in-memory",
             subset or "-",
             split,
             len(self._indices),
+            sum(self._durations) / 3600.0,
         )
 
-    @staticmethod
-    def _load_hf_dataset(
-        *,
-        path: Optional[str],
-        subset: Optional[str],
-        split: str,
-        data_files: Optional[Union[str, Sequence[str], Mapping[str, Any]]],
-        load_from_disk: bool,
-        trust_remote_code: bool,
-    ) -> Any:
-        try:
-            import datasets
-        except ImportError as exc:
-            raise ImportError(
-                "HuggingFaceAudioDataset requires `datasets`. Install via `pip install datasets`."
-            ) from exc
-
-        if load_from_disk:
-            if not path:
-                raise ValueError("load_from_disk=True requires 'path'.")
-            loaded = datasets.load_from_disk(path)
-            if isinstance(loaded, datasets.DatasetDict):
-                return loaded[split]
-            return loaded
-
-        if path is None and data_files is None:
-            raise ValueError("HuggingFaceAudioDataset requires 'path', 'data_files', or 'hf_dataset'.")
-
-        resolved_path = path
-        resolved_files = data_files
-        if resolved_path and Path(resolved_path).suffix.lower() in {".parquet", ".arrow"}:
-            resolved_files = resolved_path
-            resolved_path = "parquet" if Path(resolved_path).suffix.lower() == ".parquet" else "arrow"
-
-        kwargs: Dict[str, Any] = {"split": split}
-        if subset:
-            kwargs["name"] = subset
-        if resolved_files is not None:
-            kwargs["data_files"] = resolved_files
-        if trust_remote_code:
-            kwargs["trust_remote_code"] = True
-
-        return datasets.load_dataset(resolved_path or "parquet", **kwargs)
-
-    @staticmethod
-    def _disable_hf_audio_decoding(ds: Any) -> Any:
-        """Disable HF datasets' built-in Audio decoder (avoids requiring torchcodec on datasets>=4.0).
-
-        AudioProcessor natively decodes ``{"bytes": ..., "path": ...}`` via soundfile/torchaudio.
-        """
-        features = getattr(ds, "features", None)
-        if not features or not hasattr(ds, "cast_column"):
-            return ds
-        try:
-            import datasets
-
-            for col_name, feat in list(features.items()):
-                if isinstance(feat, datasets.Audio):
-                    ds = ds.cast_column(col_name, datasets.Audio(decode=False))
-        except Exception:
-            pass
-        return ds
+    def _lookup_override(self, utt_id: str) -> Optional[TextOverrideEntry]:
+        if self._text_override is None:
+            return None
+        entry = self._text_override.get(utt_id)
+        if entry is None:
+            entry = self._text_override.get(Path(utt_id).stem)
+        return entry
 
     def _build_index_and_durations(self) -> tuple[List[int], List[float]]:
         total = len(self._dataset)
@@ -181,13 +127,16 @@ class HuggingFaceAudioDataset(BaseAudioDataset):
                 if raw_durations is not None and raw_durations[idx] is not None
                 else 0.0
             )
-            if not self._within_duration_bounds(dur):
-                continue
-            if self._text_override is not None and self.drop_unmatched_text_override:
+            if self._text_override is not None:
                 raw_id = str(raw_ids[idx]) if raw_ids is not None else f"hf_{idx}"
-                if raw_id not in self._text_override and Path(raw_id).stem not in self._text_override:
+                ov = self._lookup_override(raw_id)
+                if ov is None and self.drop_unmatched_text_override:
                     dropped_unmatched += 1
                     continue
+                if ov is not None and dur <= 0.0 and ov.duration is not None:
+                    dur = ov.duration
+            if not self._within_duration_bounds(dur):
+                continue
             indices.append(idx)
             durations.append(dur if dur > 0.0 else self.default_duration)
 
@@ -234,15 +183,17 @@ class HuggingFaceAudioDataset(BaseAudioDataset):
                 target_val = ""
 
         utt_id_str = str(row.get(id_col, f"hf_{raw_idx}"))
-        if self._text_override is not None:
-            overridden = self._text_override.get(utt_id_str) or self._text_override.get(Path(utt_id_str).stem)
-            if overridden is not None:
-                target_val = overridden
+        dur_val = float(row.get(dur_col, 0.0) or 0.0)
+        ov = self._lookup_override(utt_id_str)
+        if ov is not None:
+            target_val = ov.text
+            if dur_val <= 0.0 and ov.duration is not None:
+                dur_val = ov.duration
 
         record = AudioRecord(
             id=utt_id_str,
             audio=audio_val,
-            duration=float(row.get(dur_col, 0.0) or 0.0),
+            duration=dur_val,
             prompt=str(row[prompt_col]) if row.get(prompt_col) else None,
             target=str(target_val),
             system_prompt=row.get(sys_col),

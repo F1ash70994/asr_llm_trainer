@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Optional, Sequence
 import torch
 
 from src.core.dist_utils import get_device
+from src.core.utils import resolve_torch_dtype
 from src.data.datasets.base import AudioSample
 from src.data.processor import AudioProcessor
 from src.inference.predictor import PredictionResult
@@ -45,15 +46,9 @@ class BaseExternalPredictor:
     def _resolve_dtype(dtype_str: str, device: torch.device) -> torch.dtype:
         if device.type == "cpu":
             return torch.float32
-        mapping = {
-            "bf16": torch.bfloat16,
-            "bfloat16": torch.bfloat16,
-            "fp16": torch.float16,
-            "float16": torch.float16,
-            "fp32": torch.float32,
-            "float32": torch.float32,
-        }
-        return mapping.get(dtype_str.lower(), torch.bfloat16)
+        resolved = resolve_torch_dtype(dtype_str, default=torch.bfloat16)
+        assert resolved is not None
+        return resolved
 
     def predict_batch(
         self,

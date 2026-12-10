@@ -3,32 +3,22 @@
 from __future__ import annotations
 
 import logging
-from typing import Any, Dict, Mapping, Optional, Type
+from typing import Any, Dict, Mapping, Optional, Tuple, Type
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
+from src.core.constants import IGNORE_INDEX
 from src.core.registry import LLM_REGISTRY
+from src.core.utils import resolve_torch_dtype as _resolve_torch_dtype
 from src.models.llms.base import BaseLLM
 
 logger = logging.getLogger(__name__)
 
 
 def resolve_torch_dtype(dtype_str: Optional[str]) -> Optional[torch.dtype]:
-    if dtype_str is None or dtype_str == "auto":
-        return None
-    mapping = {
-        "bfloat16": torch.bfloat16,
-        "bf16": torch.bfloat16,
-        "float16": torch.float16,
-        "fp16": torch.float16,
-        "float32": torch.float32,
-        "fp32": torch.float32,
-    }
-    key = str(dtype_str).lower()
-    if key not in mapping:
-        raise ValueError(f"Unsupported torch_dtype '{dtype_str}'.")
-    return mapping[key]
+    return _resolve_torch_dtype(dtype_str, strict=True)
 
 
 def resolve_attn_implementation(requested: Optional[str]) -> Optional[str]:
@@ -66,12 +56,14 @@ class HFCausalLM(BaseLLM):
         attn_implementation: Optional[str] = "flash_attention_2",
         torch_dtype: Optional[str] = "bfloat16",
         trust_remote_code: bool = True,
+        label_only_ce: bool = True,
         **kwargs: Any,
     ) -> None:
         super().__init__()
         from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
         self.pretrained_path = pretrained_path
+        self.label_only_ce = bool(label_only_ce)
         resolved_attn = resolve_attn_implementation(attn_implementation)
         resolved_dtype = resolve_torch_dtype(torch_dtype)
 
@@ -193,6 +185,57 @@ class HFCausalLM(BaseLLM):
             return type(layers[0])
         return None
 
+    def _unwrap_causal_lm(self) -> Optional[Tuple[nn.Module, nn.Module]]:
+        """Return ``(transformer_backbone, lm_head)`` for Qwen/Llama/Mistral CausalLM (including PEFT LoRA)."""
+        causal_lm = self.model.get_base_model() if hasattr(self.model, "get_base_model") else self.model
+        backbone = getattr(causal_lm, "model", None)
+        lm_head = causal_lm.get_output_embeddings() if hasattr(causal_lm, "get_output_embeddings") else getattr(causal_lm, "lm_head", None)
+        if backbone is not None and lm_head is not None:
+            return backbone, lm_head
+        return None
+
+    def _forward_label_only_ce(
+        self,
+        *,
+        backbone: nn.Module,
+        lm_head: nn.Module,
+        inputs_embeds: torch.Tensor,
+        attention_mask: torch.Tensor,
+        labels: torch.Tensor,
+        **kwargs: Any,
+    ) -> Any:
+        """Compute exact CausalLM CrossEntropy strictly on supervised (``label != -100``) positions.
+
+        In Audio-LLM training, 80-90% of sequence positions are audio frames and prompt tokens masked
+        with ``IGNORE_INDEX (-100)``. Skipping ``lm_head`` projection on masked positions yields
+        mathematically identical loss & gradients while cutting 151k-vocab logits VRAM by ~85%.
+        """
+        from transformers.modeling_outputs import CausalLMOutputWithPast
+
+        backbone_out = backbone(
+            inputs_embeds=inputs_embeds,
+            attention_mask=attention_mask,
+            use_cache=kwargs.pop("use_cache", False),
+            return_dict=True,
+            **kwargs,
+        )
+        hidden_states = backbone_out.last_hidden_state  # [B, L, H]
+
+        shift_hidden = hidden_states[:, :-1, :]
+        shift_labels = labels[:, 1:]
+        valid_mask = shift_labels != IGNORE_INDEX
+
+        if bool(valid_mask.any().item()):
+            valid_hidden = shift_hidden[valid_mask]  # [N_valid, H]
+            valid_targets = shift_labels[valid_mask].long()  # [N_valid]
+            valid_logits = lm_head(valid_hidden)  # [N_valid, V]
+            loss = F.cross_entropy(valid_logits.float(), valid_targets, reduction="mean")
+        else:
+            valid_logits = lm_head(shift_hidden[:, :0, :])
+            loss = hidden_states.sum() * 0.0
+
+        return CausalLMOutputWithPast(loss=loss, logits=valid_logits)
+
     def forward(
         self,
         inputs_embeds: torch.Tensor,
@@ -200,6 +243,20 @@ class HFCausalLM(BaseLLM):
         labels: Optional[torch.Tensor] = None,
         **kwargs: Any,
     ) -> Any:
+        return_full_logits = bool(kwargs.pop("return_full_logits", False))
+        if labels is not None and getattr(self, "label_only_ce", True) and not return_full_logits:
+            unwrapped = self._unwrap_causal_lm()
+            if unwrapped is not None:
+                backbone, lm_head = unwrapped
+                return self._forward_label_only_ce(
+                    backbone=backbone,
+                    lm_head=lm_head,
+                    inputs_embeds=inputs_embeds,
+                    attention_mask=attention_mask,
+                    labels=labels,
+                    **kwargs,
+                )
+
         return self.model(
             inputs_embeds=inputs_embeds,
             attention_mask=attention_mask,

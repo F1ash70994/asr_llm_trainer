@@ -46,7 +46,9 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from src.data.audio_mixing import infer_speaker_id, mix_waveforms_at_sir
 from src.data.datasets.ts_asr_dataset import COCKTAIL_STANDARD_PROMPT
+from src.data.hf_utils import load_hf_audio_table
 from src.data.processor import AudioProcessor
 
 logging.basicConfig(level=logging.INFO, format="[%(asctime)s][%(levelname)s] %(message)s")
@@ -62,76 +64,8 @@ class UtteranceItem:
     duration: float
 
 
-def _rms(wav: np.ndarray) -> float:
-    return float(np.sqrt(np.mean(np.square(wav, dtype=np.float64)) + 1e-12))
-
-
-def mix_at_sir(
-    target_wav: np.ndarray,
-    interferer_wavs: Sequence[np.ndarray],
-    sir_db: float,
-    *,
-    rng: random.Random,
-    random_offset: bool = True,
-) -> np.ndarray:
-    """Mix target waveform with 1..K interferers so total interferer RMS satisfies exact ``sir_db``.
-
-    ``sir_db = 20 * log10(rms(target) / rms(sum_interferers))``.
-    Negative ``sir_db`` (e.g. -5, -10 dB) means interferers are louder than the target speaker.
-    """
-    t_len = len(target_wav)
-    if not interferer_wavs:
-        return target_wav.astype(np.float32)
-
-    interf_mix = np.zeros(t_len, dtype=np.float64)
-    for iw in interferer_wavs:
-        if len(iw) == 0:
-            continue
-        buf = np.zeros(t_len, dtype=np.float64)
-        if len(iw) >= t_len:
-            start = rng.randint(0, len(iw) - t_len) if random_offset and len(iw) > t_len else 0
-            buf[:] = iw[start : start + t_len]
-        else:
-            max_off = t_len - len(iw)
-            offset = rng.randint(0, max_off) if (random_offset and max_off > 0) else 0
-            buf[offset : offset + len(iw)] = iw
-        # Equalize individual interferers before summing
-        iw_rms = _rms(buf)
-        if iw_rms > 1e-6:
-            buf = buf / iw_rms
-        interf_mix += buf
-
-    t_rms = _rms(target_wav)
-    i_rms = _rms(interf_mix)
-    if i_rms < 1e-6 or t_rms < 1e-6:
-        return target_wav.astype(np.float32)
-
-    desired_i_rms = t_rms / (10.0 ** (sir_db / 20.0))
-    scaled_interf = interf_mix * (desired_i_rms / i_rms)
-    mixed = target_wav.astype(np.float64) + scaled_interf
-
-    peak = float(np.max(np.abs(mixed)))
-    if peak > 0.99:
-        mixed = mixed * (0.99 / peak)
-    return mixed.astype(np.float32)
-
-
-def _infer_speaker_id(item: Dict[str, Any], raw_id: str, audio_path: str) -> str:
-    for key in ("speaker_id", "speaker", "spk_id", "spk"):
-        val = item.get(key)
-        if val is not None and str(val).strip():
-            return str(val).strip()
-    # AISHELL-1 filename convention: BAC009S0764W0121.wav -> S0764
-    stem = Path(audio_path).stem if audio_path else raw_id
-    if "S" in stem and "W" in stem and stem.startswith("BAC"):
-        s_idx = stem.find("S")
-        w_idx = stem.find("W", s_idx)
-        if w_idx > s_idx:
-            return stem[s_idx:w_idx]
-    # LibriSpeech convention: 1089-134686-0000 -> 1089
-    if "-" in stem:
-        return stem.split("-", 1)[0]
-    return Path(audio_path).parent.name if audio_path else "spk_unknown"
+# Re-exported alias for backwards compatibility with existing callers/tests
+mix_at_sir = mix_waveforms_at_sir
 
 
 def load_utterances_from_jsonl(
@@ -154,7 +88,7 @@ def load_utterances_from_jsonl(
             if not p.is_absolute() and audio_root is not None:
                 p = audio_root / p
             utt_id = str(obj.get("id", f"utt_{idx:06d}"))
-            spk = _infer_speaker_id(obj, utt_id, str(p))
+            spk = infer_speaker_id(row=obj, utt_id=utt_id, audio_path=str(p))
             text = str(obj.get("target") if obj.get("target") is not None else obj.get("text", "")).strip()
             dur = float(obj.get("duration", 0.0) or 0.0)
             if dur <= 0.0:
@@ -172,24 +106,8 @@ def load_utterances_from_hf(
     *,
     max_source_utterances: int = 2000,
 ) -> List[UtteranceItem]:
-    import datasets
-    from datasets import Audio, load_dataset
-
     cache_wav_dir.mkdir(parents=True, exist_ok=True)
-    local_p = Path(repo_id)
-    if local_p.is_dir() and (
-        (local_p / "dataset_dict.json").is_file() or (local_p / "dataset_info.json").is_file()
-    ):
-        loaded = datasets.load_from_disk(str(local_p))
-        ds = loaded[split] if isinstance(loaded, datasets.DatasetDict) else loaded
-    else:
-        kwargs: Dict[str, Any] = {"split": split}
-        if subset:
-            kwargs["name"] = subset
-        ds = load_dataset(repo_id, **kwargs)
-
-    if "audio" in ds.column_names:
-        ds = ds.cast_column("audio", Audio(decode=False))
+    ds = load_hf_audio_table(path=repo_id, subset=subset, split=split)
 
     items: List[UtteranceItem] = []
     limit = min(len(ds), max_source_utterances) if max_source_utterances > 0 else len(ds)
@@ -206,7 +124,7 @@ def load_utterances_from_hf(
         else:
             info = sf.info(str(wav_path))
             dur = float(info.duration)
-        spk = _infer_speaker_id(row, utt_id, str(raw_audio_path or wav_path))
+        spk = infer_speaker_id(row=row, utt_id=utt_id, audio_path=str(raw_audio_path or wav_path))
         text = str(row.get("text") or row.get("sentence") or "").strip()
         items.append(UtteranceItem(id=safe_stem, speaker_id=spk, audio_path=str(wav_path), text=text, duration=dur))
     return items

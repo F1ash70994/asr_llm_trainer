@@ -1,27 +1,41 @@
-"""Zero-copy text label override loader (e.g. OpenSLR 145 LibriSpeech-PC restored punctuation & casing)."""
+"""Zero-copy text & real-duration override loader (e.g. OpenSLR 145 LibriSpeech-PC).
+
+Provides both restored punctuation/capitalization text AND exact utterance durations so
+length-grouped batching (``DistributedLengthGroupedSampler``) never falls back to a fake
+``default_duration=5.0`` on HuggingFace corpora lacking a ``duration`` column (like LibriSpeech).
+"""
 
 from __future__ import annotations
 
 import json
 import logging
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Union
+from typing import Dict, List, Optional, Union
 
 logger = logging.getLogger(__name__)
 
-_TEXT_OVERRIDE_CACHE: Dict[str, Dict[str, str]] = {}
+
+@dataclass(frozen=True)
+class TextOverrideEntry:
+    text: str
+    duration: Optional[float] = None
 
 
-def load_text_override_map(path: Union[str, Path]) -> Dict[str, str]:
-    """Load an ``utt_id -> restored_text`` dictionary from a JSONL/JSON file or directory of manifests.
+_ENTRY_CACHE: Dict[str, Dict[str, TextOverrideEntry]] = {}
 
-    Results are cached per resolved path within the process so multiple dataset splits sharing the
-    same override directory (e.g. LibriSpeech clean + other) only parse disk files once.
+
+def load_text_override_entries(path: Union[str, Path]) -> Dict[str, TextOverrideEntry]:
+    """Load ``utt_id -> TextOverrideEntry(text, duration)`` from a JSONL/JSON file or directory.
+
+    Results are cached per resolved path within the process so multiple splits sharing the same
+    override directory (e.g. LibriSpeech clean + other) only parse disk files once.
     """
     p = Path(path)
     cache_key = str(p.resolve()) if p.exists() else str(p)
-    if cache_key in _TEXT_OVERRIDE_CACHE:
-        return _TEXT_OVERRIDE_CACHE[cache_key]
+    if cache_key in _ENTRY_CACHE:
+        return _ENTRY_CACHE[cache_key]
+
     if not p.exists():
         raise FileNotFoundError(
             f"text_override_path not found: {p}\n"
@@ -42,7 +56,8 @@ def load_text_override_map(path: Union[str, Path]) -> Dict[str, str]:
     else:
         files = [p]
 
-    mapping: Dict[str, str] = {}
+    mapping: Dict[str, TextOverrideEntry] = {}
+    with_dur = 0
     for fp in files:
         with fp.open("r", encoding="utf-8") as f:
             for line in f:
@@ -62,6 +77,17 @@ def load_text_override_map(path: Union[str, Path]) -> Dict[str, str]:
                 if not text_str:
                     continue
 
+                raw_dur = obj.get("duration")
+                dur_val: Optional[float] = None
+                if raw_dur is not None:
+                    try:
+                        d = float(raw_dur)
+                        if d > 0.0:
+                            dur_val = d
+                            with_dur += 1
+                    except (TypeError, ValueError):
+                        pass
+
                 raw_id = obj.get("id")
                 if raw_id is not None and str(raw_id).strip():
                     utt_id = str(raw_id).strip()
@@ -69,8 +95,20 @@ def load_text_override_map(path: Union[str, Path]) -> Dict[str, str]:
                     fp_val = obj.get("audio_filepath") or obj.get("audio_path") or ""
                     utt_id = Path(str(fp_val)).stem
                 if utt_id:
-                    mapping[utt_id] = text_str
+                    mapping[utt_id] = TextOverrideEntry(text=text_str, duration=dur_val)
 
-    logger.info("Loaded %d text override entries from %s (%d file(s)).", len(mapping), p, len(files))
-    _TEXT_OVERRIDE_CACHE[cache_key] = mapping
+    logger.info(
+        "Loaded %d text override entries (%d with real durations) from %s (%d file(s)).",
+        len(mapping),
+        with_dur,
+        p,
+        len(files),
+    )
+    _ENTRY_CACHE[cache_key] = mapping
     return mapping
+
+
+def load_text_override_map(path: Union[str, Path]) -> Dict[str, str]:
+    """Convenience wrapper returning plain ``utt_id -> restored_text`` dictionary."""
+    entries = load_text_override_entries(path)
+    return {k: v.text for k, v in entries.items()}

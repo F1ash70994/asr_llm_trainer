@@ -27,6 +27,7 @@ import numpy as np
 import torch
 
 from src.core.registry import DATASET_REGISTRY
+from src.data.audio_mixing import infer_speaker_id, mix_waveforms_at_sir
 from src.data.datasets.base import AudioSample, BaseAudioDataset
 from src.data.datasets.ts_asr_dataset import (
     COCKTAIL_STANDARD_PROMPT,
@@ -34,8 +35,9 @@ from src.data.datasets.ts_asr_dataset import (
     concat_reference_and_mixture,
     crop_reference_waveform,
 )
+from src.data.hf_utils import load_hf_audio_table
 from src.data.processor import AudioProcessor
-from src.data.text_override import load_text_override_map
+from src.data.text_override import TextOverrideEntry, load_text_override_entries
 
 logger = logging.getLogger(__name__)
 
@@ -48,88 +50,6 @@ class _SourceEntry:
     speaker_id: str
     text: str
     duration: float
-
-
-def _rms_np(wav: np.ndarray) -> float:
-    return float(np.sqrt(np.mean(np.square(wav, dtype=np.float64)) + 1e-12))
-
-
-def _mix_waveforms_at_sir(
-    target_wav: np.ndarray,
-    interferer_wavs: Sequence[np.ndarray],
-    sir_db: float,
-    *,
-    rng: random.Random,
-    noise_wav: Optional[np.ndarray] = None,
-    noise_snr_db: Optional[float] = None,
-) -> np.ndarray:
-    """Mix target waveform with 1..K interferers at exact RMS ``sir_db`` plus optional background noise."""
-    t_len = len(target_wav)
-    mixed = target_wav.astype(np.float64)
-    t_rms = _rms_np(mixed)
-
-    if interferer_wavs and t_rms > 1e-6:
-        interf_sum = np.zeros(t_len, dtype=np.float64)
-        for iw in interferer_wavs:
-            if len(iw) == 0:
-                continue
-            buf = np.zeros(t_len, dtype=np.float64)
-            if len(iw) >= t_len:
-                start = rng.randint(0, len(iw) - t_len) if len(iw) > t_len else 0
-                buf[:] = iw[start : start + t_len]
-            else:
-                max_off = t_len - len(iw)
-                offset = rng.randint(0, max_off) if max_off > 0 else 0
-                buf[offset : offset + len(iw)] = iw
-            iw_rms = _rms_np(buf)
-            if iw_rms > 1e-6:
-                buf = buf / iw_rms
-            interf_sum += buf
-
-        i_rms = _rms_np(interf_sum)
-        if i_rms > 1e-6:
-            desired_i_rms = t_rms / (10.0 ** (sir_db / 20.0))
-            mixed = mixed + interf_sum * (desired_i_rms / i_rms)
-
-    if noise_wav is not None and len(noise_wav) > 0 and noise_snr_db is not None and t_rms > 1e-6:
-        if len(noise_wav) >= t_len:
-            start = rng.randint(0, len(noise_wav) - t_len) if len(noise_wav) > t_len else 0
-            n_seg = noise_wav[start : start + t_len].astype(np.float64)
-        else:
-            reps = (t_len + len(noise_wav) - 1) // len(noise_wav)
-            n_seg = np.tile(noise_wav, reps)[:t_len].astype(np.float64)
-        n_rms = _rms_np(n_seg)
-        if n_rms > 1e-6:
-            desired_n_rms = t_rms / (10.0 ** (noise_snr_db / 20.0))
-            mixed = mixed + n_seg * (desired_n_rms / n_rms)
-
-    peak = float(np.max(np.abs(mixed)))
-    if peak > 0.99:
-        mixed = mixed * (0.99 / peak)
-    return mixed.astype(np.float32)
-
-
-def _infer_spk_from_fields(
-    *,
-    explicit_spk: Optional[Any],
-    utt_id: str,
-    audio_path: str = "",
-) -> str:
-    if explicit_spk is not None and str(explicit_spk).strip():
-        return str(explicit_spk).strip()
-    stem = Path(audio_path).stem if audio_path else Path(utt_id).stem
-    # AISHELL-1/2 convention: BAC009S0764W0121 -> S0764
-    if stem.startswith("BAC") and "S" in stem and "W" in stem:
-        s_idx = stem.find("S")
-        w_idx = stem.find("W", s_idx)
-        if w_idx > s_idx:
-            return stem[s_idx:w_idx]
-    # LibriSpeech convention: 1089-134686-0000 -> 1089
-    if "-" in stem:
-        return stem.split("-", 1)[0]
-    if "_" in stem:
-        return stem.split("_", 1)[0]
-    return Path(audio_path).parent.name if audio_path else "spk_unknown"
 
 
 class _CorpusBackend:
@@ -145,8 +65,8 @@ class _CorpusBackend:
         self.max_samples = int(spec["max_samples"]) if spec.get("max_samples") else None
         self.audio_root = Path(spec["audio_root"]) if spec.get("audio_root") else None
         override_path = spec.get("text_override_path")
-        self._text_override: Optional[Dict[str, str]] = (
-            load_text_override_map(override_path) if override_path else None
+        self._text_override: Optional[Dict[str, TextOverrideEntry]] = (
+            load_text_override_entries(override_path) if override_path else None
         )
         self.drop_unmatched_text_override = bool(spec.get("drop_unmatched_text_override", True))
 
@@ -158,6 +78,11 @@ class _CorpusBackend:
             self._init_jsonl(Path(spec["manifest_path"]))
         else:
             self._init_hf(spec)
+
+    def _lookup_override(self, utt_id: str) -> Optional[TextOverrideEntry]:
+        if self._text_override is None:
+            return None
+        return self._text_override.get(utt_id) or self._text_override.get(Path(utt_id).stem)
 
     def _init_jsonl(self, path: Path) -> None:
         if not path.is_file():
@@ -181,14 +106,21 @@ class _CorpusBackend:
                 p = Path(str(raw_audio))
                 if not p.is_absolute() and self.audio_root is not None:
                     p = self.audio_root / p
+                utt_id = str(obj.get(id_col, f"{self.name}_{idx}"))
                 text = str(obj.get(text_col) if obj.get(text_col) is not None else obj.get("target", "")).strip()
+                dur = float(obj.get(dur_col, 0.0) or 0.0)
+                if self._text_override is not None:
+                    ov = self._lookup_override(utt_id)
+                    if ov is not None:
+                        text = ov.text
+                        if dur <= 0.0 and ov.duration is not None:
+                            dur = ov.duration
+                    elif self.drop_unmatched_text_override:
+                        continue
                 if not text:
                     continue
-                utt_id = str(obj.get(id_col, f"{self.name}_{idx}"))
-                spk = _infer_spk_from_fields(
-                    explicit_spk=obj.get(spk_col), utt_id=utt_id, audio_path=str(p)
-                )
-                dur = float(obj.get(dur_col, 0.0) or 0.0) or self.default_duration
+                spk = infer_speaker_id(explicit_spk=obj.get(spk_col), row=obj, utt_id=utt_id, audio_path=str(p))
+                dur = dur or self.default_duration
                 row_idx = len(rows)
                 rows.append({"audio": str(p)})
                 self.entries.append(
@@ -206,60 +138,15 @@ class _CorpusBackend:
         self._jsonl_rows = rows
 
     def _init_hf(self, spec: Mapping[str, Any]) -> None:
-        import datasets
-
-        path = str(spec["path"])
-        subset = spec.get("subset")
-        split = str(spec.get("split", "train"))
-        load_from_disk = bool(spec.get("load_from_disk", False))
-        local_p = Path(path)
-
-        if load_from_disk or (
-            local_p.is_dir()
-            and ((local_p / "dataset_dict.json").is_file() or (local_p / "dataset_info.json").is_file())
-        ):
-            loaded = datasets.load_from_disk(path)
-            if isinstance(loaded, datasets.DatasetDict):
-                if "+" in split:
-                    parts = [loaded[s.strip()] for s in split.split("+") if s.strip() in loaded]
-                    ds = datasets.concatenate_datasets(parts)
-                elif split in loaded:
-                    ds = loaded[split]
-                else:
-                    # Fallback: concatenate all train* splits if "train" is sharded (e.g. train.100, train.360)
-                    train_keys = [k for k in sorted(loaded.keys()) if k.startswith(split)]
-                    if not train_keys:
-                        raise KeyError(f"Split '{split}' not found in {path}; available: {list(loaded.keys())}")
-                    ds = datasets.concatenate_datasets([loaded[k] for k in train_keys])
-            else:
-                ds = loaded
-        else:
-            kwargs: Dict[str, Any] = {"split": split}
-            if subset:
-                kwargs["name"] = subset
-            try:
-                ds = datasets.load_dataset(path, **kwargs)
-            except ValueError:
-                # If requested split="train" doesn't exist (e.g. LibriSpeech has train.100 / train.360),
-                # auto-discover and concatenate matching splits.
-                all_ds = datasets.load_dataset(path, name=subset) if subset else datasets.load_dataset(path)
-                if isinstance(all_ds, datasets.DatasetDict):
-                    matched = [k for k in sorted(all_ds.keys()) if k.startswith(split)]
-                    if not matched:
-                        raise
-                    ds = datasets.concatenate_datasets([all_ds[k] for k in matched])
-                else:
-                    ds = all_ds
-
+        ds = load_hf_audio_table(
+            path=str(spec["path"]),
+            subset=spec.get("subset"),
+            split=str(spec.get("split", "train")),
+            load_from_disk=bool(spec.get("load_from_disk", False)),
+            auto_concat_sharded_split=True,
+        )
         if self.max_samples and len(ds) > self.max_samples:
             ds = ds.select(range(self.max_samples))
-
-        # Disable built-in audio decoding (avoids torchcodec requirement & speeds up metadata scan)
-        features = getattr(ds, "features", None)
-        if features and hasattr(ds, "cast_column"):
-            for col_name, feat in list(features.items()):
-                if isinstance(feat, datasets.Audio):
-                    ds = ds.cast_column(col_name, datasets.Audio(decode=False))
 
         self._hf_ds = ds
         cols = set(ds.column_names)
@@ -278,18 +165,20 @@ class _CorpusBackend:
         for idx in range(len(ds)):
             utt_id = str(raw_ids[idx]) if raw_ids is not None else f"{self.name}_{idx}"
             text = str(raw_texts[idx] or "").strip()
+            dur = float(raw_durs[idx]) if (raw_durs is not None and raw_durs[idx]) else 0.0
             if self._text_override is not None:
-                overridden = self._text_override.get(utt_id) or self._text_override.get(Path(utt_id).stem)
-                if overridden is not None:
-                    text = overridden
+                ov = self._lookup_override(utt_id)
+                if ov is not None:
+                    text = ov.text
+                    if dur <= 0.0 and ov.duration is not None:
+                        dur = ov.duration
                 elif self.drop_unmatched_text_override:
                     dropped_unmatched += 1
                     continue
             if not text:
                 continue
             explicit_spk = raw_spks[idx] if raw_spks is not None else None
-            spk = _infer_spk_from_fields(explicit_spk=explicit_spk, utt_id=utt_id, audio_path=utt_id)
-            dur = float(raw_durs[idx]) if (raw_durs is not None and raw_durs[idx]) else self.default_duration
+            spk = infer_speaker_id(explicit_spk=explicit_spk, utt_id=utt_id, audio_path=utt_id)
             self.entries.append(
                 _SourceEntry(
                     source_idx=self.source_idx,
@@ -297,7 +186,7 @@ class _CorpusBackend:
                     utt_id=utt_id,
                     speaker_id=f"s{self.source_idx}:{spk}",
                     text=text,
-                    duration=dur,
+                    duration=dur if dur > 0.0 else self.default_duration,
                 )
             )
         if dropped_unmatched > 0:
@@ -350,6 +239,9 @@ class DynamicCocktailTSASRDataset(BaseAudioDataset):
         noise_prob: float = 0.0,
         noise_snr_min_db: float = 0.0,
         noise_snr_max_db: float = 20.0,
+        concat_short_utts_prob: float = 0.0,
+        short_utt_threshold_sec: float = 6.0,
+        concat_short_utts_max_chunks: int = 3,
         max_total_duration: float = 29.5,
         min_duration: float = 0.0,
         max_duration: Optional[float] = 25.0,
@@ -384,6 +276,9 @@ class DynamicCocktailTSASRDataset(BaseAudioDataset):
         self.noise_prob = float(noise_prob)
         self.noise_snr_min_db = float(noise_snr_min_db)
         self.noise_snr_max_db = float(noise_snr_max_db)
+        self.concat_short_utts_prob = float(concat_short_utts_prob)
+        self.short_utt_threshold_sec = float(short_utt_threshold_sec)
+        self.concat_short_utts_max_chunks = max(2, int(concat_short_utts_max_chunks))
         self.max_total_duration = float(max_total_duration)
         self.max_total_frames = int(round(self.max_total_duration * 100.0))
         self.seed = int(seed)
@@ -488,6 +383,53 @@ class DynamicCocktailTSASRDataset(BaseAudioDataset):
     def _load_entry_wav(self, entry: _SourceEntry) -> Tuple[torch.Tensor, float]:
         return self.backends[entry.source_idx].load_waveform(entry.row_idx, self.processor)
 
+    def _load_target_with_optional_concat(
+        self,
+        target_entry: _SourceEntry,
+        same_spk_pool: Sequence[_SourceEntry],
+        ref_entry: _SourceEntry,
+        rng: random.Random,
+    ) -> Tuple[torch.Tensor, str]:
+        """Optionally splice 2-3 short same-speaker utterances (with brief pauses) to break short-ZH / long-EN bias."""
+        wav, dur = self._load_entry_wav(target_entry)
+        text = target_entry.text
+
+        if (
+            self.concat_short_utts_prob <= 0.0
+            or dur >= self.short_utt_threshold_sec
+            or rng.random() >= self.concat_short_utts_prob
+        ):
+            return wav, text
+
+        candidates = [
+            e
+            for e in same_spk_pool
+            if e.row_idx != ref_entry.row_idx and e.row_idx != target_entry.row_idx
+        ]
+        if not candidates:
+            return wav, text
+
+        sr = self.processor.sample_rate
+        max_target_sec = max(self.short_utt_threshold_sec, self.max_total_duration - self.ref_max_sec - 2.0)
+        n_extra = rng.randint(1, min(self.concat_short_utts_max_chunks - 1, len(candidates)))
+        extras = rng.sample(candidates, n_extra)
+
+        wav_parts = [wav]
+        text_parts = [text]
+        total_dur = dur
+        for ex in extras:
+            ex_wav, ex_dur = self._load_entry_wav(ex)
+            pause_sec = rng.uniform(0.15, 0.40)
+            if total_dur + pause_sec + ex_dur > max_target_sec:
+                break
+            wav_parts.append(torch.zeros(int(round(pause_sec * sr)), dtype=wav.dtype))
+            wav_parts.append(ex_wav)
+            text_parts.append(ex.text)
+            total_dur += pause_sec + ex_dur
+
+        sep = "" if any("\u4e00" <= ch <= "\u9fff" for ch in text) else " "
+        return torch.cat(wav_parts, dim=0).contiguous(), sep.join(text_parts)
+
     def __getitem__(self, index: int) -> AudioSample:
         rng = random.Random(self.seed + self._epoch * 1_000_003 + index)
         target_entry = self.items[index]
@@ -523,7 +465,7 @@ class DynamicCocktailTSASRDataset(BaseAudioDataset):
                 interf_entry = rng.choice(self.spk_to_entries[other_spks[1]])
                 interf_wav, _ = self._load_entry_wav(interf_entry)
                 sir_db = rng.uniform(self.sir_min_db, self.sir_max_db)
-                mixed_np = _mix_waveforms_at_sir(
+                mixed_np = mix_waveforms_at_sir(
                     mix_wav.numpy(),
                     [interf_wav.numpy()],
                     sir_db=sir_db,
@@ -533,7 +475,7 @@ class DynamicCocktailTSASRDataset(BaseAudioDataset):
                 )
                 mix_wav = torch.from_numpy(mixed_np)
             elif noise_wav_np is not None:
-                mixed_np = _mix_waveforms_at_sir(
+                mixed_np = mix_waveforms_at_sir(
                     mix_wav.numpy(), [], sir_db=0.0, rng=rng, noise_wav=noise_wav_np, noise_snr_db=noise_snr
                 )
                 mix_wav = torch.from_numpy(mixed_np)
@@ -543,10 +485,12 @@ class DynamicCocktailTSASRDataset(BaseAudioDataset):
         elif sample_type == "multi":
             n_interf = 1 if rng.random() < self.two_spk_ratio else 2
             interf_spks = self._sample_other_speakers(target_spk, target_entry.source_idx, n_interf, rng)
-            target_wav, _ = self._load_entry_wav(target_entry)
+            target_wav, target_text = self._load_target_with_optional_concat(
+                target_entry, same_spk_pool, ref_entry, rng
+            )
             interf_wavs = [self._load_entry_wav(rng.choice(self.spk_to_entries[s]))[0].numpy() for s in interf_spks]
             sir_db = rng.uniform(self.sir_min_db, self.sir_max_db)
-            mixed_np = _mix_waveforms_at_sir(
+            mixed_np = mix_waveforms_at_sir(
                 target_wav.numpy(),
                 interf_wavs,
                 sir_db=sir_db,
@@ -555,17 +499,17 @@ class DynamicCocktailTSASRDataset(BaseAudioDataset):
                 noise_snr_db=noise_snr,
             )
             mix_wav = torch.from_numpy(mixed_np)
-            target_text = target_entry.text
             meta_sir = round(sir_db, 2)
         else:
             # Single-speaker positive pair
-            mix_wav, _ = self._load_entry_wav(target_entry)
+            mix_wav, target_text = self._load_target_with_optional_concat(
+                target_entry, same_spk_pool, ref_entry, rng
+            )
             if noise_wav_np is not None:
-                mixed_np = _mix_waveforms_at_sir(
+                mixed_np = mix_waveforms_at_sir(
                     mix_wav.numpy(), [], sir_db=0.0, rng=rng, noise_wav=noise_wav_np, noise_snr_db=noise_snr
                 )
                 mix_wav = torch.from_numpy(mixed_np)
-            target_text = target_entry.text
             meta_sir = None
             n_interf = 0
 

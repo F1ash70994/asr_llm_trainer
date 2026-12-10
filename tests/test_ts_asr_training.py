@@ -404,3 +404,84 @@ def test_librispeech_pc_text_override_map_and_hf_dataset(tmp_path: Path) -> None
     )
     assert len(ds) == 1
     assert ds[0].target == "Chapter sixteen. I might have told you of the beginning."
+    # Verify real duration from LibriSpeech-PC is propagated into sampler durations (instead of fake 5.0s)
+    assert math.isclose(ds.get_durations()[0], 5.0, rel_tol=1e-5)
+
+
+def test_label_only_ce_exact_loss_and_gradient_parity() -> None:
+    """Verify Label-Only CrossEntropy matches full-sequence HF CrossEntropy in both loss and gradients."""
+    torch.manual_seed(123)
+    tok = MockQwen3Tokenizer(vocab_size=256)
+    llm = make_tiny_qwen3_llm(tok, hidden_size=64, num_hidden_layers=2)
+    llm.model.eval()
+
+    bsz, seq_len, hidden = 2, 24, 64
+    base_embeds = torch.randn(bsz, seq_len, hidden)
+    attn_mask = torch.ones(bsz, seq_len, dtype=torch.long)
+    # Mask first 18 positions (simulating audio + prompt tokens = -100), supervise only last 6 tokens
+    labels = torch.full((bsz, seq_len), -100, dtype=torch.long)
+    labels[:, 18:] = torch.randint(10, 200, (bsz, 6))
+
+    # 1. Full-sequence HF CE
+    e_full = base_embeds.clone().requires_grad_(True)
+    llm.model.zero_grad()
+    out_full = llm(inputs_embeds=e_full, attention_mask=attn_mask, labels=labels, return_full_logits=True)
+    out_full.loss.backward()
+    grad_full = e_full.grad.detach().clone()
+
+    # 2. Label-Only CE (only projects the 12 valid tokens instead of all 48!)
+    e_fast = base_embeds.clone().requires_grad_(True)
+    llm.model.zero_grad()
+    out_fast = llm(inputs_embeds=e_fast, attention_mask=attn_mask, labels=labels)
+    assert out_fast.logits.shape == (12, 256)  # 2 * 6 valid positions only
+    out_fast.loss.backward()
+    grad_fast = e_fast.grad.detach().clone()
+
+    assert torch.allclose(out_fast.loss, out_full.loss, atol=1e-5)
+    assert torch.allclose(grad_fast, grad_full, atol=1e-5)
+
+
+def test_dynamic_dataset_short_utt_concat(tmp_path: Path) -> None:
+    sr = 16000
+    t = np.linspace(0, 1.5, int(1.5 * sr), dtype=np.float32)
+    manifest = tmp_path / "zh_short.jsonl"
+    with manifest.open("w", encoding="utf-8") as f:
+        for spk in ("14_3466", "14_3467"):
+            for u in range(4):
+                wp = tmp_path / f"{spk}_{u}.wav"
+                sf.write(str(wp), 0.1 * np.sin(2 * np.pi * 300 * t), sr)
+                f.write(
+                    json.dumps(
+                        {
+                            "id": f"{spk}_{u}",
+                            "audio_path": str(wp),
+                            "text": f"句子{u}。",
+                            "duration": 1.5,
+                            "speaker_id": spk,
+                        },
+                        ensure_ascii=False,
+                    )
+                    + "\n"
+                )
+
+    proc = AudioProcessor(sample_rate=sr, feature_type="whisper_mel", n_mels=16)
+    ds = build_dataset(
+        {
+            "name": "ts_asr_dynamic",
+            "concat_mode": "segment",
+            "ref_min_sec": 1.0,
+            "ref_max_sec": 1.5,
+            "single_prob": 1.0,
+            "multi_prob": 0.0,
+            "neg_prob": 0.0,
+            "concat_short_utts_prob": 1.0,
+            "short_utt_threshold_sec": 6.0,
+            "sources": [{"format": "jsonl", "manifest_path": str(manifest)}],
+        },
+        processor=proc,
+        is_training=True,
+    )
+    sample = ds[0]
+    # Concatenating 2-3 short 1.5s utterances + ref(1-1.5s) yields > 4.0s and multiple "。"
+    assert sample.duration > 4.0
+    assert sample.target.count("。") >= 2

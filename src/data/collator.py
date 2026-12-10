@@ -10,6 +10,11 @@ from src.data.datasets.base import AudioSample
 from src.inference.prompt_builder import IGNORE_INDEX, PromptBuilder
 
 
+def identity_collate(samples: List[AudioSample]) -> List[AudioSample]:
+    """Pass-through collate returning raw ``AudioSample`` objects (for evaluation and GRPO rollouts)."""
+    return samples
+
+
 class AudioLLMCollator:
     """Collates variable-length ``AudioSample`` lists into padded training or inference batches.
 

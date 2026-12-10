@@ -26,14 +26,10 @@ from src.core.config import load_config
 from src.core.dist_utils import configure_cuda_backend, get_device, set_seed
 from src.core.logger import TensorBoardLogger, setup_logging
 from src.data import AudioProcessor, build_dataset
-from src.data.datasets.base import AudioSample
+from src.data.collator import identity_collate
 from src.inference.prompt_builder import PromptBuilder
 from src.models.audio_llm import AudioLLM
 from src.trainer.grpo_engine import GRPOTrainerEngine
-
-
-def _identity_collate(samples: List[AudioSample]) -> List[AudioSample]:
-    return samples
 
 
 def parse_args() -> argparse.Namespace:
@@ -92,7 +88,7 @@ def main() -> None:
         batch_size=1,
         shuffle=True,
         num_workers=int(cfg.get("dataloader", {}).get("num_workers", 2)),
-        collate_fn=_identity_collate,
+        collate_fn=identity_collate,
     )
 
     tb_logger = TensorBoardLogger(log_dir=cfg.get("logging", {}).get("tensorboard_dir"))
