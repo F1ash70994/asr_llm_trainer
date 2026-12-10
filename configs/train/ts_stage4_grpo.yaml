@@ -43,4 +43,4 @@ grpo:
 
 logging:
   log_interval: 10
-  tensorboard_dir: "runs/ts_stage4_grpo"
+  tensorboard_dir: "runs/cocktail_ts_seg/stage4_grpo"

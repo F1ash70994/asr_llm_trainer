@@ -17,11 +17,14 @@ set -euo pipefail
 export HF_HUB_ENABLE_HF_TRANSFER="${HF_HUB_ENABLE_HF_TRANSFER:-1}"
 
 NPROC="${NPROC:-2}"
+EXP_NAME="${EXP_NAME:-cocktail_ts_seg}"
 START_STAGE="${START_STAGE:-1}"
 END_STAGE="${END_STAGE:-4}"
 PARALLEL_CFG="${PARALLEL_CFG:-configs/parallel/ddp.yaml}"
 MODEL_CFG="${MODEL_CFG:-configs/model/whisper_qwen3_8b_ts.yaml}"
 PYTHON_BIN="${PYTHON_BIN:-python}"
+
+mkdir -p "logs/${EXP_NAME}" "runs/${EXP_NAME}"
 
 WHISPER_PATH="${WHISPER_PATH:-openai/whisper-large-v3}"
 QWEN_PATH="${QWEN_PATH:-Qwen/Qwen3-8B}"
@@ -72,7 +75,7 @@ if [[ "${START_STAGE}" -le 1 && "${END_STAGE}" -ge 1 ]]; then
     --data_cfg configs/data/ts_stage1_pilot.yaml \
     --train_cfg configs/train/ts_stage1_align.yaml \
     --parallel_cfg "${PARALLEL_CFG}" \
-    --override "${MODEL_OVERRIDES[@]}"
+    --override "${MODEL_OVERRIDES[@]}" "logging.tensorboard_dir=runs/${EXP_NAME}/stage1_align"
 fi
 
 # ==============================================================================
@@ -88,7 +91,7 @@ if [[ "${START_STAGE}" -le 2 && "${END_STAGE}" -ge 2 ]]; then
     --train_cfg configs/train/ts_stage2_ts_asr.yaml \
     --parallel_cfg "${PARALLEL_CFG}" \
     --init_from "${STAGE1_CKPT}" \
-    --override "${MODEL_OVERRIDES[@]}"
+    --override "${MODEL_OVERRIDES[@]}" "logging.tensorboard_dir=runs/${EXP_NAME}/stage2_ts_asr"
 
   STAGE2_CKPT="checkpoints/ts_stage2_ts_asr/best"
   [[ -d "${STAGE2_CKPT}" ]] || STAGE2_CKPT="checkpoints/ts_stage2_ts_asr/final"
@@ -118,7 +121,7 @@ if [[ "${START_STAGE}" -le 3 && "${END_STAGE}" -ge 3 ]]; then
     --train_cfg configs/train/ts_stage3_cot.yaml \
     --parallel_cfg "${PARALLEL_CFG}" \
     --init_from "${STAGE2_CKPT}" \
-    --override "${MODEL_OVERRIDES[@]}"
+    --override "${MODEL_OVERRIDES[@]}" "logging.tensorboard_dir=runs/${EXP_NAME}/stage3_cot"
 
   STAGE3_CKPT="checkpoints/ts_stage3_cot/best"
   [[ -d "${STAGE3_CKPT}" ]] || STAGE3_CKPT="checkpoints/ts_stage3_cot/final"
@@ -139,7 +142,7 @@ if [[ "${START_STAGE}" -le 4 && "${END_STAGE}" -ge 4 ]]; then
     --train_cfg configs/train/ts_stage4_sft.yaml \
     --parallel_cfg "${PARALLEL_CFG}" \
     --init_from "${STAGE3_CKPT}" \
-    --override "${MODEL_OVERRIDES[@]}"
+    --override "${MODEL_OVERRIDES[@]}" "logging.tensorboard_dir=runs/${EXP_NAME}/stage4_sft"
 
   STAGE4A_CKPT="checkpoints/ts_stage4_sft/best"
   [[ -d "${STAGE4A_CKPT}" ]] || STAGE4A_CKPT="checkpoints/ts_stage4_sft/final"
@@ -151,7 +154,7 @@ if [[ "${START_STAGE}" -le 4 && "${END_STAGE}" -ge 4 ]]; then
     --data_cfg configs/data/ts_stage4_pilot.yaml \
     --train_cfg configs/train/ts_stage4_grpo.yaml \
     --init_from "${STAGE4A_CKPT}" \
-    --override "${MODEL_OVERRIDES[@]}"
+    --override "${MODEL_OVERRIDES[@]}" "logging.tensorboard_dir=runs/${EXP_NAME}/stage4_grpo"
 
   eval_checkpoint "checkpoints/ts_stage4_grpo/final" "stage4b_grpo"
 fi

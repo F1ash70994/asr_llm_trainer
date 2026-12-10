@@ -61,4 +61,4 @@ lora:
 
 logging:
   log_interval: 10
-  tensorboard_dir: "runs/whisper_qwen3_8b_ts"
+  tensorboard_dir: "runs/cocktail_ts_seg/whisper_qwen3_8b_ts"

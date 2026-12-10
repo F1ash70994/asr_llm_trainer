@@ -251,6 +251,13 @@ MODEL_REGISTRY: Dict[str, ModelSpec] = {
         description="Qwen3-1.7B Base/Instruct LLM",
         approx_size="~3.5 GB",
     ),
+    "qwen3_8b": ModelSpec(
+        key="qwen3_8b",
+        dir_name="Qwen3-8B",
+        hf_repo_id="Qwen/Qwen3-8B",
+        description="Qwen3-8B LLM",
+        approx_size="~16 GB",
+    ),
     "qwen3_asr_1_7b": ModelSpec(
         key="qwen3_asr_1_7b",
         dir_name="Qwen3-ASR-1.7B",
@@ -264,6 +271,13 @@ MODEL_REGISTRY: Dict[str, ModelSpec] = {
         hf_repo_id="Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign",
         description="Alibaba Qwen3-TTS-12Hz-1.7B VoiceDesign TTS",
         approx_size="~3.8 GB",
+    ),
+    "whisper_large_v3": ModelSpec(
+        key="whisper_large_v3",
+        dir_name="whisper-large-v3",
+        hf_repo_id="openai/whisper-large-v3",
+        description="OpenAI Whisper-large-v3 Multilingual ASR",
+        approx_size="~3.1 GB",
     ),
     "emotion_thinker": ModelSpec(
         key="emotion_thinker",

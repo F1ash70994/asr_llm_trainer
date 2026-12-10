@@ -38,4 +38,4 @@ train:
 
 logging:
   log_interval: 10
-  tensorboard_dir: "runs/ts_stage4_sft"
+  tensorboard_dir: "runs/cocktail_ts_seg/stage4_sft"
