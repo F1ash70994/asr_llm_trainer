@@ -48,6 +48,7 @@ import sys
 import tarfile
 import tempfile
 import threading
+import time
 import urllib.parse
 from collections import OrderedDict
 from collections.abc import Mapping
@@ -2285,22 +2286,61 @@ class DatasetExplorerManager:
                 "items": items,
             }
 
-        # True streaming byte-offset lazy browsing & search (zero full-tar scan!)
+        # True streaming byte-offset lazy browsing & time-budgeted search (zero full-tar scan!)
         tar_idx = cursor // self._WDS_BLOCK_STRIDE
         byte_offset = (cursor % self._WDS_BLOCK_STRIDE) * 512
         scanned_count = 0
         next_tar_idx = tar_idx
         next_byte_offset = byte_offset
+        is_filtering = bool(q or (t_col and t_val))
+        q_bytes = q.encode("utf-8") if q else b""
+        t_val_bytes = t_val.encode("utf-8") if (t_col and t_val) else b""
+        t_start = time.monotonic()
+        timed_out = False
 
         while tar_idx < n_tars and len(items) < limit:
             tp = tars[tar_idx]
             reached_eof = True
             with tp.open("rb") as fh:
                 for rec, after_pos in self._iter_wds_pairs_streaming(fh, byte_offset):
-                    obj = self._read_wds_entry_meta(fh, rec)
                     scanned_count += 1
                     next_tar_idx = tar_idx
                     next_byte_offset = after_pos
+
+                    # Fast pre-JSON byte filter when searching (skips 99.9% of json.loads calls!)
+                    obj: Optional[Dict[str, Any]] = None
+                    if is_filtering and rec["json_offset"] >= 0 and rec["json_size"] > 0:
+                        fh.seek(rec["json_offset"])
+                        raw_json = fh.read(rec["json_size"])
+                        if b"\\u" not in raw_json:
+                            low_raw = raw_json.lower()
+                            if q_bytes and q_bytes not in low_raw:
+                                if (scanned_count & 255) == 0:
+                                    elapsed = time.monotonic() - t_start
+                                    if (items and elapsed >= 1.2) or elapsed >= 2.5:
+                                        reached_eof = False
+                                        timed_out = True
+                                        break
+                                continue
+                            if t_val_bytes and t_val_bytes not in low_raw:
+                                if (scanned_count & 255) == 0:
+                                    elapsed = time.monotonic() - t_start
+                                    if (items and elapsed >= 1.2) or elapsed >= 2.5:
+                                        reached_eof = False
+                                        timed_out = True
+                                        break
+                                continue
+                        try:
+                            parsed = json.loads(raw_json.decode("utf-8", errors="ignore"))
+                            if isinstance(parsed, dict):
+                                obj = parsed
+                        except Exception:
+                            obj = {}
+                        if "id" not in obj:
+                            obj["id"] = rec["stem"]
+                    else:
+                        obj = self._read_wds_entry_meta(fh, rec)
+
                     if t_col and t_val:
                         cell = obj.get(t_col)
                         if cell is None or t_val not in str(cell).lower():
@@ -2323,11 +2363,20 @@ class DatasetExplorerManager:
                     if len(items) >= limit:
                         reached_eof = False
                         break
+                    if is_filtering and (time.monotonic() - t_start) >= 1.2:
+                        reached_eof = False
+                        timed_out = True
+                        break
             if reached_eof:
                 tar_idx += 1
                 byte_offset = 0
                 next_tar_idx = tar_idx
                 next_byte_offset = 0
+                if is_filtering:
+                    elapsed = time.monotonic() - t_start
+                    if (items and elapsed >= 0.8) or elapsed >= 2.5:
+                        timed_out = True
+                        break
             else:
                 break
 
@@ -2342,6 +2391,8 @@ class DatasetExplorerManager:
             "next_cursor": next_cursor,
             "scanned_to": scanned_count,
             "has_more": has_more,
+            "partial": timed_out and has_more,
+            "shard_progress": f"{min(next_tar_idx + (1 if next_byte_offset > 0 else 0), n_tars)}/{n_tars}",
             "tag_cols": tag_cols,
             "tag_values": tag_values,
             "items": items,
@@ -5362,10 +5413,32 @@ HTML_PAGE = r"""<!DOCTYPE html>
       }
 
       let data;
+      let curCursor = cursor;
+      let totalScanned = 0;
       try {
-        const url = `/api/ds/items?ds=${encodeURIComponent(dsId)}&subset=${encodeURIComponent(subset)}&split=${encodeURIComponent(split)}&cursor=${cursor}&limit=20&q=${encodeURIComponent(q)}&tag_col=${encodeURIComponent(tagCol)}&tag_val=${encodeURIComponent(tagVal)}&random=${randomMode ? "1" : "0"}`;
-        const resp = await fetch(url, { signal: controller.signal });
-        data = await resp.json();
+        // Time-budgeted lazy search loop: if a huge tar dataset returns a partial 0-hit slice,
+        // update live progress and continue scanning until >=1 match is found or EOF (cancelable anytime!).
+        while (true) {
+          const url = `/api/ds/items?ds=${encodeURIComponent(dsId)}&subset=${encodeURIComponent(subset)}&split=${encodeURIComponent(split)}&cursor=${curCursor}&limit=20&q=${encodeURIComponent(q)}&tag_col=${encodeURIComponent(tagCol)}&tag_val=${encodeURIComponent(tagVal)}&random=${randomMode ? "1" : "0"}`;
+          const resp = await fetch(url, { signal: controller.signal });
+          data = await resp.json();
+          if (seq !== dsSearchSeq) return;
+          if (data.error) break;
+          totalScanned += Number(data.scanned_to || 0);
+          if (data.partial && (!data.items || data.items.length === 0) && data.has_more && data.next_cursor !== curCursor) {
+            curCursor = data.next_cursor;
+            const prog = data.shard_progress ? `（已扫描 ${data.shard_progress} 个 tar 包，共 ${totalScanned.toLocaleString()} 条）` : "";
+            if (reset) {
+              setDsLoading(true, `正在懒加载搜索 [${dsName} / ${subset} / ${split}] ${prog}...`);
+            } else {
+              document.getElementById("dsLoadMoreWrap").innerHTML = `
+                <span class="spinner"></span>
+                <span>正在继续向后搜索 ${esc(prog)}...</span>`;
+            }
+            continue;
+          }
+          break;
+        }
       } catch (err) {
         if (err && err.name === "AbortError") return;
         if (seq === dsSearchSeq) {
