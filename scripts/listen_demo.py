@@ -1372,6 +1372,20 @@ class DatasetExplorerManager:
             return list(self._datasets.values())
 
     @staticmethod
+    def _sort_splits(splits: Sequence[str]) -> List[str]:
+        def _rank(name: str) -> Tuple[int, str]:
+            low = name.lower()
+            if low == "train" or low.startswith("train"):
+                return (0, low)
+            if low in {"dev", "val", "valid", "validation"} or low.startswith(("dev", "val")):
+                return (1, low)
+            if low == "test" or low.startswith("test"):
+                return (2, low)
+            return (3, low)
+
+        return sorted(splits, key=_rank)
+
+    @staticmethod
     def _scan_local_parquet_layout(path: Path) -> Optional[Tuple[List[str], Dict[str, List[str]]]]:
         """Detect <subset>/<split>/*.parquet directory layout (e.g., librispeech_asr/clean/test/0000.parquet)."""
         if not path.is_dir():
@@ -1390,7 +1404,7 @@ class DatasetExplorerManager:
                     sp_list.append(sub2.name)
             if sp_list:
                 subsets.append(sub1.name)
-                splits_by_subset[sub1.name] = sp_list
+                splits_by_subset[sub1.name] = DatasetExplorerManager._sort_splits(sp_list)
         if subsets:
             return subsets, splits_by_subset
         return None
@@ -1418,7 +1432,7 @@ class DatasetExplorerManager:
                 "splits_by_subset": {"default": [path.stem]},
             }
         elif kind == "jsonl_dir":
-            splits = [p.stem for p in sorted(path.glob("*.jsonl"))]
+            splits = self._sort_splits([p.stem for p in path.glob("*.jsonl")])
             info = {
                 "id": ds_id,
                 "name": meta["name"],
@@ -3886,16 +3900,19 @@ HTML_PAGE = r"""<!DOCTYPE html>
       return `${(hours / 1000000).toFixed(2)} M小时`;
     }
 
+    const dsStatsClientCache = new Map(); // "dsId|subset|split" -> stats
+
     function renderDsStatsLoading(dsName, subset, split) {
       const el = document.getElementById("dsStatsStrip");
       if (!el) return;
+      const scope = subset && subset !== "default" ? `${subset}/${split}` : split;
       el.innerHTML = `
         <div class="stat-card">
-          <div class="k">总条目数</div>
+          <div class="k">当前分片 (${esc(scope)}) 条目数</div>
           <div class="v" style="font-size:13px; color:var(--accent); font-weight:500;"><span class="spinner"></span> 统计中...</div>
         </div>
         <div class="stat-card">
-          <div class="k">总时长</div>
+          <div class="k">当前分片 (${esc(scope)}) 总时长</div>
           <div class="v" style="font-size:13px; color:var(--accent); font-weight:500;"><span class="spinner"></span> 统计中...</div>
         </div>`;
     }
@@ -3913,12 +3930,13 @@ HTML_PAGE = r"""<!DOCTYPE html>
       const avgSec = Number(stats.avg_seconds || 0);
       const exactHours = (totalSec / 3600).toFixed(2);
       const durText = counted > 0 ? formatAdaptiveDuration(totalSec) : "暂无音频时长";
+      const scope = stats.subset && stats.subset !== "default" ? `${stats.subset}/${stats.split}` : (stats.split || "default");
       const partialNote = (counted > 0 && counted < totalRows)
         ? ` (已计 ${counted.toLocaleString()} / ${totalRows.toLocaleString()} 条)`
         : "";
       const cards = [
-        ["总条目数", `${totalRows.toLocaleString()} 条`, `共 ${totalRows.toLocaleString()} 条样本`],
-        ["总时长", durText, `精确总时长: ${exactHours} 小时 (${Math.round(totalSec).toLocaleString()} 秒)${partialNote}`],
+        [`当前分片 (${scope}) 条目数`, `${totalRows.toLocaleString()} 条`, `共 ${totalRows.toLocaleString()} 条样本`],
+        [`当前分片 (${scope}) 总时长`, durText, `精确总时长: ${exactHours} 小时 (${Math.round(totalSec).toLocaleString()} 秒)${partialNote}`],
       ];
       if (counted > 0) {
         cards.push(["平均时长", `${avgSec.toFixed(2)} 秒/条`, `基于 ${counted.toLocaleString()} 条真实统计`]);
@@ -3936,6 +3954,17 @@ HTML_PAGE = r"""<!DOCTYPE html>
         return;
       }
       if (dsStatsController) dsStatsController.abort();
+      const cacheKey = `${dsId}|${subset}|${split}`;
+      const hit = dsStatsClientCache.get(cacheKey);
+      if (hit) {
+        dsStatsSeq++;
+        renderDsStats(hit);
+        if (hit.total_rows !== null && hit.total_rows !== undefined) {
+          dsTotalRows = hit.total_rows;
+        }
+        return;
+      }
+
       const ctrl = new AbortController();
       dsStatsController = ctrl;
       const seq = ++dsStatsSeq;
@@ -3947,6 +3976,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         const stats = await resp.json();
         if (seq !== dsStatsSeq) return;
         if (stats.error) throw new Error(stats.error);
+        dsStatsClientCache.set(cacheKey, stats);
         renderDsStats(stats);
         if (stats.total_rows !== null && stats.total_rows !== undefined) {
           dsTotalRows = stats.total_rows;
@@ -4053,6 +4083,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     }
 
     async function loadDatasetList(refresh = false) {
+      if (refresh) dsStatsClientCache.clear();
       const btn = document.getElementById("dsRefreshBtn");
       if (btn) {
         btn.disabled = true;
