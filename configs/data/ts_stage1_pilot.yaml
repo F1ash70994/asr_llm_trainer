@@ -73,8 +73,8 @@ data:
       duration: "duration"
 
   sampler:
-    max_audio_seconds_per_batch: 240.0    # Dual H200 (141GB/GPU); can increase to 360~480s for higher throughput
-    max_batch_size: 32
+    max_audio_seconds_per_batch: 160.0    # Keeps Qwen3 151k-vocab FP32 CrossEntropy logits well within VRAM
+    max_batch_size: 24
     min_batch_size: 1
     mega_batch_mult: 50
     drop_last: true

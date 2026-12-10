@@ -211,7 +211,18 @@ class AudioLLM(nn.Module):
             self.adaptor.eval()
 
         if self._llm_fully_frozen:
-            self.llm.eval()
+            # HuggingFace gradient checkpointing only runs when `model.training == True`.
+            # When gradient checkpointing is active on a frozen LLM (e.g. Stage 1 Adaptor alignment),
+            # keep the container in train() so activation checkpointing executes, while locking all
+            # Dropout/BatchNorm submodules strictly in eval().
+            llm_inner = getattr(self.llm, "model", None)
+            if bool(getattr(llm_inner, "is_gradient_checkpointing", False)):
+                self.llm.train(True)
+                for submod in self.llm.modules():
+                    if isinstance(submod, (nn.Dropout, nn.BatchNorm1d, nn.BatchNorm2d, nn.BatchNorm3d)):
+                        submod.eval()
+            else:
+                self.llm.eval()
 
         return self
 
