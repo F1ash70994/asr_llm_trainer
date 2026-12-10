@@ -42,6 +42,7 @@ import os
 import random
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -49,6 +50,7 @@ import threading
 import urllib.parse
 from collections import OrderedDict
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -151,6 +153,171 @@ def _get_or_transcode_stream_mp3(
         pass
 
     return file_path, file_size, mime
+
+
+# Fast header-only audio duration probing (WAV / FLAC / OGG Vorbis & Opus) + persistent disk stats cache
+_STATS_DISK_CACHE_PATH = Path(tempfile.gettempdir()) / "listen_demo_stats_cache.json"
+_STATS_DISK_CACHE_LOCK = threading.Lock()
+
+
+def _load_stats_disk_cache() -> Dict[str, Any]:
+    try:
+        if _STATS_DISK_CACHE_PATH.is_file():
+            data = json.loads(_STATS_DISK_CACHE_PATH.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return {}
+
+
+def _save_stats_disk_cache_entry(cache_key: str, entry: Dict[str, Any]) -> None:
+    with _STATS_DISK_CACHE_LOCK:
+        try:
+            cache = _load_stats_disk_cache()
+            cache[cache_key] = entry
+            if len(cache) > 512:
+                # Keep most recent 512 entries
+                for old_k in list(cache.keys())[:-512]:
+                    cache.pop(old_k, None)
+            tmp = _STATS_DISK_CACHE_PATH.with_suffix(".tmp")
+            tmp.write_text(json.dumps(cache, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, _STATS_DISK_CACHE_PATH)
+        except Exception:
+            pass
+
+
+def _probe_duration_from_bytes(data: bytes) -> Optional[float]:
+    """Compute exact audio duration (seconds) from encoded bytes using header-only parsing."""
+    n = len(data)
+    if n < 12:
+        return None
+
+    # 1. WAV (RIFF....WAVE): parse fmt + data chunks without decoding
+    if data[:4] == b"RIFF" and data[8:12] == b"WAVE":
+        pos = 12
+        byte_rate = 0
+        data_size = 0
+        while pos + 8 <= n:
+            cid = data[pos : pos + 4]
+            csize = struct.unpack_from("<I", data, pos + 4)[0]
+            pos += 8
+            if cid == b"fmt " and pos + 12 <= n:
+                byte_rate = struct.unpack_from("<I", data, pos + 8)[0]
+            elif cid == b"data":
+                data_size = min(csize, n - pos)
+                break
+            pos += csize + (csize & 1)
+        if byte_rate > 0 and data_size > 0:
+            return data_size / float(byte_rate)
+
+    # 2. FLAC (fLaC): STREAMINFO block at fixed offset 8..42 -> sample_rate (20b) + total_samples (36b)
+    if data[:4] == b"fLaC" and n >= 26:
+        # Block header is 4 bytes (bytes 4..7); STREAMINFO payload starts at byte 8.
+        # Within STREAMINFO payload: bytes 10..17 hold sample_rate(20b) | ch(3b) | bps(5b) | total_samples(36b)
+        val = int.from_bytes(data[18:26], "big")
+        sr = (val >> 44) & 0xFFFFF
+        total_samples = val & 0xFFFFFFFFF
+        if sr > 0 and total_samples > 0:
+            return total_samples / float(sr)
+
+    # 3. OGG (OggS): Vorbis or Opus -> last OggS page granule_position / sample_rate
+    if data[:4] == b"OggS" and n >= 44:
+        sr = 0
+        if b"OpusHead" in data[:128]:
+            sr = 48000
+        else:
+            v_idx = data.find(b"\x01vorbis", 0, min(n, 256))
+            if v_idx >= 0 and v_idx + 16 <= n:
+                sr = struct.unpack_from("<I", data, v_idx + 12)[0]
+        if sr > 0:
+            last_ogg = data.rfind(b"OggS", max(0, n - 65536))
+            if last_ogg >= 0 and last_ogg + 14 <= n:
+                granule = struct.unpack_from("<q", data, last_ogg + 6)[0]
+                if granule > 0:
+                    return granule / float(sr)
+
+    # 4. Fallback: soundfile.info (header-only via libsndfile)
+    try:
+        import soundfile as sf
+
+        info = sf.info(io.BytesIO(data))
+        if info.samplerate > 0 and info.frames > 0:
+            return info.frames / float(info.samplerate)
+    except Exception:
+        pass
+    return None
+
+
+def _probe_audio_duration_fast(path: Path) -> Optional[float]:
+    """Compute exact audio duration (seconds) of a disk file by reading only its header bytes."""
+    try:
+        file_size = path.stat().st_size
+        if file_size < 12:
+            return None
+        with path.open("rb") as f:
+            head = f.read(256)
+            # Fast WAV header path (handles large WAV files without reading audio body)
+            if head[:4] == b"RIFF" and head[8:12] == b"WAVE":
+                pos = 12
+                byte_rate = 0
+                data_size = 0
+                # Scan chunks (read more if extra metadata chunks precede data)
+                buf = head
+                if b"data" not in buf:
+                    f.seek(0)
+                    buf = f.read(min(file_size, 65536))
+                bn = len(buf)
+                while pos + 8 <= bn:
+                    cid = buf[pos : pos + 4]
+                    csize = struct.unpack_from("<I", buf, pos + 4)[0]
+                    pos += 8
+                    if cid == b"fmt " and pos + 12 <= bn:
+                        byte_rate = struct.unpack_from("<I", buf, pos + 8)[0]
+                    elif cid == b"data":
+                        data_size = csize if csize > 0 else max(0, file_size - pos)
+                        break
+                    pos += csize + (csize & 1)
+                if byte_rate > 0 and data_size > 0:
+                    return data_size / float(byte_rate)
+            # Fast FLAC STREAMINFO path
+            if head[:4] == b"fLaC" and len(head) >= 26:
+                val = int.from_bytes(head[18:26], "big")
+                sr = (val >> 44) & 0xFFFFF
+                total_samples = val & 0xFFFFFFFFF
+                if sr > 0 and total_samples > 0:
+                    return total_samples / float(sr)
+            # Fast OGG path (read last 64KB tail for granule_position)
+            if head[:4] == b"OggS":
+                sr = 0
+                if b"OpusHead" in head[:128]:
+                    sr = 48000
+                else:
+                    v_idx = head.find(b"\x01vorbis")
+                    if v_idx >= 0 and v_idx + 16 <= len(head):
+                        sr = struct.unpack_from("<I", head, v_idx + 12)[0]
+                if sr > 0:
+                    tail_sz = min(file_size, 65536)
+                    f.seek(file_size - tail_sz)
+                    tail = f.read(tail_sz)
+                    last_ogg = tail.rfind(b"OggS")
+                    if last_ogg >= 0 and last_ogg + 14 <= len(tail):
+                        granule = struct.unpack_from("<q", tail, last_ogg + 6)[0]
+                        if granule > 0:
+                            return granule / float(sr)
+    except Exception:
+        pass
+
+    # Fallback: soundfile.info (MP3, etc.)
+    try:
+        import soundfile as sf
+
+        info = sf.info(str(path))
+        if info.samplerate > 0 and info.frames > 0:
+            return info.frames / float(info.samplerate)
+    except Exception:
+        pass
+    return None
 
 
 def _parse_optional_float(val: Any) -> Optional[float]:
@@ -1096,6 +1263,8 @@ class DatasetExplorerManager:
         # jsonl_path_str -> {"mtime", "offsets": [byte_offset_every_stride], "stride", "total": Optional[int], "tag_cols", "tag_values"}
         self._jsonl_meta_cache: Dict[str, Dict[str, Any]] = {}
         self._jsonl_audio_dir_cache: Dict[str, Path] = {}
+        self._stats_cache: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+        self._stats_locks: Dict[Tuple[str, str, str], threading.Lock] = {}
         self._audio_cache: "OrderedDict[Tuple[str, str, str, int], Tuple[bytes, str, str]]" = OrderedDict()
         self._audio_cache_size = max(0, int(audio_cache_size))
 
@@ -1525,6 +1694,202 @@ class DatasetExplorerManager:
             if seg["channel"] is not None:
                 out["channel"] = seg["channel"]
         return out
+
+    def _compute_split_sig(self, info: Dict[str, Any], subset: str, split: str) -> str:
+        """Build a stable cache signature for a split based on file paths, sizes, and mtimes."""
+        kind = info["kind"]
+        if kind in {"jsonl_file", "jsonl_dir"}:
+            p = self._resolve_jsonl_path(info["id"], split)
+            st = p.stat()
+            return f"jsonl|{p.resolve()}|{st.st_size}|{st.st_mtime_ns}"
+        p = Path(info["path"]).resolve()
+        split_dir = p / subset / split
+        if split_dir.is_dir():
+            files = sorted(list(split_dir.glob("*.parquet")) + list(split_dir.glob("*.arrow")))
+            sig_parts = [f"{f.name}:{f.stat().st_size}:{f.stat().st_mtime_ns}" for f in files[:64]]
+            return f"hf_dir|{split_dir}|{len(files)}|{'|'.join(sig_parts)}"
+        if p.is_file():
+            st = p.stat()
+            return f"hf_file|{p}|{st.st_size}|{st.st_mtime_ns}"
+        st = p.stat()
+        return f"hf|{p}|{subset}|{split}|{st.st_mtime_ns}"
+
+    def get_split_stats(
+        self,
+        *,
+        ds_id: str,
+        subset: str = "default",
+        split: str = "train",
+    ) -> Dict[str, Any]:
+        """Compute exact total_rows and exact total_seconds for a dataset split (no sampling)."""
+        key = (ds_id, subset, split)
+        info = self.get_dataset_info(ds_id)
+        sig = self._compute_split_sig(info, subset, split)
+
+        with self._lock:
+            cached = self._stats_cache.get(key)
+            if cached is not None and cached.get("_sig") == sig:
+                return {k: v for k, v in cached.items() if k != "_sig"}
+            lock = self._stats_locks.setdefault(key, threading.Lock())
+
+        with lock:
+            with self._lock:
+                cached = self._stats_cache.get(key)
+                if cached is not None and cached.get("_sig") == sig:
+                    return {k: v for k, v in cached.items() if k != "_sig"}
+
+            # Check persistent disk cache
+            disk_key = hashlib.sha1(sig.encode("utf-8")).hexdigest()
+            disk_cache = _load_stats_disk_cache()
+            disk_hit = disk_cache.get(disk_key)
+            if isinstance(disk_hit, dict) and disk_hit.get("_sig") == sig:
+                out = dict(disk_hit)
+                out["ds_id"] = ds_id
+                out["subset"] = subset
+                out["split"] = split
+                with self._lock:
+                    self._stats_cache[key] = out
+                return {k: v for k, v in out.items() if k != "_sig"}
+
+            total_rows = 0
+            counted_rows = 0
+            total_seconds = 0.0
+            source = "metadata"
+            dur_keys = ("duration", "audio_duration", "dur", "length", "duration_sec")
+
+            if info["kind"] in {"jsonl_file", "jsonl_dir"}:
+                path = self._resolve_jsonl_path(ds_id, split)
+                missing_dur_paths: List[Path] = []
+                with path.open("rb") as f:
+                    for raw in f:
+                        line = raw.decode("utf-8", errors="ignore").strip()
+                        if not line:
+                            continue
+                        try:
+                            obj = json.loads(line)
+                        except Exception:
+                            continue
+                        total_rows += 1
+                        dur_val: Optional[float] = None
+                        for dk in dur_keys:
+                            v = _parse_optional_float(obj.get(dk))
+                            if v is not None and v > 0:
+                                dur_val = v
+                                break
+                        if dur_val is None:
+                            seg = _extract_segment_spec(obj)
+                            if seg is not None and seg["end"] > seg["start"]:
+                                dur_val = seg["end"] - seg["start"]
+                        if dur_val is not None:
+                            total_seconds += dur_val
+                            counted_rows += 1
+                        else:
+                            try:
+                                ap = self._resolve_jsonl_audio_path(ds_id, path, obj, total_rows - 1)
+                                missing_dur_paths.append(ap)
+                            except Exception:
+                                pass
+
+                if missing_dur_paths:
+                    source = "audio_header" if counted_rows == 0 else "mixed"
+                    # Deduplicate identical paths if multiple rows share a file (though segment rows already had dur)
+                    unique_paths = list(dict.fromkeys(missing_dur_paths))
+                    dur_by_path: Dict[Path, Optional[float]] = {}
+                    with ThreadPoolExecutor(max_workers=8) as ex:
+                        for ap, d_sec in zip(unique_paths, ex.map(_probe_audio_duration_fast, unique_paths)):
+                            dur_by_path[ap] = d_sec
+                    for ap in missing_dur_paths:
+                        d_sec = dur_by_path.get(ap)
+                        if d_sec is not None and d_sec > 0:
+                            total_seconds += d_sec
+                            counted_rows += 1
+            else:
+                entry = self._get_hf_split(ds_id, subset, split)
+                ds = entry["ds"]
+                total_rows = int(entry["total"])
+                col_names = list(getattr(ds, "column_names", []) or [])
+                dur_col = next((c for c in dur_keys if c in col_names), None)
+
+                if dur_col is not None and total_rows > 0:
+                    dur_ds = ds.select_columns([dur_col]) if hasattr(ds, "select_columns") else ds
+                    for pos in range(0, total_rows, 8192):
+                        vals = dur_ds[pos : min(total_rows, pos + 8192)][dur_col]
+                        for v in vals:
+                            fv = _parse_optional_float(v)
+                            if fv is not None and fv > 0:
+                                total_seconds += fv
+                                counted_rows += 1
+                else:
+                    # Check explicit start/end timestamp columns before touching audio column
+                    start_col = next((c for c in ("start", "start_time", "begin_time", "offset") if c in col_names), None)
+                    end_col = next((c for c in ("end", "end_time", "stop_time") if c in col_names), None)
+                    if start_col and end_col and total_rows > 0:
+                        se_ds = ds.select_columns([start_col, end_col]) if hasattr(ds, "select_columns") else ds
+                        for pos in range(0, total_rows, 8192):
+                            batch = se_ds[pos : min(total_rows, pos + 8192)]
+                            for sv, ev in zip(batch[start_col], batch[end_col]):
+                                sf_v = _parse_optional_float(sv)
+                                ef_v = _parse_optional_float(ev)
+                                if sf_v is not None and ef_v is not None and ef_v > sf_v:
+                                    total_seconds += ef_v - sf_v
+                                    counted_rows += 1
+                    elif entry["audio_col"] is not None and total_rows > 0:
+                        source = "audio_header"
+                        audio_col = entry["audio_col"]
+                        audio_only_ds = entry.get("audio_only_ds")
+                        if audio_only_ds is None:
+                            audio_only_ds = ds.select_columns([audio_col]) if hasattr(ds, "select_columns") else ds
+                            entry["audio_only_ds"] = audio_only_ds
+                        disk_paths_to_probe: List[Path] = []
+                        for pos in range(0, total_rows, 2048):
+                            batch_vals = audio_only_ds[pos : min(total_rows, pos + 2048)][audio_col]
+                            for av in batch_vals:
+                                d_sec: Optional[float] = None
+                                if isinstance(av, Mapping):
+                                    raw_b = av.get("bytes")
+                                    if raw_b is not None:
+                                        d_sec = _probe_duration_from_bytes(bytes(raw_b))
+                                    elif av.get("path"):
+                                        p_cand = Path(str(av["path"]))
+                                        if p_cand.is_file():
+                                            disk_paths_to_probe.append(p_cand)
+                                            continue
+                                elif isinstance(av, (str, Path)):
+                                    p_cand = Path(str(av))
+                                    if p_cand.is_file():
+                                        disk_paths_to_probe.append(p_cand)
+                                        continue
+                                if d_sec is not None and d_sec > 0:
+                                    total_seconds += d_sec
+                                    counted_rows += 1
+                        if disk_paths_to_probe:
+                            unique_paths = list(dict.fromkeys(disk_paths_to_probe))
+                            dur_by_path = {}
+                            with ThreadPoolExecutor(max_workers=8) as ex:
+                                for ap, d_sec in zip(unique_paths, ex.map(_probe_audio_duration_fast, unique_paths)):
+                                    dur_by_path[ap] = d_sec
+                            for ap in disk_paths_to_probe:
+                                d_sec = dur_by_path.get(ap)
+                                if d_sec is not None and d_sec > 0:
+                                    total_seconds += d_sec
+                                    counted_rows += 1
+
+            avg_seconds = (total_seconds / counted_rows) if counted_rows > 0 else 0.0
+            res = {
+                "_sig": sig,
+                "ds_id": ds_id,
+                "subset": subset,
+                "split": split,
+                "total_rows": total_rows,
+                "counted_duration_rows": counted_rows,
+                "total_seconds": round(total_seconds, 3),
+                "avg_seconds": round(avg_seconds, 3),
+                "source": source,
+            }
+            with self._lock:
+                self._stats_cache[key] = res
+            _save_stats_disk_cache_entry(disk_key, res)
+            return {k: v for k, v in res.items() if k != "_sig"}
 
     def query_items(
         self,
@@ -2255,6 +2620,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <select id="dsSplitSelect" style="min-width:120px;"></select>
         <button id="dsRefreshBtn" class="secondary" type="button" onclick="loadDatasetList(true)">🔄 刷新</button>
       </div>
+
+      <div id="dsStatsStrip" class="stats-strip"></div>
 
       <div class="controls">
         <select id="dsTagColSelect" style="min-width:140px;">
@@ -3396,7 +3763,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
     let dsAudioLoadStartMs = 0;
     let dsInfoController = null;
     let dsSearchController = null;
+    let dsStatsController = null;
     let dsSearchSeq = 0;
+    let dsStatsSeq = 0;
     let dsIsAppending = false;
     let dsRandomMode = false;
     let dsScrollObserver = null;
@@ -3506,6 +3875,92 @@ HTML_PAGE = r"""<!DOCTYPE html>
       });
     }
 
+    function formatAdaptiveDuration(totalSeconds) {
+      const sec = Number(totalSeconds);
+      if (!Number.isFinite(sec) || sec <= 0) return "0 秒";
+      if (sec < 60) return `${sec.toFixed(1)} 秒`;
+      if (sec < 3600) return `${(sec / 60).toFixed(1)} 分钟`;
+      const hours = sec / 3600;
+      if (hours < 1000) return `${hours.toFixed(2)} 小时`;
+      if (hours < 1000000) return `${(hours / 1000).toFixed(2)} k小时`;
+      return `${(hours / 1000000).toFixed(2)} M小时`;
+    }
+
+    function renderDsStatsLoading(dsName, subset, split) {
+      const el = document.getElementById("dsStatsStrip");
+      if (!el) return;
+      el.innerHTML = `
+        <div class="stat-card">
+          <div class="k">总条目数</div>
+          <div class="v" style="font-size:13px; color:var(--accent); font-weight:500;"><span class="spinner"></span> 统计中...</div>
+        </div>
+        <div class="stat-card">
+          <div class="k">总时长</div>
+          <div class="v" style="font-size:13px; color:var(--accent); font-weight:500;"><span class="spinner"></span> 统计中...</div>
+        </div>`;
+    }
+
+    function renderDsStats(stats) {
+      const el = document.getElementById("dsStatsStrip");
+      if (!el) return;
+      if (!stats) {
+        el.innerHTML = "";
+        return;
+      }
+      const totalRows = Number(stats.total_rows || 0);
+      const counted = Number(stats.counted_duration_rows || 0);
+      const totalSec = Number(stats.total_seconds || 0);
+      const avgSec = Number(stats.avg_seconds || 0);
+      const exactHours = (totalSec / 3600).toFixed(2);
+      const durText = counted > 0 ? formatAdaptiveDuration(totalSec) : "暂无音频时长";
+      const partialNote = (counted > 0 && counted < totalRows)
+        ? ` (已计 ${counted.toLocaleString()} / ${totalRows.toLocaleString()} 条)`
+        : "";
+      const cards = [
+        ["总条目数", `${totalRows.toLocaleString()} 条`, `共 ${totalRows.toLocaleString()} 条样本`],
+        ["总时长", durText, `精确总时长: ${exactHours} 小时 (${Math.round(totalSec).toLocaleString()} 秒)${partialNote}`],
+      ];
+      if (counted > 0) {
+        cards.push(["平均时长", `${avgSec.toFixed(2)} 秒/条`, `基于 ${counted.toLocaleString()} 条真实统计`]);
+      }
+      el.innerHTML = cards.map(([k, v, title]) => `
+        <div class="stat-card" title="${esc(title)}">
+          <div class="k">${esc(k)}</div>
+          <div class="v">${esc(v)}</div>
+        </div>`).join("");
+    }
+
+    async function loadDsStats(dsId, subset, split) {
+      if (!dsId) {
+        renderDsStats(null);
+        return;
+      }
+      if (dsStatsController) dsStatsController.abort();
+      const ctrl = new AbortController();
+      dsStatsController = ctrl;
+      const seq = ++dsStatsSeq;
+      const dsName = getDsDisplayName(dsId);
+      renderDsStatsLoading(dsName, subset, split);
+      try {
+        const url = `/api/ds/stats?ds=${encodeURIComponent(dsId)}&subset=${encodeURIComponent(subset)}&split=${encodeURIComponent(split)}`;
+        const resp = await fetch(url, { signal: ctrl.signal });
+        const stats = await resp.json();
+        if (seq !== dsStatsSeq) return;
+        if (stats.error) throw new Error(stats.error);
+        renderDsStats(stats);
+        if (stats.total_rows !== null && stats.total_rows !== undefined) {
+          dsTotalRows = stats.total_rows;
+        }
+      } catch (err) {
+        if (err && err.name === "AbortError") return;
+        if (seq !== dsStatsSeq) return;
+        const el = document.getElementById("dsStatsStrip");
+        if (el) {
+          el.innerHTML = `<div class="stat-card"><div class="k">统计失败</div><div class="v" style="font-size:12px; color:#f87171;">${esc(err.message || err)}</div></div>`;
+        }
+      }
+    }
+
     function getDsDisplayName(dsId) {
       const found = dsListAll.find(d => d.id === dsId);
       return found ? found.name : dsId;
@@ -3567,6 +4022,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
         currentDsId = "";
         if (dsInfoController) dsInfoController.abort();
         if (dsSearchController) dsSearchController.abort();
+        if (dsStatsController) dsStatsController.abort();
+        renderDsStats(null);
         dsClosePlayer();
         document.getElementById("dsSubsetSelect").innerHTML = "";
         document.getElementById("dsSplitSelect").innerHTML = "";
@@ -3664,6 +4121,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
         subSel.innerHTML = subsets.map(s => `<option value="${esc(s)}">${esc(s)}</option>`).join("");
         subSel.value = subsets[0];
         populateSplitsForSubset();
+        const curSubset = document.getElementById("dsSubsetSelect").value || "default";
+        const curSplit = document.getElementById("dsSplitSelect").value || "train";
+        loadDsStats(dsId, curSubset, curSplit);
         await dsSearch(true, false);
       } catch (err) {
         if (err && err.name === "AbortError") return;
@@ -4061,10 +4521,18 @@ HTML_PAGE = r"""<!DOCTYPE html>
     document.getElementById("dsSubsetSelect").addEventListener("change", () => {
       dsClosePlayer();
       populateSplitsForSubset();
+      const dsId = document.getElementById("dsSelect").value;
+      const subset = document.getElementById("dsSubsetSelect").value || "default";
+      const split = document.getElementById("dsSplitSelect").value || "train";
+      loadDsStats(dsId, subset, split);
       dsSearch(true, false);
     });
     document.getElementById("dsSplitSelect").addEventListener("change", () => {
       dsClosePlayer();
+      const dsId = document.getElementById("dsSelect").value;
+      const subset = document.getElementById("dsSubsetSelect").value || "default";
+      const split = document.getElementById("dsSplitSelect").value || "train";
+      loadDsStats(dsId, subset, split);
       dsSearch(true, false);
     });
     document.getElementById("dsTagColSelect").addEventListener("change", () => updateTagDatalist());
@@ -4245,6 +4713,20 @@ def make_handler(manager: Optional[EvalRunManager], ds_explorer: DatasetExplorer
                     self._send_json(ds_explorer.get_dataset_info(ds_id))
                 except Exception as exc:
                     self._send_json({"error": str(exc)}, status=HTTPStatus.NOT_FOUND)
+                return
+
+            if parsed.path == "/api/ds/stats":
+                ds_id = qs.get("ds", [""])[0]
+                subset = qs.get("subset", ["default"])[0] or "default"
+                split = qs.get("split", ["train"])[0] or "train"
+                if not ds_id:
+                    self._send_json({"error": "Missing 'ds' query parameter."}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                try:
+                    stats = ds_explorer.get_split_stats(ds_id=ds_id, subset=subset, split=split)
+                    self._send_json(stats)
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
                 return
 
             if parsed.path == "/api/ds/items":

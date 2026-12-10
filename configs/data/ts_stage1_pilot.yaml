@@ -5,24 +5,24 @@
 data:
   train:
     name: "mixture"
-    sampling_strategy: "concat"
+    seed: 42
+    min_duration: 0.3
+    max_duration: 30.0
     datasets:
       - name: "huggingface"
-        alias: "aishell1_zh"
         path: "/lizhou/data/AISHELL-1"
         split: "train"
-        weight: 2.0                       # Upweight AISHELL-1 (~150h) to balance against LibriSpeech
+        weight: 2.0                       # 120k utts (~150h) x2 = ~240k utts (~300h)
         default_prompt: "Transcribe the audio accurately."
         field_map:
           id: "WavPath"
           audio: "audio"
           target: "text"
       - name: "huggingface"
-        alias: "librispeech_en"
         path: "/lizhou/data/librispeech_asr"
         subset: "clean"
         split: "train.100+train.360"
-        weight: 1.0
+        weight: 1.0                       # 132.5k utts (~460h) x1 = ~132.5k utts (~460h)
         default_prompt: "Transcribe the audio accurately."
         field_map:
           id: "id"
@@ -50,5 +50,5 @@ data:
 dataloader:
   num_workers: 4
   pin_memory: true
-  persistent_workers: true
+  persistent_workers: false               # Avoids NCCL shutdown hangs at exit
   prefetch_factor: 2
