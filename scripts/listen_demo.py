@@ -50,6 +50,7 @@ import tempfile
 import threading
 import time
 import urllib.parse
+import zipfile
 from collections import OrderedDict
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
@@ -1377,6 +1378,7 @@ class DatasetExplorerManager:
         # jsonl_path_str -> {"mtime", "offsets": [byte_offset_every_stride], "stride", "total": Optional[int], "tag_cols", "tag_values"}
         self._jsonl_meta_cache: Dict[str, Dict[str, Any]] = {}
         self._jsonl_audio_dir_cache: Dict[str, Path] = {}
+        self._jsonl_zip_index_cache: Dict[str, Dict[str, Tuple[Path, str]]] = {}
         self._wds_tar_index_cache: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
         self._wds_tars_cache: Dict[str, Dict[str, List[Path]]] = {}
         self._audio_dir_files_cache: Dict[Tuple[str, str], List[Path]] = {}
@@ -3199,6 +3201,58 @@ class DatasetExplorerManager:
             f"Audio file '{raw_str}' not found under {p_dir} (or wav/audio/prefix subdirs)."
         )
 
+    def _read_jsonl_audio_from_zip(
+        self,
+        ds_id: str,
+        jsonl_path: Path,
+        obj: Mapping[str, Any],
+    ) -> Optional[Tuple[bytes, str, str]]:
+        """Zero-extraction fallback: read audio directly from sibling *.zip (e.g. WenetSpeech-Chuan.zip)."""
+        audio_raw: Any = None
+        for k in self._JSONL_AUDIO_KEYS:
+            v = obj.get(k)
+            if v:
+                audio_raw = v
+                break
+        if isinstance(audio_raw, Mapping):
+            audio_raw = audio_raw.get("path") or audio_raw.get("filepath") or audio_raw.get("filename")
+        if not audio_raw:
+            return None
+        raw_str = str(audio_raw).strip().replace("\\", "/")
+        base_name = Path(raw_str).name
+
+        with self._lock:
+            zmap = self._jsonl_zip_index_cache.get(ds_id)
+        if zmap is None:
+            zmap = {}
+            zip_dirs = [jsonl_path.parent]
+            if jsonl_path.parent.parent != jsonl_path.parent:
+                zip_dirs.append(jsonl_path.parent.parent)
+            for zd in zip_dirs:
+                for zp in sorted(zd.glob("*.zip")):
+                    try:
+                        with zipfile.ZipFile(zp, "r") as zf:
+                            for name in zf.namelist():
+                                if name.endswith("/"):
+                                    continue
+                                norm_name = name.lstrip("./")
+                                zmap.setdefault(norm_name, (zp, name))
+                                bn = Path(norm_name).name
+                                zmap.setdefault(bn, (zp, name))
+                    except Exception:
+                        continue
+            with self._lock:
+                self._jsonl_zip_index_cache[ds_id] = zmap
+
+        hit = zmap.get(raw_str.lstrip("./")) or zmap.get(base_name)
+        if hit is None:
+            return None
+        zp, member_name = hit
+        with zipfile.ZipFile(zp, "r") as zf:
+            data = zf.read(member_name)
+        mime, _ = _detect_audio_mime_and_ext(data, base_name)
+        return data, mime, base_name
+
     def get_audio_source(
         self,
         *,
@@ -3237,26 +3291,35 @@ class DatasetExplorerManager:
             if not raw:
                 raise FileNotFoundError(f"JSONL offset {row_idx} out of bounds in {path}")
             obj = json.loads(raw.decode("utf-8"))
-            ap = self._resolve_jsonl_audio_path(ds_id, path, obj, row_idx)
-            seg = _extract_segment_spec(obj)
-            if seg is not None and norm_mode in {"auto", "segment"}:
-                result = _extract_segment_wav(ap, seg["start"], seg["end"], seg.get("channel"))
-            else:
-                file_size = ap.stat().st_size
-                if file_size > _STREAM_FILE_THRESHOLD_BYTES or norm_mode == "full":
-                    with ap.open("rb") as af:
-                        head = af.read(64)
-                    mime, _ = _detect_audio_mime_and_ext(head, ap.name)
-                    return {
-                        "kind": "file",
-                        "path": ap,
-                        "size": file_size,
-                        "mime": mime,
-                        "fname": ap.name,
-                    }
-                data = ap.read_bytes()
-                mime, _ = _detect_audio_mime_and_ext(data, ap.name)
-                result = (data, mime, ap.name)
+            try:
+                ap = self._resolve_jsonl_audio_path(ds_id, path, obj, row_idx)
+            except FileNotFoundError:
+                zip_res = self._read_jsonl_audio_from_zip(ds_id, path, obj)
+                if zip_res is not None:
+                    result = zip_res
+                    ap = None
+                else:
+                    raise
+            if ap is not None:
+                seg = _extract_segment_spec(obj)
+                if seg is not None and norm_mode in {"auto", "segment"}:
+                    result = _extract_segment_wav(ap, seg["start"], seg["end"], seg.get("channel"))
+                else:
+                    file_size = ap.stat().st_size
+                    if file_size > _STREAM_FILE_THRESHOLD_BYTES or norm_mode == "full":
+                        with ap.open("rb") as af:
+                            head = af.read(64)
+                        mime, _ = _detect_audio_mime_and_ext(head, ap.name)
+                        return {
+                            "kind": "file",
+                            "path": ap,
+                            "size": file_size,
+                            "mime": mime,
+                            "fname": ap.name,
+                        }
+                    data = ap.read_bytes()
+                    mime, _ = _detect_audio_mime_and_ext(data, ap.name)
+                    result = (data, mime, ap.name)
         elif info["kind"] == "wds_tar":
             tars = self._resolve_wds_tars(ds_id, subset, split)
             tar_idx, hdr_block = divmod(int(row_idx), self._WDS_BLOCK_STRIDE)
