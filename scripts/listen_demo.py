@@ -695,12 +695,16 @@ class MultiAudioResolver:
         *,
         ds_specs: Sequence[Mapping[str, Any]] = (),
         audio_root: str = "",
+        ds_explorer: Optional[Any] = None,
         cache_max_entries: int = 128,
         cache_max_bytes: int = 64 * 1024 * 1024,
     ) -> None:
         self.audio_root = Path(audio_root) if audio_root else None
+        self.ds_explorer = ds_explorer
         self._hf_sources: List[_HFSourceIndex] = []
         self._kaldi_wav_map: Dict[str, str] = {}
+        self._lazy_lock = threading.Lock()
+        self._lazy_indexed_keys: set = set()
         self._cache_lock = threading.Lock()
         self._audio_cache: "OrderedDict[Tuple[str, str], Tuple[bytes, str, str]]" = OrderedDict()
         self._audio_cache_bytes = 0
@@ -814,6 +818,10 @@ class MultiAudioResolver:
             candidate = self.audio_root / p
             if candidate.is_file():
                 return candidate
+        if self.ds_explorer is not None and getattr(self.ds_explorer, "datasets_dir", None) is not None:
+            candidate = self.ds_explorer.datasets_dir / p
+            if candidate.is_file():
+                return candidate
         return None
 
     def _cache_get(self, key: Tuple[str, str]) -> Optional[Tuple[bytes, str, str]]:
@@ -849,6 +857,7 @@ class MultiAudioResolver:
         sample_id: str,
         *,
         audio_path_hint: Optional[str] = None,
+        run_id_hint: Optional[str] = None,
     ) -> Tuple[bytes, str, str]:
         """Return ``(raw_bytes, mime_type, download_filename)`` for ``sample_id``."""
         cache_key = (sample_id, audio_path_hint or "")
@@ -856,15 +865,145 @@ class MultiAudioResolver:
         if cached is not None:
             return cached
 
-        result = self._load_audio_bytes(sample_id, audio_path_hint=audio_path_hint)
+        result = self._load_audio_bytes(
+            sample_id, audio_path_hint=audio_path_hint, run_id_hint=run_id_hint
+        )
         self._cache_put(cache_key, result)
         return result
+
+    def _extract_from_hf_source(
+        self,
+        src: _HFSourceIndex,
+        sample_id: str,
+        audio_path_hint: Optional[str] = None,
+        allow_hf_index_fallback: bool = False,
+    ) -> Optional[Tuple[bytes, str, str]]:
+        idx = src.find_index(sample_id, audio_path_hint=audio_path_hint)
+        if idx is None and allow_hf_index_fallback:
+            m = re.fullmatch(r"hf_(\d+)", sample_id)
+            if m:
+                cand = int(m.group(1))
+                if 0 <= cand < len(src.ds):
+                    idx = cand
+        if idx is None:
+            return None
+
+        row = src.audio_ds[idx]
+        audio_val = row.get(src.audio_col)
+        if isinstance(audio_val, Mapping):
+            raw_bytes = audio_val.get("bytes")
+            hint_path = audio_val.get("path")
+            if raw_bytes is not None:
+                data = bytes(raw_bytes)
+                mime, ext = _detect_audio_mime_and_ext(data, hint_path)
+                fname = Path(hint_path).name if hint_path else f"{Path(sample_id).stem}{ext}"
+                return data, mime, fname
+            if hint_path:
+                local_file = self._resolve_local_file(str(hint_path))
+                if local_file is not None:
+                    data = local_file.read_bytes()
+                    mime, _ = _detect_audio_mime_and_ext(data, local_file.name)
+                    return data, mime, local_file.name
+            if audio_val.get("array") is not None:
+                import soundfile as sf
+
+                buf = io.BytesIO()
+                sf.write(
+                    buf,
+                    audio_val["array"],
+                    int(audio_val.get("sampling_rate", 16000)),
+                    format="WAV",
+                )
+                return buf.getvalue(), "audio/wav", f"{Path(sample_id).stem}.wav"
+        elif isinstance(audio_val, (str, Path)):
+            local_file = self._resolve_local_file(str(audio_val))
+            if local_file is not None:
+                data = local_file.read_bytes()
+                mime, _ = _detect_audio_mime_and_ext(data, local_file.name)
+                return data, mime, local_file.name
+        return None
+
+    def _lazy_find_in_ds_explorer(
+        self,
+        sample_id: str,
+        *,
+        audio_path_hint: Optional[str] = None,
+        run_id_hint: Optional[str] = None,
+    ) -> Optional[Tuple[bytes, str, str]]:
+        """Lazily index HF test/dev splits from --datasets_dir on demand (zero startup cost)."""
+        if self.ds_explorer is None:
+            return None
+
+        datasets_list = [d for d in self.ds_explorer.list_datasets() if d.get("kind") in {"hf", "hf_disk"}]
+        if not datasets_list:
+            return None
+
+        # Prioritize datasets whose name appears in run_id_hint (e.g. 'aishell' -> AISHELL-1, 'libri' -> librispeech_asr)
+        hint_low = f"{run_id_hint or ''} {audio_path_hint or ''}".lower()
+
+        def _ds_priority(d: Mapping[str, Any]) -> Tuple[int, str]:
+            name_low = str(d.get("name", "")).lower()
+            tokens = [t for t in re.split(r"[^a-z0-9]+", name_low) if len(t) >= 3]
+            if name_low and name_low in hint_low:
+                return (0, name_low)
+            if tokens and any(t in hint_low for t in tokens):
+                return (1, name_low)
+            return (2, name_low)
+
+        datasets_list.sort(key=_ds_priority)
+
+        # Build prioritized (ds_id, subset, split) candidates: test/dev/val splits first (skip huge train splits)
+        candidates: List[Tuple[int, str, str, str]] = []
+        for ds_rank, d in enumerate(datasets_list):
+            ds_id = d["id"]
+            try:
+                info = self.ds_explorer.get_dataset_info(ds_id)
+            except Exception:
+                continue
+            for sub in info.get("subsets", ["default"]):
+                sub_low = str(sub).lower()
+                sub_bonus = 0 if (sub_low != "default" and sub_low in hint_low) else (1 if sub_low == "clean" else 2)
+                for sp in info.get("splits_by_subset", {}).get(sub, []):
+                    sp_low = str(sp).lower()
+                    if "train" in sp_low:
+                        continue  # Eval sets are test/dev/val; never eagerly index massive train splits
+                    sp_rank = 0 if "test" in sp_low else (1 if ("dev" in sp_low or "val" in sp_low) else 2)
+                    candidates.append((ds_rank * 100 + sub_bonus * 10 + sp_rank, ds_id, sub, sp))
+
+        candidates.sort(key=lambda x: x[0])
+
+        with self._lazy_lock:
+            for _, ds_id, sub, sp in candidates:
+                key = (ds_id, sub, sp)
+                if key in self._lazy_indexed_keys:
+                    continue
+                self._lazy_indexed_keys.add(key)
+                try:
+                    entry = self.ds_explorer._get_hf_split(ds_id, sub, sp)
+                    src = _HFSourceIndex(
+                        entry["ds"],
+                        label=f"{ds_id}/{sub}/{sp}",
+                        audio_col=entry["audio_col"] or "audio",
+                        id_col=entry["id_col"],
+                    )
+                    self._hf_sources.append(src)
+                    print(
+                        f"[AudioDemo] Lazy-indexed HF eval audio source ({src.label}): "
+                        f"{len(entry['ds'])} rows, id_col='{entry['id_col']}'"
+                    )
+                    hit = self._extract_from_hf_source(src, sample_id, audio_path_hint=audio_path_hint)
+                    if hit is not None:
+                        return hit
+                except Exception:
+                    continue
+        return None
 
     def _load_audio_bytes(
         self,
         sample_id: str,
         *,
         audio_path_hint: Optional[str] = None,
+        run_id_hint: Optional[str] = None,
     ) -> Tuple[bytes, str, str]:
         # 1. Direct local file path from eval_results.jsonl
         local_file = self._resolve_local_file(audio_path_hint)
@@ -883,54 +1022,25 @@ class MultiAudioResolver:
 
         # 3. Search all indexed HuggingFace dataset sources
         for src in self._hf_sources:
-            idx = src.find_index(sample_id, audio_path_hint=audio_path_hint)
-            if idx is None and len(self._hf_sources) == 1:
-                m = re.fullmatch(r"hf_(\d+)", sample_id)
-                if m:
-                    cand = int(m.group(1))
-                    if 0 <= cand < len(src.ds):
-                        idx = cand
-            if idx is None:
-                continue
+            hit = self._extract_from_hf_source(
+                src,
+                sample_id,
+                audio_path_hint=audio_path_hint,
+                allow_hf_index_fallback=(len(self._hf_sources) == 1),
+            )
+            if hit is not None:
+                return hit
 
-            row = src.audio_ds[idx]
-            audio_val = row.get(src.audio_col)
-            if isinstance(audio_val, Mapping):
-                raw_bytes = audio_val.get("bytes")
-                hint_path = audio_val.get("path")
-                if raw_bytes is not None:
-                    data = bytes(raw_bytes)
-                    mime, ext = _detect_audio_mime_and_ext(data, hint_path)
-                    fname = Path(hint_path).name if hint_path else f"{Path(sample_id).stem}{ext}"
-                    return data, mime, fname
-                if hint_path:
-                    local_file = self._resolve_local_file(str(hint_path))
-                    if local_file is not None:
-                        data = local_file.read_bytes()
-                        mime, _ = _detect_audio_mime_and_ext(data, local_file.name)
-                        return data, mime, local_file.name
-                if audio_val.get("array") is not None:
-                    import soundfile as sf
-
-                    buf = io.BytesIO()
-                    sf.write(
-                        buf,
-                        audio_val["array"],
-                        int(audio_val.get("sampling_rate", 16000)),
-                        format="WAV",
-                    )
-                    return buf.getvalue(), "audio/wav", f"{Path(sample_id).stem}.wav"
-            elif isinstance(audio_val, (str, Path)):
-                local_file = self._resolve_local_file(str(audio_val))
-                if local_file is not None:
-                    data = local_file.read_bytes()
-                    mime, _ = _detect_audio_mime_and_ext(data, local_file.name)
-                    return data, mime, local_file.name
+        # 4. Lazy fallback: search HF test/dev splits under --datasets_dir on demand (no --eval_data needed!)
+        lazy_hit = self._lazy_find_in_ds_explorer(
+            sample_id, audio_path_hint=audio_path_hint, run_id_hint=run_id_hint
+        )
+        if lazy_hit is not None:
+            return lazy_hit
 
         raise FileNotFoundError(
             f"Audio not found for id='{sample_id}'. "
-            "Pass --eval_data (can specify multiple datasets, e.g. AISHELL-1 and LibriSpeech) "
-            "or --data_cfg / --audio_root."
+            "Pass --datasets_dir /lizhou/data or --eval_data <dataset_path>."
         )
 
 
@@ -1203,7 +1313,9 @@ class EvalRunManager:
                 # Fallback gracefully to mix_audio if ref_audio cannot be loaded
                 pass
 
-        return self.audio_resolver.get_audio_bytes(sample_id, audio_path_hint=audio_path_hint)
+        return self.audio_resolver.get_audio_bytes(
+            sample_id, audio_path_hint=audio_path_hint, run_id_hint=run_id
+        )
 
 
 class DatasetExplorerManager:
@@ -5100,7 +5212,9 @@ def main() -> None:
 
     manager: Optional[EvalRunManager] = None
     if outputs_dir is not None or eval_results_path is not None:
-        audio_resolver = MultiAudioResolver(ds_specs=ds_specs, audio_root=args.audio_root)
+        audio_resolver = MultiAudioResolver(
+            ds_specs=ds_specs, audio_root=args.audio_root, ds_explorer=ds_explorer
+        )
         manager = EvalRunManager(
             outputs_dir=outputs_dir,
             eval_results_path=eval_results_path,
