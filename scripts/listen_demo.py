@@ -262,6 +262,41 @@ def _extract_segment_wav(
             return buf.getvalue(), "audio/wav", fname
 
 
+def _concat_ref_and_mix_wav_bytes(
+    ref_bytes: bytes,
+    mix_bytes: bytes,
+    *,
+    silence_sec: float = 1.0,
+) -> Tuple[bytes, str]:
+    """Concatenate ``[ref_audio] + [silence_sec zeros] + [mix_audio]`` into 16-bit mono WAV bytes."""
+    import numpy as np
+    import soundfile as sf
+
+    ref_arr, ref_sr = sf.read(io.BytesIO(ref_bytes), dtype="float32", always_2d=False)
+    mix_arr, mix_sr = sf.read(io.BytesIO(mix_bytes), dtype="float32", always_2d=False)
+    ref_mono = ref_arr.mean(axis=1) if ref_arr.ndim == 2 else ref_arr
+    mix_mono = mix_arr.mean(axis=1) if mix_arr.ndim == 2 else mix_arr
+
+    target_sr = int(mix_sr)
+    if int(ref_sr) != target_sr and ref_mono.size > 1:
+        new_len = max(1, int(round(ref_mono.shape[0] * float(target_sr) / float(ref_sr))))
+        ref_mono = np.interp(
+            np.linspace(0, ref_mono.shape[0] - 1, new_len),
+            np.arange(ref_mono.shape[0]),
+            ref_mono,
+        ).astype(np.float32)
+
+    sil = np.zeros(max(0, int(round(silence_sec * target_sr))), dtype=np.float32)
+    combined = np.concatenate([ref_mono.astype(np.float32), sil, mix_mono.astype(np.float32)], axis=0)
+    peak = float(np.max(np.abs(combined))) if combined.size else 0.0
+    if peak > 0.99:
+        combined = combined * (0.99 / peak)
+
+    buf = io.BytesIO()
+    sf.write(buf, combined, target_sr, format="WAV", subtype="PCM_16")
+    return buf.getvalue(), "audio/wav"
+
+
 def _prepare_preview_audio(
     cache_id: str,
     data: bytes,
@@ -964,13 +999,43 @@ class EvalRunManager:
             "results_path": str(meta["results_path"]),
         }
 
-    def get_audio_bytes(self, sample_id: str, *, run_id: Optional[str] = None) -> Tuple[bytes, str, str]:
+    def get_audio_bytes(
+        self,
+        sample_id: str,
+        *,
+        run_id: Optional[str] = None,
+        audio_mode: str = "auto",
+    ) -> Tuple[bytes, str, str]:
         audio_path_hint: Optional[str] = None
+        ref_path_hint: Optional[str] = None
         if self._runs:
             _, _, by_id = self._get_run_records(run_id)
             rec = by_id.get(sample_id)
             if rec is not None:
-                audio_path_hint = rec.get("audio_path")
+                meta = rec.get("metadata") or {}
+                audio_path_hint = meta.get("mix_audio_path") or rec.get("audio_path")
+                ref_path_hint = meta.get("ref_audio_path")
+
+        mode = str(audio_mode or "auto").lower()
+        if ref_path_hint and mode in {"auto", "concat", "ref"}:
+            if mode == "ref":
+                return self.audio_resolver.get_audio_bytes(
+                    f"{sample_id}__ref", audio_path_hint=str(ref_path_hint)
+                )
+            # mode in {"auto", "concat"}: return [ref_audio + 1.0s silence + mix_audio]
+            try:
+                ref_bytes, _, _ = self.audio_resolver.get_audio_bytes(
+                    f"{sample_id}__ref", audio_path_hint=str(ref_path_hint)
+                )
+                mix_bytes, _, _ = self.audio_resolver.get_audio_bytes(
+                    sample_id, audio_path_hint=audio_path_hint
+                )
+                wav_bytes, wav_mime = _concat_ref_and_mix_wav_bytes(ref_bytes, mix_bytes, silence_sec=1.0)
+                return wav_bytes, wav_mime, f"{Path(sample_id).stem}_ref_1s_mix.wav"
+            except Exception:
+                # Fallback gracefully to mix_audio if ref_audio cannot be loaded
+                pass
+
         return self.audio_resolver.get_audio_bytes(sample_id, audio_path_hint=audio_path_hint)
 
 
@@ -3001,22 +3066,27 @@ HTML_PAGE = r"""<!DOCTYPE html>
       syncPlayButtons();
     }
 
+    let currentPlayingMode = "auto";
+
     function syncPlayButtons() {
       document.querySelectorAll("#list .item").forEach(el => {
         const isCurrent = el.dataset.id === currentPlayingId;
         el.classList.toggle("playing", isCurrent);
-        const btn = el.querySelector(".play-btn");
-        if (!btn) return;
-        btn.classList.remove("loading", "playing");
-        if (isCurrent && audioLoadState === "loading") {
-          btn.classList.add("loading");
-          btn.innerHTML = '<span class="spinner"></span> 加载中...';
-        } else if (isCurrent && audioLoadState === "playing") {
-          btn.classList.add("playing");
-          btn.textContent = "🔊 播放中";
-        } else {
-          btn.textContent = "▶ 试听";
-        }
+        el.querySelectorAll(".play-btn").forEach(btn => {
+          const btnMode = btn.dataset.audioMode || "auto";
+          const idleLabel = btn.dataset.idleLabel || "▶ 试听";
+          const isThisBtn = isCurrent && (btnMode === currentPlayingMode || (btnMode === "auto" && currentPlayingMode === "auto"));
+          btn.classList.remove("loading", "playing");
+          if (isThisBtn && audioLoadState === "loading") {
+            btn.classList.add("loading");
+            btn.innerHTML = '<span class="spinner"></span> 加载中...';
+          } else if (isThisBtn && audioLoadState === "playing") {
+            btn.classList.add("playing");
+            btn.textContent = "🔊 播放中";
+          } else {
+            btn.textContent = idleLabel;
+          }
+        });
       });
     }
 
@@ -3079,14 +3149,15 @@ HTML_PAGE = r"""<!DOCTYPE html>
       });
     }
 
-    function playEvalItemByIdx(idx) {
+    function playEvalItemByIdx(idx, audioMode = "auto") {
       const item = currentEvalItems[idx];
       if (!item) return;
-      playItem(item.id, item.reference || "", item.prediction || "");
+      playItem(item.id, item.reference || "", item.prediction || "", audioMode);
     }
 
-    function playItem(id, refText, predText) {
+    function playItem(id, refText, predText, audioMode = "auto") {
       currentPlayingId = id;
+      currentPlayingMode = audioMode || "auto";
       audioLoadStartMs = performance.now();
       const bar = document.getElementById("playerBar");
       const player = document.getElementById("audioPlayer");
@@ -3094,8 +3165,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
       errEl.style.display = "none";
       errEl.textContent = "";
 
-      const url = `/api/audio?run=${encodeURIComponent(currentRunId)}&id=${encodeURIComponent(id)}`;
-      document.getElementById("playerId").textContent = `[${currentRunId}]  ${id}`;
+      const modeParam = currentPlayingMode !== "auto" ? `&mode=${encodeURIComponent(currentPlayingMode)}` : "";
+      const url = `/api/audio?run=${encodeURIComponent(currentRunId)}&id=${encodeURIComponent(id)}${modeParam}`;
+      const modeLabelMap = { concat: " [参考+1s静音+混音]", ref: " [仅参考音频]", mix: " [仅待识别音频]" };
+      const modeTag = modeLabelMap[currentPlayingMode] || "";
+      document.getElementById("playerId").textContent = `[${currentRunId}]  ${id}${modeTag}`;
       document.getElementById("playerRef").textContent = refText;
       document.getElementById("playerPred").textContent = predText;
       document.getElementById("playerDownload").href = url + "&download=1";
@@ -3111,7 +3185,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         audioEl: player,
         waveCtrl: evalWave,
         fetchRef: evalAudioFetchRef,
-        isStillCurrent: () => currentPlayingId === id,
+        isStillCurrent: () => currentPlayingId === id && currentPlayingMode === (audioMode || "auto"),
         onError: msg => {
           setPlayerStatus("error", "加载失败");
           errEl.textContent = "音频加载失败：" + msg;
@@ -3199,17 +3273,24 @@ HTML_PAGE = r"""<!DOCTYPE html>
           const dur = Number(item.duration || 0).toFixed(2);
           const isPlaying = item.id === currentPlayingId ? " playing" : "";
           const audioUrl = `/api/audio?run=${encodeURIComponent(currentRunId)}&id=${encodeURIComponent(item.id)}`;
+          const hasRef = Boolean(item.metadata && item.metadata.ref_audio_path);
+          const errBadge = item.error_type ? `<span class="badge dur">${esc(item.error_type)}</span>` : "";
+          const playButtons = hasRef
+            ? `<button type="button" class="play-btn" data-audio-mode="concat" data-idle-label="▶ 参考+1s+混音" onclick="playEvalItemByIdx(${idx}, 'concat')">▶ 参考+1s+混音</button>
+               <button type="button" class="play-btn" data-audio-mode="ref" data-idle-label="▶ 参考" onclick="playEvalItemByIdx(${idx}, 'ref')">▶ 参考</button>
+               <button type="button" class="play-btn" data-audio-mode="mix" data-idle-label="▶ 混音" onclick="playEvalItemByIdx(${idx}, 'mix')">▶ 混音</button>`
+            : `<button type="button" class="play-btn" data-audio-mode="auto" data-idle-label="▶ 试听" onclick="playEvalItemByIdx(${idx}, 'auto')">▶ 试听</button>`;
+          const dlUrl = hasRef ? `${audioUrl}&mode=concat&download=1` : `${audioUrl}&download=1`;
           return `
             <div class="item${isPlaying}" data-id="${esc(item.id)}">
               <div class="item-top">
                 <span class="id-text">${esc(item.id)}</span>
                 <div class="badges">
+                  ${errBadge}
                   <span class="badge ${scoreClass(score)}">Score ${(score * 100).toFixed(1)}%</span>
                   <span class="badge dur">${dur}s</span>
-                  <button type="button" class="play-btn" onclick="playEvalItemByIdx(${idx})">
-                    ▶ 试听
-                  </button>
-                  <a class="dl" href="${audioUrl}&download=1" download>下载</a>
+                  ${playButtons}
+                  <a class="dl" href="${dlUrl}" download>下载</a>
                 </div>
               </div>
               <div class="text-row"><span class="tag">REF</span><span class="ref-val">${esc(item.reference)}</span></div>
@@ -4328,12 +4409,15 @@ def make_handler(manager: Optional[EvalRunManager], ds_explorer: DatasetExplorer
                     return
                 run_id = qs.get("run", [""])[0] or None
                 sample_id = qs.get("id", [""])[0]
+                audio_mode = qs.get("mode", ["auto"])[0] or "auto"
                 download = qs.get("download", ["0"])[0] == "1"
                 if not sample_id:
                     self._send_json({"error": "Missing 'id' query parameter."}, status=HTTPStatus.BAD_REQUEST)
                     return
                 try:
-                    data, mime, fname = manager.get_audio_bytes(sample_id, run_id=run_id)
+                    data, mime, fname = manager.get_audio_bytes(
+                        sample_id, run_id=run_id, audio_mode=audio_mode
+                    )
                 except FileNotFoundError as exc:
                     self._send_json({"error": str(exc)}, status=HTTPStatus.NOT_FOUND)
                     return
@@ -4377,7 +4461,7 @@ def make_handler(manager: Optional[EvalRunManager], ds_explorer: DatasetExplorer
                     return
 
                 out_bytes, out_mime, peaks_b64, dur_sec = _prepare_preview_audio(
-                    f"eval:{run_id}:{sample_id}", data, mime
+                    f"eval:{run_id}:{sample_id}:{audio_mode}", data, mime
                 )
                 if peaks_b64:
                     headers.append(("X-Wave-Peaks", peaks_b64))

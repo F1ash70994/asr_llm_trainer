@@ -277,3 +277,53 @@ def test_ts_asr_score_classification_balanced_badcases_and_general_asr_isolation
     ]
     assert refreshed_badcases[0]["error_type"] == "high_error"
     assert all(r["sample_score"] <= 1.25 for r in refreshed_badcases)
+
+
+def test_listen_demo_concat_ref_silence_mix(tmp_path: Path) -> None:
+    import io
+    from scripts.listen_demo import EvalRunManager, MultiAudioResolver
+
+    sr = 16000
+    ref_wav = tmp_path / "ref.wav"
+    mix_wav = tmp_path / "mix.wav"
+    sf.write(str(ref_wav), np.full(int(1.5 * sr), 0.2, dtype=np.float32), sr)
+    sf.write(str(mix_wav), np.full(int(2.0 * sr), 0.4, dtype=np.float32), sr)
+
+    run_dir = tmp_path / "outputs" / "zh_ts_run"
+    run_dir.mkdir(parents=True)
+    rec = {
+        "id": "mix_001",
+        "prediction": "你好",
+        "reference": "你好",
+        "sample_score": 0.0,
+        "duration": 2.0,
+        "audio_path": str(mix_wav),
+        "metadata": {
+            "ref_audio_path": str(ref_wav),
+            "mix_audio_path": str(mix_wav),
+            "scenario": "mix_2spk_neg10db",
+        },
+    }
+    (run_dir / "eval_results.jsonl").write_text(json.dumps(rec, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    mgr = EvalRunManager(
+        outputs_dir=tmp_path / "outputs",
+        audio_resolver=MultiAudioResolver(),
+    )
+
+    concat_bytes, mime, fname = mgr.get_audio_bytes("mix_001", run_id="zh_ts_run", audio_mode="concat")
+    assert mime == "audio/wav"
+    assert fname.endswith("_ref_1s_mix.wav")
+    arr, out_sr = sf.read(io.BytesIO(concat_bytes), dtype="float32")
+    assert out_sr == sr
+    assert len(arr) == int((1.5 + 1.0 + 2.0) * sr)
+    # Middle 1.0s silence must be silent
+    assert np.all(np.abs(arr[int(1.5 * sr) + 10 : int(2.5 * sr) - 10]) < 1e-4)
+
+    ref_bytes, _, _ = mgr.get_audio_bytes("mix_001", run_id="zh_ts_run", audio_mode="ref")
+    ref_arr, _ = sf.read(io.BytesIO(ref_bytes), dtype="float32")
+    assert len(ref_arr) == int(1.5 * sr)
+
+    mix_bytes, _, _ = mgr.get_audio_bytes("mix_001", run_id="zh_ts_run", audio_mode="mix")
+    mix_arr, _ = sf.read(io.BytesIO(mix_bytes), dtype="float32")
+    assert len(mix_arr) == int(2.0 * sr)
