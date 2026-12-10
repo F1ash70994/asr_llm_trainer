@@ -64,6 +64,10 @@ class ParallelEngine:
         if bool(self.train_cfg.get("gradient_checkpointing", False)):
             self._raw_model.llm.enable_gradient_checkpointing()
             logger.info("Enabled LLM gradient checkpointing.")
+        if bool(self.train_cfg.get("encoder_gradient_checkpointing", False)):
+            if hasattr(self._raw_model.encoder, "enable_gradient_checkpointing"):
+                self._raw_model.encoder.enable_gradient_checkpointing()
+                logger.info("Enabled Encoder gradient checkpointing.")
 
         if self.backend == "deepspeed":
             self._setup_deepspeed(total_steps)

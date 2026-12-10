@@ -57,7 +57,12 @@ class WhisperAudioEncoder(BaseAudioEncoder):
             load_kwargs: Dict[str, Any] = {}
             if dtype is not None:
                 load_kwargs["torch_dtype"] = dtype
-            whisper = WhisperModel.from_pretrained(pretrained_path, **load_kwargs)
+            try:
+                whisper = WhisperModel.from_pretrained(
+                    pretrained_path, attn_implementation="sdpa", **load_kwargs
+                )
+            except (TypeError, ValueError):
+                whisper = WhisperModel.from_pretrained(pretrained_path, **load_kwargs)
             self.encoder = whisper.encoder
 
         if dtype is not None and model_config is not None:
@@ -98,6 +103,9 @@ class WhisperAudioEncoder(BaseAudioEncoder):
 
     def get_encoder_layers(self) -> Optional[nn.ModuleList]:
         return self.encoder.layers
+
+    def enable_gradient_checkpointing(self) -> None:
+        self.encoder.gradient_checkpointing = True
 
     def get_final_norm(self) -> Optional[nn.Module]:
         return getattr(self.encoder, "layer_norm", None)
