@@ -1905,6 +1905,33 @@ class DatasetExplorerManager:
             self._jsonl_meta_cache[key] = meta
         return meta
 
+    @staticmethod
+    def _sanitize_raw_meta(row: Mapping[str, Any]) -> Dict[str, Any]:
+        """Convert an original row dict into a clean JSON-serializable dict (stripping binary audio)."""
+        def _clean(val: Any) -> Any:
+            if val is None or isinstance(val, (str, int, float, bool)):
+                return val
+            if isinstance(val, (bytes, bytearray, memoryview)):
+                return f"<{len(val)} bytes>"
+            if isinstance(val, Mapping):
+                return {str(k): _clean(v) for k, v in val.items() if str(k) != "array"}
+            if isinstance(val, (list, tuple)):
+                if len(val) > 64:
+                    return f"<list len={len(val)}>"
+                return [_clean(x) for x in val]
+            return str(val)
+
+        out: Dict[str, Any] = {}
+        for k, v in row.items():
+            ks = str(k)
+            if ks == "audio" and isinstance(v, Mapping):
+                cleaned_audio = {ak: _clean(av) for ak, av in v.items() if ak not in {"bytes", "array"}}
+                if cleaned_audio:
+                    out[ks] = cleaned_audio
+                continue
+            out[ks] = _clean(v)
+        return out
+
     def _format_row_item(
         self,
         *,
@@ -1952,6 +1979,7 @@ class DatasetExplorerManager:
             "duration": float(dur) if dur is not None else None,
             "tags": tags,
             "has_segment": seg is not None,
+            "raw_meta": self._sanitize_raw_meta(row),
         }
         if seg is not None:
             out["start"] = seg["start"]
@@ -2404,6 +2432,12 @@ class DatasetExplorerManager:
                 "start": None,
                 "end": None,
                 "channel": None,
+                "raw_meta": {
+                    "id": str(rel).replace("\\", "/"),
+                    "path": str(fp),
+                    "filename": fp.name,
+                    **tags,
+                },
             }
 
         items: List[Dict[str, Any]] = []
@@ -3499,6 +3533,34 @@ HTML_PAGE = r"""<!DOCTYPE html>
       display: flex; justify-content: center; align-items: center; gap: 14px;
       margin-top: 18px; font-size: 13px; color: var(--muted);
     }
+    .raw-json-box {
+      margin-top: 8px; border-top: 1px dashed rgba(148, 163, 184, 0.2); padding-top: 6px;
+    }
+    .raw-json-box summary {
+      cursor: pointer; font-size: 12px; color: var(--muted); user-select: none;
+      list-style: none; display: inline-flex; align-items: center; gap: 5px;
+    }
+    .raw-json-box summary::-webkit-details-marker { display: none; }
+    .raw-json-box summary::before {
+      content: "▸"; display: inline-block; transition: transform 0.15s; font-size: 11px;
+    }
+    .raw-json-box[open] summary::before { transform: rotate(90deg); }
+    .raw-json-box summary:hover { color: var(--accent); }
+    .raw-json-body {
+      margin-top: 6px; background: #070d1a; border: 1px solid #1e293b; border-radius: 6px;
+      padding: 8px 10px; position: relative;
+    }
+    .raw-json-copy {
+      position: absolute; top: 6px; right: 8px; padding: 2px 8px; font-size: 11px;
+      background: #1e293b; color: #cbd5e1; border: 1px solid #334155; border-radius: 4px; cursor: pointer;
+    }
+    .raw-json-copy:hover { border-color: var(--accent); color: var(--accent); }
+    .raw-json-pre {
+      margin: 0; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px; line-height: 1.5; color: #cbd5e1;
+      white-space: pre-wrap; word-break: break-word; max-height: 260px; overflow: auto;
+      padding-right: 60px;
+    }
   </style>
 </head>
 <body>
@@ -3657,6 +3719,43 @@ HTML_PAGE = r"""<!DOCTYPE html>
       return String(str ?? "").replace(/[&<>"']/g, s => ({
         "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
       }[s]));
+    }
+
+    function getRawJsonTarget(sourceKind, idx) {
+      if (sourceKind === "ds") {
+        const it = dsCurrentItems[idx];
+        return it ? (it.raw_meta || it) : null;
+      }
+      return currentEvalItems[idx] || null;
+    }
+
+    function renderRawJsonBox(detailsEl, sourceKind, idx) {
+      if (!detailsEl || !detailsEl.open) return;
+      const pre = detailsEl.querySelector(".raw-json-pre");
+      if (!pre || pre.dataset.rendered === "1") return;
+      const obj = getRawJsonTarget(sourceKind, idx);
+      pre.textContent = obj ? JSON.stringify(obj, null, 2) : "{}";
+      pre.dataset.rendered = "1";
+    }
+
+    function copyRawJson(btn, sourceKind, idx) {
+      const obj = getRawJsonTarget(sourceKind, idx);
+      const txt = obj ? JSON.stringify(obj, null, 2) : "{}";
+      const done = () => {
+        const prev = btn.textContent;
+        btn.textContent = "✓ 已复制";
+        setTimeout(() => { btn.textContent = prev; }, 1200);
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(txt).then(done).catch(() => {});
+      } else {
+        const ta = document.createElement("textarea");
+        ta.value = txt;
+        document.body.appendChild(ta);
+        ta.select();
+        try { document.execCommand("copy"); done(); } catch (_) {}
+        document.body.removeChild(ta);
+      }
     }
 
     // ===================== Shared Audio Waveform Viewer (Web Audio API + Canvas) =====================
@@ -4574,6 +4673,13 @@ HTML_PAGE = r"""<!DOCTYPE html>
               </div>
               <div class="text-row"><span class="tag">REF</span><span class="ref-val">${esc(item.reference)}</span></div>
               <div class="text-row"><span class="tag">PRD</span><span class="pred-val">${esc(item.prediction)}</span></div>
+              <details class="raw-json-box" ontoggle="renderRawJsonBox(this, 'eval', ${idx})">
+                <summary>查看原始 JSON</summary>
+                <div class="raw-json-body">
+                  <button type="button" class="raw-json-copy" onclick="copyRawJson(this, 'eval', ${idx})">复制</button>
+                  <pre class="raw-json-pre"></pre>
+                </div>
+              </details>
             </div>`;
         }).join("");
         syncPlayButtons();
@@ -5183,6 +5289,13 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <div class="text-row"><span class="tag">TXT</span><span class="ref-val">${esc(item.text || "(无文本)")}</span></div>
           ${altHtml}
           ${tagsHtml ? `<div class="ds-tags">${tagsHtml}</div>` : ""}
+          <details class="raw-json-box" ontoggle="renderRawJsonBox(this, 'ds', ${idx})">
+            <summary>查看原始标签 JSON</summary>
+            <div class="raw-json-body">
+              <button type="button" class="raw-json-copy" onclick="copyRawJson(this, 'ds', ${idx})">复制</button>
+              <pre class="raw-json-pre"></pre>
+            </div>
+          </details>
         </div>`;
     }
 
