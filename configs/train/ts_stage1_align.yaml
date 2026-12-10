@@ -12,7 +12,7 @@ train:
   output_dir: "checkpoints/ts_stage1_align"
   max_epochs: 2
   max_steps: -1
-  grad_accum_steps: 2
+  grad_accum_steps: 1
   precision: "bf16"
   max_grad_norm: 1.0
   weight_decay: 0.01
