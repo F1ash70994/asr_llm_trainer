@@ -1,0 +1,41 @@
+# Stage 4a (Controlled-Ratio High-Quality SFT): Balances single / multi / negative ratios before GRPO
+
+freeze:
+  encoder: false
+  encoder_unfreeze_last_n: 0
+  adaptor: false
+  llm: true
+  llm_lora: false
+
+lora:
+  r: 64
+  lora_alpha: 128
+  lora_dropout: 0.05
+  target_modules: ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+  bias: "none"
+
+train:
+  output_dir: "checkpoints/ts_stage4_sft"
+  init_from_checkpoint: "checkpoints/ts_stage3_cot/best"
+  max_epochs: 1
+  max_steps: -1
+  grad_accum_steps: 4
+  precision: "bf16"
+  max_grad_norm: 1.0
+  weight_decay: 0.01
+  lr: 1.0e-5
+  lr_encoder: 5.0e-6
+  lr_adaptor: 2.0e-5
+  lr_llm: 1.0e-5
+  scheduler: "cosine"
+  warmup_ratio: 0.05
+  min_lr_ratio: 0.1
+  gradient_checkpointing: true
+  eval_interval_steps: 300
+  save_interval_steps: 500
+  save_total_limit: 2
+  save_optimizer_state: true
+
+logging:
+  log_interval: 10
+  tensorboard_dir: "runs/ts_stage4_sft"

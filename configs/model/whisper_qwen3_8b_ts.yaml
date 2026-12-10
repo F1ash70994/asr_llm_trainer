@@ -1,0 +1,64 @@
+# Model Architecture: Whisper-Large-v3 (with BERT-style Segment Embedding) + FrameStackMLP (4x) + Qwen3-8B
+# Designed for dual-H200 (282GB VRAM) reproduction of Xiaomi-CocktailASR-1 with Feature-Level Segment Embedding:
+#   - ref_feats get seg_id = 0, mix_feats get seg_id = 1 (zero silence gap, zero STFT bleed).
+#   - segment_embedding is zero-initialized so Stage-1 single-speaker ASR is completely unperturbed.
+
+audio:
+  sample_rate: 16000
+  feature_type: "whisper_mel"
+  n_mels: 128
+  max_duration: 30.0
+  spec_augment:
+    enabled: false                        # Enable in Stage 1/2 train configs if desired
+
+prompt:
+  template_type: "qwen3"
+  system_prompt: "You are a helpful audio assistant."
+  audio_placeholder: "<audio>"
+  enable_thinking: false                  # Set true in Stage 3 (CoT + Standard joint training)
+  default_audio_position: "prefix"
+  default_user_prompt: "Transcribe the audio accurately."
+
+model:
+  encoder:
+    name: "whisper"
+    pretrained_path: "openai/whisper-large-v3"
+    input_feat_dim: 128
+    output_dim: 1280
+    pad_to_30s: true
+    use_segment_embedding: true           # Separate Conv1/Conv2 for ref & mix + BERT seg_id=0/1 before Transformer
+    num_segments: 2
+    drop_ref_output: false                # Step 5 optional switch: keep ref+mix for 8B LLM (set true for ablation)
+    torch_dtype: "bfloat16"
+  adaptor:
+    name: "frame_stack_mlp"
+    in_dim: 1280
+    out_dim: 4096                         # Matches Qwen3-8B hidden_size
+    downsample_rate: 4                    # 50Hz -> 12.5Hz (strictly preserves temporal order)
+    hidden_dim: 4096
+    activation: "swiglu"
+    dropout: 0.05
+  llm:
+    name: "qwen3"
+    pretrained_path: "Qwen/Qwen3-8B"
+    attn_implementation: "flash_attention_2"
+    torch_dtype: "bfloat16"
+    enable_thinking: false
+
+freeze:
+  encoder: true
+  encoder_unfreeze_last_n: 0
+  adaptor: false
+  llm: true
+  llm_lora: true
+
+lora:
+  r: 64
+  lora_alpha: 128
+  lora_dropout: 0.05
+  target_modules: ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+  bias: "none"
+
+logging:
+  log_interval: 10
+  tensorboard_dir: "runs/whisper_qwen3_8b_ts"

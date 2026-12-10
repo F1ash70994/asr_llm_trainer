@@ -42,6 +42,15 @@ class BaseAudioEncoder(nn.Module, ABC):
         """Return final normalization module (unfrozen alongside top blocks when partially unfrozen)."""
         return None
 
+    def get_extra_trainable_modules(self) -> Tuple[nn.Module, ...]:
+        """Return auxiliary trainable modules (e.g., segment embeddings) unfrozen alongside top layers."""
+        return ()
+
+    @property
+    def supports_segment_embedding(self) -> bool:
+        """Whether this encoder accepts frame-level ``audio_segment_ids`` (0=ref, 1=mix)."""
+        return False
+
     @abstractmethod
     def forward(
         self,

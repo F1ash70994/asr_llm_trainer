@@ -1,0 +1,61 @@
+# Stage 4 Data Config (Pilot): Controlled-Ratio High-Quality SFT & GRPO Refinement
+# Raises negative sample ratio (0.10 -> 0.15) and balances single (0.45) / multi (0.40) to sharpen RR vs FRR.
+
+prompt:
+  default_user_prompt: "Based on the reference speech at the start, only transcribe the target speaker's speech into text."
+
+data:
+  train:
+    name: "ts_asr_dynamic"
+    concat_mode: "segment"
+    ref_min_sec: 1.0
+    ref_max_sec: 4.0
+    single_prob: 0.45
+    multi_prob: 0.40
+    neg_prob: 0.15                        # Progressively increased rejection ratio (paper Section 3.1.3 & 3.3)
+    two_spk_ratio: 0.65                   # Slightly higher 3-speaker weight to harden difficult mixtures
+    sir_min_db: -10.0
+    sir_max_db: 10.0
+    max_total_duration: 29.5
+    max_duration: 25.0
+    default_prompt: "Based on the reference speech at the start, only transcribe the target speaker's speech into text."
+    sources:
+      - format: "huggingface"
+        alias: "aishell1_zh"
+        path: "/lizhou/data/AISHELL-1"
+        split: "train"
+        weight: 2.0
+        field_map:
+          id: "WavPath"
+          audio: "audio"
+          target: "text"
+      - format: "huggingface"
+        alias: "librispeech_en"
+        path: "/lizhou/data/librispeech_asr"
+        subset: "clean"
+        split: "train.100+train.360"
+        weight: 1.0
+        field_map:
+          id: "id"
+          audio: "audio"
+          target: "text"
+
+  val:
+    name: "ts_asr"
+    manifest_path: "data/ts_eval_aishell/all_eval.jsonl"
+    concat_mode: "segment"
+    ref_max_sec: 4.0
+    default_prompt: "Based on the reference speech at the start, only transcribe the target speaker's speech into text."
+
+  sampler:
+    max_audio_seconds_per_batch: 160.0
+    max_batch_size: 16
+    min_batch_size: 1
+    mega_batch_mult: 50
+    drop_last: true
+
+dataloader:
+  num_workers: 4
+  pin_memory: true
+  persistent_workers: true
+  prefetch_factor: 2

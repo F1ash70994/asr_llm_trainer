@@ -36,6 +36,34 @@ COCKTAIL_COT_PROMPT = (
 )
 
 
+def crop_reference_waveform(
+    ref_wav: torch.Tensor,
+    *,
+    sample_rate: int = 16000,
+    ref_min_sec: float = 1.0,
+    ref_max_sec: Optional[float] = 4.0,
+    is_training: bool = False,
+    rng: Optional[random.Random] = None,
+) -> Tuple[torch.Tensor, float]:
+    """Crop reference waveform to ``[ref_min_sec, ref_max_sec]`` (random in train, prefix in eval)."""
+    r = rng if rng is not None else random
+    ref_len = int(ref_wav.numel())
+    max_samples = int(round(ref_max_sec * sample_rate)) if (ref_max_sec and ref_max_sec > 0) else ref_len
+    min_samples = int(round(ref_min_sec * sample_rate)) if ref_min_sec > 0 else 1
+
+    if is_training and ref_len > min_samples:
+        target_hi = min(ref_len, max_samples)
+        target_lo = min(min_samples, target_hi)
+        crop_len = r.randint(target_lo, target_hi)
+        start = r.randint(0, ref_len - crop_len) if ref_len > crop_len else 0
+        ref_seg = ref_wav[start : start + crop_len]
+    else:
+        crop_len = min(ref_len, max_samples)
+        ref_seg = ref_wav[:crop_len]
+
+    return ref_seg.contiguous(), float(ref_seg.numel()) / float(sample_rate)
+
+
 def concat_reference_and_mixture(
     ref_wav: Optional[torch.Tensor],
     mix_wav: torch.Tensor,
@@ -55,20 +83,14 @@ def concat_reference_and_mixture(
     if ref_wav is None or ref_wav.numel() == 0:
         return mix_wav, 0.0
 
-    r = rng if rng is not None else random
-    ref_len = int(ref_wav.numel())
-    max_samples = int(round(ref_max_sec * sample_rate)) if (ref_max_sec and ref_max_sec > 0) else ref_len
-    min_samples = int(round(ref_min_sec * sample_rate)) if ref_min_sec > 0 else 1
-
-    if is_training and ref_len > min_samples:
-        target_hi = min(ref_len, max_samples)
-        target_lo = min(min_samples, target_hi)
-        crop_len = r.randint(target_lo, target_hi)
-        start = r.randint(0, ref_len - crop_len) if ref_len > crop_len else 0
-        ref_seg = ref_wav[start : start + crop_len]
-    else:
-        crop_len = min(ref_len, max_samples)
-        ref_seg = ref_wav[:crop_len]
+    ref_seg, ref_used = crop_reference_waveform(
+        ref_wav,
+        sample_rate=sample_rate,
+        ref_min_sec=ref_min_sec,
+        ref_max_sec=ref_max_sec,
+        is_training=is_training,
+        rng=rng,
+    )
 
     sil_samples = max(0, int(round(silence_sec * sample_rate)))
     if sil_samples > 0:
@@ -77,7 +99,45 @@ def concat_reference_and_mixture(
     else:
         combined = torch.cat([ref_seg, mix_wav], dim=0)
 
-    return combined.contiguous(), float(ref_seg.numel()) / float(sample_rate)
+    return combined.contiguous(), ref_used
+
+
+def concat_features_with_segment_ids(
+    ref_feats: Optional[torch.Tensor],
+    mix_feats: torch.Tensor,
+    *,
+    max_total_frames: Optional[int] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Feature-level concatenation of ``ref_feats`` (seg_id=0) and ``mix_feats`` (seg_id=1) without silence.
+
+    Args:
+        ref_feats: ``[T_ref, D]`` (or ``None`` for single-speaker ASR without enrollment).
+        mix_feats: ``[T_mix, D]`` target/mixed audio features.
+        max_total_frames: Optional cap on combined frame length (e.g. 3000 frames = 30s for Whisper).
+
+    Returns:
+        ``(combined_feats [T_total, D], segment_ids [T_total])`` with ``0`` on ref frames and ``1`` on mix frames.
+    """
+    if ref_feats is None or ref_feats.shape[0] == 0:
+        feats = mix_feats[:max_total_frames] if (max_total_frames and mix_feats.shape[0] > max_total_frames) else mix_feats
+        seg_ids = torch.ones((feats.shape[0],), dtype=torch.long)
+        return feats.contiguous(), seg_ids
+
+    t_ref = int(ref_feats.shape[0])
+    if max_total_frames is not None and t_ref + int(mix_feats.shape[0]) > max_total_frames:
+        max_mix = max(1, max_total_frames - t_ref)
+        mix_feats = mix_feats[:max_mix]
+
+    t_mix = int(mix_feats.shape[0])
+    combined = torch.cat([ref_feats, mix_feats], dim=0).contiguous()
+    seg_ids = torch.cat(
+        [
+            torch.zeros((t_ref,), dtype=torch.long),
+            torch.ones((t_mix,), dtype=torch.long),
+        ],
+        dim=0,
+    )
+    return combined, seg_ids
 
 
 @DATASET_REGISTRY.register("ts_asr", aliases=["cocktail_ts_asr", "ts_asr_offline"])
@@ -122,13 +182,16 @@ class CocktailTSASRDataset(RecordAudioDataset):
             is_training=is_training,
         )
         mode = str(concat_mode).lower()
-        if mode not in {"concat", "mix_only"}:
-            raise ValueError(f"Unsupported concat_mode '{concat_mode}'. Use 'concat' or 'mix_only'.")
+        if mode not in {"concat", "segment", "mix_only"}:
+            raise ValueError(
+                f"Unsupported concat_mode '{concat_mode}'. Use 'concat', 'segment', or 'mix_only'."
+            )
         self.concat_mode = mode
         self.silence_sec = float(silence_sec)
         self.ref_min_sec = float(ref_min_sec)
         self.ref_max_sec = float(ref_max_sec) if ref_max_sec is not None else None
         self.skip_feature_extraction = bool(skip_feature_extraction)
+        self.max_total_frames = int(round(max_duration * 100.0)) if max_duration else 3000
         self.audio_root = Path(audio_root) if audio_root else None
         self.field_map = dict(field_map or {})
 
@@ -246,7 +309,34 @@ class CocktailTSASRDataset(RecordAudioDataset):
         )
 
         ref_path = meta.get("ref_audio_path")
-        if self.concat_mode == "concat" and ref_path:
+        audio_segment_ids: Optional[torch.Tensor] = None
+
+        if self.concat_mode == "segment" and ref_path:
+            ref_wav, _ = self.processor.load_audio(ref_path)
+            ref_seg, ref_used_sec = crop_reference_waveform(
+                ref_wav,
+                sample_rate=self.processor.sample_rate,
+                ref_min_sec=self.ref_min_sec,
+                ref_max_sec=self.ref_max_sec,
+                is_training=self.is_training,
+            )
+            # Extract ref and mix features independently (zero silence gap, zero STFT window bleed)
+            ref_feats = self.processor.extract_features(ref_seg, is_training=False)
+            mix_feats = self.processor.extract_features(mix_wav, is_training=self.is_training)
+            feats, audio_segment_ids = concat_features_with_segment_ids(
+                ref_feats,
+                mix_feats,
+                max_total_frames=self.max_total_frames,
+            )
+            meta["ref_used_sec"] = ref_used_sec
+            duration = ref_used_sec + mix_dur
+        elif self.concat_mode == "segment":
+            mix_feats = self.processor.extract_features(mix_wav, is_training=self.is_training)
+            feats, audio_segment_ids = concat_features_with_segment_ids(
+                None, mix_feats, max_total_frames=self.max_total_frames
+            )
+            duration = float(record.duration) if record.duration > 0.0 else mix_dur
+        elif self.concat_mode == "concat" and ref_path:
             ref_wav, _ = self.processor.load_audio(ref_path)
             combined_wav, ref_used_sec = concat_reference_and_mixture(
                 ref_wav,
@@ -273,5 +363,6 @@ class CocktailTSASRDataset(RecordAudioDataset):
             system_prompt=sys_prompt,
             audio_path=record.audio_path,
             include_audio=True,
+            audio_segment_ids=audio_segment_ids,
             metadata=meta,
         )

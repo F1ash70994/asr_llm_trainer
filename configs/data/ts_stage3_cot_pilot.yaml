@@ -1,0 +1,35 @@
+# Stage 3 Data Config (Pilot): 1:1 Joint Training of CoT TS-ASR + Standard TS-ASR
+# Requires running `scripts/generate_cot_data.py` first to create `data/ts_cot_pilot/stage3_cot_train.jsonl`.
+
+prompt:
+  enable_thinking: true                   # Do not force empty <think></think>; let prompt switch Standard vs CoT!
+  default_user_prompt: "Based on the reference speech at the start, only transcribe the target speaker's speech into text."
+
+data:
+  train:
+    name: "ts_asr"
+    manifest_path: "data/ts_cot_pilot/stage3_cot_train.jsonl"
+    concat_mode: "segment"
+    ref_min_sec: 1.0
+    ref_max_sec: 4.0
+    max_duration: 29.5
+
+  val:
+    name: "ts_asr"
+    manifest_path: "data/ts_eval_aishell/all_eval.jsonl"
+    concat_mode: "segment"
+    ref_max_sec: 4.0
+    default_prompt: "Based on the reference speech at the start, only transcribe the target speaker's speech into text."
+
+  sampler:
+    max_audio_seconds_per_batch: 160.0
+    max_batch_size: 16
+    min_batch_size: 1
+    mega_batch_mult: 50
+    drop_last: true
+
+dataloader:
+  num_workers: 4
+  pin_memory: true
+  persistent_workers: true
+  prefetch_factor: 2

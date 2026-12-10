@@ -17,6 +17,7 @@ from src.data.datasets import (
     BaseAudioDataset,
     CocktailTSASRDataset,
     CsvAudioDataset,
+    DynamicCocktailTSASRDataset,
     HuggingFaceAudioDataset,
     JsonlAudioDataset,
     KaldiAudioDataset,

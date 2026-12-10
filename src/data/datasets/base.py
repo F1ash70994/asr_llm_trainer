@@ -39,6 +39,7 @@ class AudioSample:
     system_prompt: Optional[str] = None
     audio_path: Optional[str] = None
     include_audio: bool = True
+    audio_segment_ids: Optional[torch.Tensor] = None
     metadata: Dict[str, Any] = field(default_factory=dict)
 
 

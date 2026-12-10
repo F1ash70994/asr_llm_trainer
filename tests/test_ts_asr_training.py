@@ -1,0 +1,355 @@
+"""Comprehensive unit tests for 4-stage Segment-Embedding TS-ASR training (Stages 1-4 & GRPO)."""
+
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import numpy as np
+import soundfile as sf
+import torch
+import torch.nn as nn
+
+from scripts.generate_cot_data import (
+    SpeakerSimilarityScorer,
+    build_cot_dataset,
+    quantize_similarity_1_to_5,
+)
+from scripts.prepare_ts_eval import UtteranceItem
+from src.data import AudioLLMCollator, AudioProcessor, build_dataset
+from src.data.datasets.base import AudioSample
+from src.data.datasets.ts_asr_dataset import (
+    COCKTAIL_COT_PROMPT,
+    COCKTAIL_STANDARD_PROMPT,
+    concat_features_with_segment_ids,
+)
+from src.inference.prompt_builder import PromptBuilder
+from src.models.adaptors.frame_stack_mlp import FrameStackMLPAdaptor
+from src.models.audio_llm import AudioLLM
+from src.models.encoders.whisper import WhisperAudioEncoder
+from src.trainer.grpo_engine import GRPOTrainerEngine, TSASRRewardFunction
+from tests.conftest import MockQwen3Tokenizer, make_tiny_qwen3_llm
+
+
+def _make_tiny_whisper_encoder(*, use_segment_embedding: bool = True, pad_to_30s: bool = False) -> WhisperAudioEncoder:
+    return WhisperAudioEncoder(
+        pretrained_path=None,
+        model_config={
+            "num_mel_bins": 16,
+            "d_model": 32,
+            "encoder_layers": 2,
+            "encoder_attention_heads": 4,
+            "encoder_ffn_dim": 64,
+            "decoder_layers": 1,
+            "decoder_attention_heads": 4,
+            "decoder_ffn_dim": 64,
+            "max_source_positions": 200,
+        },
+        pad_to_30s=pad_to_30s,
+        use_segment_embedding=use_segment_embedding,
+    )
+
+
+def test_whisper_segment_embedding_zero_init_grad_and_freeze() -> None:
+    enc = _make_tiny_whisper_encoder(use_segment_embedding=True, pad_to_30s=False)
+    assert enc.supports_segment_embedding
+    assert enc.segment_embedding is not None
+    assert torch.all(enc.segment_embedding.weight == 0.0)
+    assert enc.drop_ref_output is False
+
+    # Use ODD ref/mix lengths (31 ref + 49 mix = 80) to verify zero stride-2 boundary misalignment
+    mel = torch.randn(2, 80, 16)
+    lens = torch.tensor([80, 60], dtype=torch.long)
+    seg_ids = torch.ones((2, 80), dtype=torch.long)
+    seg_ids[0, :31] = 0  # Sample 0: 31 ref -> 16 frames, 49 mix -> 25 frames => total 41
+    seg_ids[1, :21] = 0  # Sample 1: 21 ref -> 11 frames, 39 mix -> 20 frames => total 31
+
+    enc.eval()
+    # Stage-1 zero-init parity: pure single-speaker (all seg_id=1) matches no-seg_ids bit-for-bit
+    with torch.no_grad():
+        out_no_seg, fl_no = enc(mel, lens)
+        out_all_one, fl_one = enc(mel, lens, audio_segment_ids=torch.ones_like(seg_ids))
+    assert torch.equal(fl_no, fl_one)
+    assert torch.allclose(out_no_seg, out_all_one, atol=1e-5)
+
+    # Step 1 verification: separate conv frontend produces exact (t_ref + t_mix) lengths with zero bleed
+    with torch.no_grad():
+        out_sep, fl_sep = enc(mel, lens, audio_segment_ids=seg_ids)
+    assert fl_sep.tolist() == [41, 31]
+    assert out_sep.shape == (2, 41, 32)
+
+    # Verify conv frontend isolation directly: modifying ref_mel never alters h_mix at conv output
+    mel_ref_mutated = mel.clone()
+    mel_ref_mutated[0, :31, :] += 50.0
+    with torch.no_grad():
+        h_mix_orig = enc._run_conv_frontend(mel[0:1, 31:80, :].transpose(1, 2))
+        h_mix_after = enc._run_conv_frontend(mel_ref_mutated[0:1, 31:80, :].transpose(1, 2))
+    assert torch.equal(h_mix_orig, h_mix_after)
+
+    # Step 2-4 verification: non-constant segment embeddings change outputs and receive gradients
+    with torch.no_grad():
+        torch.manual_seed(0)
+        enc.segment_embedding.weight.copy_(torch.randn_like(enc.segment_embedding.weight))
+
+    enc.train()
+    out_a, _ = enc(mel, lens, audio_segment_ids=seg_ids)
+    out_b, _ = enc(mel, lens, audio_segment_ids=torch.ones_like(seg_ids))
+    assert out_a.shape[1] == 41 and out_b.shape[1] == 40
+    assert not torch.allclose(out_a[:, :40, :], out_b, atol=1e-4)
+
+    out_a.sum().backward()
+    assert enc.segment_embedding.weight.grad is not None
+    assert float(enc.segment_embedding.weight.grad.abs().sum().item()) > 0.0
+
+    # Step 5 optional switch verification: drop_ref_output=True slices off t_ref cleanly
+    enc.eval()
+    with torch.no_grad():
+        enc.drop_ref_output = False
+        full_out, full_lens = enc(mel, lens, audio_segment_ids=seg_ids)
+        enc.drop_ref_output = True
+        dropped_out, dropped_lens = enc(mel, lens, audio_segment_ids=seg_ids)
+        enc.drop_ref_output = False
+    assert full_lens.tolist() == [41, 31]
+    assert dropped_lens.tolist() == [25, 20]
+    assert torch.allclose(dropped_out[0, :25], full_out[0, 16:41], atol=1e-5)
+    assert torch.allclose(dropped_out[1, :20], full_out[1, 11:31], atol=1e-5)
+
+    # Verify AudioLLM freeze policy: frozen in Stage 1, unfrozen under partial/full unfreeze in Stage 2
+    adaptor = FrameStackMLPAdaptor(in_dim=32, out_dim=64, downsample_rate=2, hidden_dim=64)
+    llm = make_tiny_qwen3_llm(MockQwen3Tokenizer(vocab_size=256), hidden_size=64)
+    model = AudioLLM(
+        enc,
+        adaptor,
+        llm,
+        freeze_cfg={"encoder": True, "encoder_unfreeze_last_n": 0, "adaptor": False, "llm": True, "llm_lora": True},
+    )
+    assert not enc.segment_embedding.weight.requires_grad
+
+    model.apply_freeze_policy(
+        {"encoder": True, "encoder_unfreeze_last_n": 1, "adaptor": False, "llm": True, "llm_lora": True}
+    )
+    assert enc.segment_embedding.weight.requires_grad
+
+
+def test_collator_and_audio_llm_forward_with_segment_ids() -> None:
+    enc = _make_tiny_whisper_encoder(use_segment_embedding=True, pad_to_30s=False)
+    adaptor = FrameStackMLPAdaptor(in_dim=32, out_dim=64, downsample_rate=2, hidden_dim=64)
+    llm = make_tiny_qwen3_llm(MockQwen3Tokenizer(vocab_size=512), hidden_size=64)
+    model = AudioLLM(
+        enc,
+        adaptor,
+        llm,
+        freeze_cfg={"encoder": False, "adaptor": False, "llm": False, "llm_lora": True},
+    )
+
+    pb = PromptBuilder(tokenizer=llm.tokenizer, template_type="qwen3", enable_thinking=False)
+    collator = AudioLLMCollator(prompt_builder=pb, pad_token_id=llm.pad_token_id, mode="train")
+
+    ref_f = torch.randn(20, 16)
+    mix_f = torch.randn(40, 16)
+    comb_f, seg_ids = concat_features_with_segment_ids(ref_f, mix_f)
+    assert comb_f.shape == (60, 16)
+    assert int((seg_ids == 0).sum().item()) == 20
+    assert int((seg_ids == 1).sum().item()) == 40
+
+    s_pos = AudioSample(
+        id="pos",
+        audio_features=comb_f,
+        duration=0.6,
+        prompt=COCKTAIL_STANDARD_PROMPT,
+        target="hello world",
+        audio_segment_ids=seg_ids,
+    )
+    s_neg = AudioSample(
+        id="neg",
+        audio_features=comb_f[:50],
+        duration=0.5,
+        prompt=COCKTAIL_STANDARD_PROMPT,
+        target="",  # Negative sample -> only <|im_end|> supervised
+        audio_segment_ids=seg_ids[:50],
+    )
+    s_single = AudioSample(
+        id="single",
+        audio_features=torch.randn(30, 16),
+        duration=0.3,
+        prompt="Transcribe.",
+        target="hi",
+        audio_segment_ids=None,  # Mixed batch with standard single-speaker sample
+    )
+
+    batch = collator([s_pos, s_neg, s_single])
+    assert "audio_segment_ids" in batch
+    assert batch["audio_segment_ids"].shape == (3, 60)
+    assert torch.all(batch["audio_segment_ids"][2] == 1)  # Single-speaker defaults to seg_id=1
+
+    out = model(
+        audio_inputs=batch["audio_inputs"],
+        audio_lens=batch["audio_lens"],
+        input_ids=batch["input_ids"],
+        attention_mask=batch["attention_mask"],
+        labels=batch["labels"],
+        audio_segment_ids=batch["audio_segment_ids"],
+    )
+    assert out.loss is not None and torch.isfinite(out.loss)
+    out.loss.backward()
+    assert enc.segment_embedding is not None
+    assert enc.segment_embedding.weight.grad is not None
+
+
+def test_dynamic_ts_asr_dataset_and_cot_generation(tmp_path: Path) -> None:
+    sr = 16000
+    t = np.linspace(0, 1.5, int(1.5 * sr), dtype=np.float32)
+    wav_dir = tmp_path / "wavs"
+    wav_dir.mkdir()
+
+    manifest = tmp_path / "train.jsonl"
+    utterances: List[UtteranceItem] = []
+    with manifest.open("w", encoding="utf-8") as f:
+        for spk in range(4):
+            for u in range(3):
+                wp = wav_dir / f"spk{spk}_u{u}.wav"
+                wav = 0.2 * np.sin(2 * np.pi * (250 + 60 * spk + 10 * u) * t)
+                sf.write(str(wp), wav, sr)
+                row = {
+                    "id": f"spk{spk}_u{u}",
+                    "speaker_id": f"spk{spk}",
+                    "audio_path": str(wp),
+                    "text": f"speaker {spk} says {u}",
+                    "duration": 1.5,
+                }
+                f.write(json.dumps(row) + "\n")
+                utterances.append(
+                    UtteranceItem(
+                        id=row["id"],
+                        speaker_id=row["speaker_id"],
+                        audio_path=str(wp),
+                        text=row["text"],
+                        duration=1.5,
+                    )
+                )
+
+    processor = AudioProcessor(sample_rate=sr, feature_type="whisper_mel", n_mels=16)
+    ds = build_dataset(
+        {
+            "name": "ts_asr_dynamic",
+            "concat_mode": "segment",
+            "ref_min_sec": 1.0,
+            "ref_max_sec": 1.5,
+            "single_prob": 0.34,
+            "multi_prob": 0.33,
+            "neg_prob": 0.33,
+            "sir_min_db": -10.0,
+            "sir_max_db": 5.0,
+            "sources": [{"format": "jsonl", "manifest_path": str(manifest), "weight": 2.0}],
+        },
+        processor=processor,
+        is_training=True,
+    )
+    assert len(ds) == 24
+    seen_types = set()
+    for i in range(len(ds)):
+        s = ds[i]
+        assert s.audio_segment_ids is not None
+        assert s.audio_segment_ids.shape[0] == s.audio_features.shape[0]
+        assert int((s.audio_segment_ids == 0).sum().item()) > 0
+        assert int((s.audio_segment_ids == 1).sum().item()) > 0
+        seen_types.add(s.metadata["sample_type"])
+        if s.metadata["is_negative"]:
+            assert s.target == ""
+    assert seen_types == {"single", "multi", "negative"}
+
+    # Verify epoch change regenerates mixtures
+    s_ep0 = ds[0]
+    ds.set_epoch(1)
+    s_ep1 = ds[0]
+    assert s_ep0.id != s_ep1.id
+
+    # Verify Stage-3 CoT data generator & segment-mode loading
+    assert quantize_similarity_1_to_5(0.0) == 1
+    assert quantize_similarity_1_to_5(0.99) == 5
+    scorer = SpeakerSimilarityScorer(backend="fbank_fallback")
+    cot_manifest = build_cot_dataset(
+        utterances,
+        tmp_path / "cot_out",
+        processor=AudioProcessor(sample_rate=sr, feature_type="waveform"),
+        scorer=scorer,
+        num_samples=12,
+        mix_standard_ratio=0.5,
+        seed=99,
+    )
+    cot_ds = build_dataset(
+        {"name": "ts_asr", "manifest_path": str(cot_manifest), "concat_mode": "segment"},
+        processor=processor,
+        is_training=False,
+    )
+    assert len(cot_ds) == 12
+    assert any("<think>" in cot_ds[i].target and "<answer>" in cot_ds[i].target for i in range(len(cot_ds)))
+    assert cot_ds[0].audio_segment_ids is not None
+
+
+def test_grpo_reward_and_single_step(tmp_path: Path) -> None:
+    reward_fn = TSASRRewardFunction(language="auto")
+    assert math.isclose(reward_fn.score("hello world", "hello world"), 1.0, rel_tol=1e-5)
+    assert math.isclose(reward_fn.score("", "hello world"), -0.5, rel_tol=1e-5)  # false rejection
+    assert math.isclose(reward_fn.score("", ""), 1.0, rel_tol=1e-5)  # correct rejection
+    assert reward_fn.score("random words", "") < -0.8  # false alarm
+    assert math.isclose(
+        reward_fn.score("<think>ok</think> <answer>你好世界</answer>", "你好世界", expect_cot=True),
+        1.2,
+        rel_tol=1e-5,
+    )
+    assert reward_fn.score("你好世界", "你好世界", expect_cot=True) < 0.6  # missing CoT tags penalized
+
+    # End-to-end 1-step GRPO smoke test on tiny AudioLLM
+    enc = _make_tiny_whisper_encoder(use_segment_embedding=True, pad_to_30s=False)
+    adaptor = FrameStackMLPAdaptor(in_dim=32, out_dim=64, downsample_rate=2, hidden_dim=64)
+    llm = make_tiny_qwen3_llm(MockQwen3Tokenizer(vocab_size=256), hidden_size=64)
+    model = AudioLLM(
+        enc,
+        adaptor,
+        llm,
+        freeze_cfg={"encoder": True, "adaptor": True, "llm": False, "llm_lora": True},
+    )
+    pb = PromptBuilder(tokenizer=llm.tokenizer, template_type="qwen3", enable_thinking=False)
+
+    ref_f, mix_f = torch.randn(20, 16), torch.randn(24, 16)
+    comb_f, seg_ids = concat_features_with_segment_ids(ref_f, mix_f)
+    sample = AudioSample(
+        id="grpo_0",
+        audio_features=comb_f,
+        duration=0.44,
+        prompt=COCKTAIL_STANDARD_PROMPT,
+        target="hello",
+        audio_segment_ids=seg_ids,
+    )
+    loader = [[sample], [sample]]  # simple iterable of 1-sample batches
+    cfg = {
+        "train": {
+            "output_dir": str(tmp_path / "grpo_ckpt"),
+            "max_steps": 1,
+            "grad_accum_steps": 1,
+            "lr": 1e-4,
+            "precision": "fp32",
+            "save_interval_steps": 0,
+        },
+        "grpo": {
+            "num_generations": 2,
+            "max_new_tokens": 6,
+            "temperature": 1.0,
+            "kl_beta": 0.04,
+            "error_only_skip": False,
+        },
+        "logging": {"log_interval": 1},
+    }
+    engine = GRPOTrainerEngine(
+        model=model,
+        prompt_builder=pb,
+        train_loader=loader,  # type: ignore[arg-type]
+        cfg=cfg,
+        device=torch.device("cpu"),
+    )
+    stats = engine.train()
+    assert stats["global_step"] == 1
+    assert (tmp_path / "grpo_ckpt" / "final" / "metadata.json").is_file()

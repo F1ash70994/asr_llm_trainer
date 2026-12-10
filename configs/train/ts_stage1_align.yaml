@@ -1,0 +1,32 @@
+# Stage 1 (ASR Base Model Training): Cross-modal Adaptor Alignment on single-speaker ASR
+# Keeps Whisper Encoder (and zero-initialized segment_embedding) + Qwen3-8B frozen.
+
+freeze:
+  encoder: true
+  encoder_unfreeze_last_n: 0
+  adaptor: false
+  llm: true
+  llm_lora: true
+
+train:
+  output_dir: "checkpoints/ts_stage1_align"
+  max_epochs: 2
+  max_steps: -1
+  grad_accum_steps: 2
+  precision: "bf16"
+  max_grad_norm: 1.0
+  weight_decay: 0.01
+  lr: 2.0e-4
+  lr_adaptor: 2.0e-4
+  scheduler: "cosine"
+  warmup_ratio: 0.05
+  min_lr_ratio: 0.05
+  gradient_checkpointing: false
+  eval_interval_steps: 500
+  save_interval_steps: 1000
+  save_total_limit: 3
+  save_optimizer_state: true
+
+logging:
+  log_interval: 10
+  tensorboard_dir: "runs/ts_stage1_align"

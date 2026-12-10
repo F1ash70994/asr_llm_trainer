@@ -150,6 +150,8 @@ class AudioLLM(nn.Module):
                 final_norm = self.encoder.get_final_norm()
                 if final_norm is not None:
                     self._set_requires_grad(final_norm, True)
+                for extra_mod in self.encoder.get_extra_trainable_modules():
+                    self._set_requires_grad(extra_mod, True)
                 self._encoder_fully_frozen = False
                 self._encoder_unfreeze_last_n = n_unfreeze
             else:
@@ -202,6 +204,8 @@ class AudioLLM(nn.Module):
             final_norm = self.encoder.get_final_norm()
             if final_norm is not None:
                 final_norm.train(True)
+            for extra_mod in self.encoder.get_extra_trainable_modules():
+                extra_mod.train(True)
 
         if self._adaptor_fully_frozen:
             self.adaptor.eval()
@@ -251,13 +255,18 @@ class AudioLLM(nn.Module):
         self,
         audio_inputs: torch.Tensor,
         audio_lens: torch.Tensor,
+        audio_segment_ids: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Extract acoustic embeddings with ``no_grad()`` graph isolation when encoder is fully frozen."""
+        enc_kwargs: Dict[str, Any] = {}
+        if audio_segment_ids is not None and getattr(self.encoder, "supports_segment_embedding", False):
+            enc_kwargs["audio_segment_ids"] = audio_segment_ids
+
         if self._encoder_fully_frozen:
             with torch.no_grad():
-                enc_feats, feat_lens = self.encoder(audio_inputs, audio_lens)
+                enc_feats, feat_lens = self.encoder(audio_inputs, audio_lens, **enc_kwargs)
         else:
-            enc_feats, feat_lens = self.encoder(audio_inputs, audio_lens)
+            enc_feats, feat_lens = self.encoder(audio_inputs, audio_lens, **enc_kwargs)
 
         # Match adaptor weight dtype cleanly under mixed precision / bf16
         adaptor_param = next(self.adaptor.parameters(), None)
@@ -383,9 +392,12 @@ class AudioLLM(nn.Module):
         input_ids: torch.Tensor,
         attention_mask: torch.Tensor,
         labels: Optional[torch.Tensor] = None,
+        audio_segment_ids: Optional[torch.Tensor] = None,
         **kwargs: Any,
     ) -> AudioLLMOutput:
-        audio_embeds, embed_lens = self.encode_audio(audio_inputs, audio_lens)
+        audio_embeds, embed_lens = self.encode_audio(
+            audio_inputs, audio_lens, audio_segment_ids=audio_segment_ids
+        )
 
         # Preserve zero audio lengths for text-only samples inside mixed batches
         effective_embed_lens = torch.where(
@@ -426,10 +438,13 @@ class AudioLLM(nn.Module):
         audio_lens: torch.Tensor,
         input_ids: torch.Tensor,
         attention_mask: torch.Tensor,
+        audio_segment_ids: Optional[torch.Tensor] = None,
         **generation_kwargs: Any,
     ) -> torch.Tensor:
         """Left-padded multimodal generation with KV-Cache enabled."""
-        audio_embeds, embed_lens = self.encode_audio(audio_inputs, audio_lens)
+        audio_embeds, embed_lens = self.encode_audio(
+            audio_inputs, audio_lens, audio_segment_ids=audio_segment_ids
+        )
         effective_embed_lens = torch.where(
             audio_lens > 0, embed_lens, torch.zeros_like(embed_lens)
         )

@@ -158,6 +158,11 @@ class AudioLLMPredictor:
         audio_lens = batch["audio_lens"].to(self.device)
         input_ids = batch["input_ids"].to(self.device)
         attention_mask = batch["attention_mask"].to(self.device)
+        audio_segment_ids = (
+            batch["audio_segment_ids"].to(self.device)
+            if "audio_segment_ids" in batch and batch["audio_segment_ids"] is not None
+            else None
+        )
 
         gen_kwargs: Dict[str, Any] = {
             "max_new_tokens": int(max_new_tokens),
@@ -180,6 +185,7 @@ class AudioLLMPredictor:
             audio_lens=audio_lens,
             input_ids=input_ids,
             attention_mask=attention_mask,
+            audio_segment_ids=audio_segment_ids,
             **gen_kwargs,
         )
 

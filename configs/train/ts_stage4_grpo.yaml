@@ -1,0 +1,46 @@
+# Stage 4b (GRPO Reinforcement Learning): Group Relative Policy Optimization on TS-ASR rewards
+# Optimizes LLM LoRA policy while keeping Encoder + Adaptor frozen for rollout stability & zero extra ref-model VRAM.
+
+freeze:
+  encoder: true
+  encoder_unfreeze_last_n: 0
+  adaptor: true
+  llm: true
+  llm_lora: false
+
+lora:
+  r: 64
+  lora_alpha: 128
+  lora_dropout: 0.0
+  target_modules: ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+  bias: "none"
+
+train:
+  output_dir: "checkpoints/ts_stage4_grpo"
+  init_from_checkpoint: "checkpoints/ts_stage4_sft/best"
+  max_steps: 1000
+  grad_accum_steps: 4
+  precision: "bf16"
+  max_grad_norm: 1.0
+  weight_decay: 0.01
+  lr: 5.0e-6
+  lr_llm: 5.0e-6
+  scheduler: "cosine"
+  warmup_ratio: 0.05
+  min_lr_ratio: 0.1
+  save_interval_steps: 200
+  save_total_limit: 3
+
+grpo:
+  num_generations: 4                      # G rollouts per audio prompt
+  max_new_tokens: 256
+  temperature: 0.8
+  top_p: 0.95
+  clip_eps: 0.2                           # PPO/GRPO clipping range
+  kl_beta: 0.04                           # Schulman unbiased KL weight against reference policy
+  error_only_skip: true                   # Skip groups where all rollouts have identical reward (std < 1e-6)
+  reward_language: "auto"                 # "auto" (CJK -> CER, Latin -> WER) | "cer" | "wer"
+
+logging:
+  log_interval: 10
+  tensorboard_dir: "runs/ts_stage4_grpo"

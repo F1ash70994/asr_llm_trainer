@@ -64,10 +64,10 @@ def test_all_shipped_yaml_configs_merge_and_validate() -> None:
     trains = sorted((root / "train").glob("*.yaml"))
     parallels = sorted((root / "parallel").glob("*.yaml"))
 
-    assert len(models) == 4
-    assert len(datas) == 3
-    assert len(trains) == 4
-    assert len(parallels) == 3
+    assert len(models) >= 4
+    assert len(datas) >= 3
+    assert len(trains) >= 4
+    assert len(parallels) >= 3
 
     for m in models:
         for d in datas:

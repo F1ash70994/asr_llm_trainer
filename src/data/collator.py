@@ -38,7 +38,9 @@ class AudioLLMCollator:
         self.max_text_length = int(max_text_length) if max_text_length is not None else None
 
     @staticmethod
-    def _collate_audio(samples: Sequence[AudioSample]) -> tuple[torch.Tensor, torch.Tensor]:
+    def _collate_audio(
+        samples: Sequence[AudioSample],
+    ) -> tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
         first_feat = samples[0].audio_features
         audio_lens = torch.tensor(
             [int(s.audio_features.shape[0]) if s.include_audio else 0 for s in samples],
@@ -65,13 +67,25 @@ class AudioLLMCollator:
             raise ValueError(
                 f"Expected 1D waveform or 2D spectrogram audio features, got shape {first_feat.shape}"
             )
-        return padded, audio_lens
+
+        has_seg_ids = any(s.audio_segment_ids is not None for s in samples)
+        padded_seg_ids: Optional[torch.Tensor] = None
+        if has_seg_ids:
+            # Default fill = 1 (target/mix frames); ref frames carry 0.
+            padded_seg_ids = torch.ones((len(samples), max_len), dtype=torch.long)
+            for i, s in enumerate(samples):
+                if s.audio_segment_ids is not None:
+                    seg_t = min(int(s.audio_segment_ids.shape[0]), max_len)
+                    if seg_t > 0:
+                        padded_seg_ids[i, :seg_t] = s.audio_segment_ids[:seg_t].long()
+
+        return padded, audio_lens, padded_seg_ids
 
     def __call__(self, samples: Sequence[AudioSample]) -> Dict[str, Any]:
         if not samples:
             raise ValueError("Cannot collate an empty batch.")
 
-        audio_inputs, audio_lens = self._collate_audio(samples)
+        audio_inputs, audio_lens, audio_segment_ids = self._collate_audio(samples)
         durations = torch.tensor([float(s.duration) for s in samples], dtype=torch.float32)
 
         input_id_seqs: List[List[int]] = []
@@ -124,6 +138,8 @@ class AudioLLMCollator:
             "targets": [s.target for s in samples],
             "audio_paths": [s.audio_path for s in samples],
         }
+        if audio_segment_ids is not None:
+            batch["audio_segment_ids"] = audio_segment_ids
 
         if self.mode == "train":
             labels = torch.full((batch_size, max_text_len), IGNORE_INDEX, dtype=torch.long)

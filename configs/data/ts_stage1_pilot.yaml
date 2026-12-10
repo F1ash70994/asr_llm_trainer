@@ -1,0 +1,54 @@
+# Stage 1 Data Config (Pilot): Standard Single-Speaker Bilingual ASR (no reference audio)
+# Scales seamlessly to 10k-100k+ hours by adding more corpora (WenetSpeech, GigaSpeech, LibriHeavy, AISHELL-2)
+# into `datasets:` below.
+
+data:
+  train:
+    name: "mixture"
+    sampling_strategy: "concat"
+    datasets:
+      - name: "huggingface"
+        alias: "aishell1_zh"
+        path: "/lizhou/data/AISHELL-1"
+        split: "train"
+        weight: 2.0                       # Upweight AISHELL-1 (~150h) to balance against LibriSpeech
+        default_prompt: "Transcribe the audio accurately."
+        field_map:
+          id: "WavPath"
+          audio: "audio"
+          target: "text"
+      - name: "huggingface"
+        alias: "librispeech_en"
+        path: "/lizhou/data/librispeech_asr"
+        subset: "clean"
+        split: "train.100+train.360"
+        weight: 1.0
+        default_prompt: "Transcribe the audio accurately."
+        field_map:
+          id: "id"
+          audio: "audio"
+          target: "text"
+
+  val:
+    name: "huggingface"
+    path: "/lizhou/data/AISHELL-1"
+    split: "validation"
+    max_samples: 500
+    default_prompt: "Transcribe the audio accurately."
+    field_map:
+      id: "WavPath"
+      audio: "audio"
+      target: "text"
+
+  sampler:
+    max_audio_seconds_per_batch: 240.0    # H200 141GB handles large batches comfortably
+    max_batch_size: 32
+    min_batch_size: 1
+    mega_batch_mult: 50
+    drop_last: true
+
+dataloader:
+  num_workers: 4
+  pin_memory: true
+  persistent_workers: true
+  prefetch_factor: 2

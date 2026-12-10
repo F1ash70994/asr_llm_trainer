@@ -121,6 +121,7 @@ class TrainerEngine:
                     input_ids=batch["input_ids"],
                     attention_mask=batch["attention_mask"],
                     labels=batch["labels"],
+                    audio_segment_ids=batch.get("audio_segment_ids"),
                 )
             if outputs.loss is not None and torch.isfinite(outputs.loss):
                 n_tok = max(outputs.num_loss_tokens, 1)
@@ -184,6 +185,7 @@ class TrainerEngine:
                                 input_ids=batch["input_ids"],
                                 attention_mask=batch["attention_mask"],
                                 labels=batch["labels"],
+                                audio_segment_ids=batch.get("audio_segment_ids"),
                             )
                             loss = outputs.loss
 

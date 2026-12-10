@@ -1,0 +1,43 @@
+# Stage 2 (TS-ASR Base Model Training): Unfreeze Whisper Encoder + Segment Embedding + Adaptor + Qwen3-8B LoRA
+# On large-scale (>10k hours) runs on dual-H200, you may switch to full LLM FT:
+#   freeze.llm: false, freeze.llm_lora: true (with DeepSpeed ZeRO-2)
+
+freeze:
+  encoder: false                          # Unfreeze full Whisper Encoder + BERT segment_embedding (seg=0/1)
+  encoder_unfreeze_last_n: 0
+  adaptor: false
+  llm: true
+  llm_lora: false                         # Train Qwen3-8B LoRA (r=64) in pilot scale to prevent overfitting
+
+lora:
+  r: 64
+  lora_alpha: 128
+  lora_dropout: 0.05
+  target_modules: ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+  bias: "none"
+
+train:
+  output_dir: "checkpoints/ts_stage2_ts_asr"
+  init_from_checkpoint: "checkpoints/ts_stage1_align/best"
+  max_epochs: 3
+  max_steps: -1
+  grad_accum_steps: 4
+  precision: "bf16"
+  max_grad_norm: 1.0
+  weight_decay: 0.01
+  lr: 5.0e-5
+  lr_encoder: 2.0e-5                      # Conservative LR for pretrained Whisper + Segment Embedding
+  lr_adaptor: 1.0e-4
+  lr_llm: 5.0e-5
+  scheduler: "cosine"
+  warmup_ratio: 0.05
+  min_lr_ratio: 0.1
+  gradient_checkpointing: true
+  eval_interval_steps: 500
+  save_interval_steps: 1000
+  save_total_limit: 3
+  save_optimizer_state: true
+
+logging:
+  log_interval: 10
+  tensorboard_dir: "runs/ts_stage2_ts_asr"
