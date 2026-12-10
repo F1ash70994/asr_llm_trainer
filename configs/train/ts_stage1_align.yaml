@@ -12,7 +12,7 @@ train:
   output_dir: "checkpoints/ts_stage1_align"
   max_epochs: 2
   max_steps: -1
-  grad_accum_steps: 4
+  grad_accum_steps: 2
   precision: "bf16"
   max_grad_norm: 1.0
   weight_decay: 0.01
@@ -21,7 +21,7 @@ train:
   scheduler: "cosine"
   warmup_ratio: 0.05
   min_lr_ratio: 0.05
-  gradient_checkpointing: true            # Cuts frozen Qwen3-8B 36-layer activation memory by ~70GB
+  gradient_checkpointing: false           # Label-Only CE + real durations keep 141GB GPU at ~75-95GB without recomputation overhead
   eval_interval_steps: 2000
   save_interval_steps: 1000
   save_total_limit: 3

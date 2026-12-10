@@ -73,14 +73,14 @@ data:
       duration: "duration"
 
   sampler:
-    max_audio_seconds_per_batch: 160.0    # Keeps Qwen3 151k-vocab FP32 CrossEntropy logits well within VRAM
-    max_batch_size: 24
+    max_audio_seconds_per_batch: 384.0    # Tuned for 141GB GPUs with Label-Only CE + gc=false (~75-95GB peak)
+    max_batch_size: 56
     min_batch_size: 1
     mega_batch_mult: 50
     drop_last: true
 
 dataloader:
-  num_workers: 4
+  num_workers: 8
   pin_memory: true
   persistent_workers: false               # Avoids NCCL/NFS shutdown hangs at training exit
-  prefetch_factor: 2
+  prefetch_factor: 4
