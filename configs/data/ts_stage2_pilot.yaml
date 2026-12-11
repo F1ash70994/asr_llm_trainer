@@ -145,8 +145,8 @@ data:
     default_prompt: "Based on the reference speech at the start, only transcribe the target speaker's speech into text."
 
   sampler:
-    max_audio_seconds_per_batch: 180.0    # Tuned for 141GB GPUs (encoder_gc=true + llm_gc=false -> ~100GB peak, ~40GB headroom)
-    max_batch_size: 18
+    max_audio_seconds_per_batch: 160.0    # Keeps both 141GB GPUs safely below 0.90 memory_fraction (~95-108GB peak)
+    max_batch_size: 16
     min_batch_size: 1
     mega_batch_mult: 50
     drop_last: true

@@ -87,10 +87,17 @@ def init_distributed(
         local_rank = get_local_rank()
         torch.cuda.set_device(local_rank)
 
-    dist.init_process_group(
-        backend=resolved_backend,
-        timeout=datetime.timedelta(minutes=timeout_minutes),
-    )
+    pg_kwargs: dict[str, Any] = {
+        "backend": resolved_backend,
+        "timeout": datetime.timedelta(minutes=timeout_minutes),
+    }
+    if torch.cuda.is_available() and resolved_backend == "nccl":
+        pg_kwargs["device_id"] = torch.device(f"cuda:{get_local_rank()}")
+    try:
+        dist.init_process_group(**pg_kwargs)
+    except TypeError:
+        pg_kwargs.pop("device_id", None)
+        dist.init_process_group(**pg_kwargs)
     return True
 
 

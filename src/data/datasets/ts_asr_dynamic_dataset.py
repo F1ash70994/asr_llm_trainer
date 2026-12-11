@@ -546,6 +546,11 @@ class DynamicCocktailTSASRDataset(BaseAudioDataset):
             )
             interf_wavs = [self._load_entry_wav(rng.choice(self.spk_to_entries[s]))[0].numpy() for s in interf_spks]
             sir_db = rng.uniform(self.sir_min_db, self.sir_max_db)
+            # Allow longer interferers (leading/trailing bystander speech) while bounding expansion
+            # relative to target_wav so short-bucket batches cannot explode past GPU VRAM limits.
+            target_dur_sec = float(target_wav.numel()) / float(sr)
+            sample_max_mix_sec = min(max_mix_sec, max(target_dur_sec * 2.5, target_dur_sec + 6.0))
+            sample_max_mix_samples = max(int(target_wav.numel()), int(round(sample_max_mix_sec * sr)))
             mixed_np = mix_waveforms_at_sir(
                 target_wav.numpy(),
                 interf_wavs,
@@ -553,7 +558,7 @@ class DynamicCocktailTSASRDataset(BaseAudioDataset):
                 rng=rng,
                 noise_wav=noise_wav_np,
                 noise_snr_db=noise_snr,
-                max_length=max_mix_samples,
+                max_length=sample_max_mix_samples,
             )
             mix_wav = torch.from_numpy(mixed_np)
             meta_sir = round(sir_db, 2)
