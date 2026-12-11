@@ -193,7 +193,7 @@ def configure_cuda_backend(
     tf32: bool = True,
     cudnn_benchmark: bool = False,
     *,
-    disable_cudnn_sdp: bool = True,
+    disable_cudnn_sdp: bool = False,
     memory_fraction: Optional[float] = None,
 ) -> None:
     """Configure CUDA matmul/cuDNN settings optimized for Hopper (H200) variable-length audio.
@@ -201,11 +201,9 @@ def configure_cuda_backend(
     Notes:
         - ``cudnn_benchmark`` defaults to False because variable-length audio batches change
           input shapes frequently, which would trigger expensive cuDNN re-benchmarking.
-        - ``disable_cudnn_sdp`` defaults to True so PyTorch SDPA dispatches to FlashAttention-2
-          instead of cuDNN SDPA, preventing cuDNN shape-specialized JIT kernel allocations from
-          exhausting raw CUDA driver memory outside PyTorch's caching allocator.
-        - ``memory_fraction`` (e.g. ``0.92``) reserves headroom outside PyTorch's allocator for
-          CUDA driver / NCCL / cuBLAS / cuDNN workspaces on long dynamic-shape runs.
+        - ``disable_cudnn_sdp`` defaults to False to retain Hopper cuDNN SDPA throughput while
+          relying on ``memory_fraction`` (e.g. ``0.90``) to reserve headroom outside PyTorch's
+          caching allocator for CUDA driver / cuDNN / NCCL / cuBLAS workspaces.
     """
     if torch.cuda.is_available():
         torch.backends.cuda.matmul.allow_tf32 = tf32
