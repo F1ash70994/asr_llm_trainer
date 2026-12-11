@@ -127,6 +127,7 @@ def main() -> None:
         configure_cuda_backend(
             tf32=bool(cfg.get("system", {}).get("tf32", True)),
             cudnn_benchmark=bool(cfg.get("system", {}).get("cudnn_benchmark", False)),
+            memory_fraction=float(cfg.get("system", {}).get("cuda_memory_fraction", 0.92)),
         )
 
         if is_main_process():

@@ -192,15 +192,33 @@ def set_seed(seed: int, rank_offset: bool = True) -> None:
 def configure_cuda_backend(
     tf32: bool = True,
     cudnn_benchmark: bool = False,
+    *,
+    disable_cudnn_sdp: bool = True,
+    memory_fraction: Optional[float] = None,
 ) -> None:
     """Configure CUDA matmul/cuDNN settings optimized for Hopper (H200) variable-length audio.
 
-    Note: ``cudnn_benchmark`` defaults to False because variable-length audio batches change
-    input shapes frequently, which would trigger expensive cuDNN re-benchmarking.
+    Notes:
+        - ``cudnn_benchmark`` defaults to False because variable-length audio batches change
+          input shapes frequently, which would trigger expensive cuDNN re-benchmarking.
+        - ``disable_cudnn_sdp`` defaults to True so PyTorch SDPA dispatches to FlashAttention-2
+          instead of cuDNN SDPA, preventing cuDNN shape-specialized JIT kernel allocations from
+          exhausting raw CUDA driver memory outside PyTorch's caching allocator.
+        - ``memory_fraction`` (e.g. ``0.92``) reserves headroom outside PyTorch's allocator for
+          CUDA driver / NCCL / cuBLAS / cuDNN workspaces on long dynamic-shape runs.
     """
     if torch.cuda.is_available():
         torch.backends.cuda.matmul.allow_tf32 = tf32
         torch.backends.cudnn.allow_tf32 = tf32
         torch.backends.cudnn.benchmark = cudnn_benchmark
+        if disable_cudnn_sdp and hasattr(torch.backends.cuda, "enable_cudnn_sdp"):
+            torch.backends.cuda.enable_cudnn_sdp(False)
+        if memory_fraction is not None and 0.0 < float(memory_fraction) < 1.0:
+            try:
+                torch.cuda.set_per_process_memory_fraction(
+                    float(memory_fraction), device=torch.cuda.current_device()
+                )
+            except Exception:
+                pass
         if hasattr(torch, "set_float32_matmul_precision"):
             torch.set_float32_matmul_precision("high" if tf32 else "highest")
