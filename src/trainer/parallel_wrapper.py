@@ -16,6 +16,7 @@ from torch.optim.lr_scheduler import LRScheduler
 from src.core.dist_utils import get_device, get_local_rank, get_world_size, is_dist_initialized
 from src.core.utils import resolve_torch_dtype
 from src.models.audio_llm import AudioLLM
+from src.trainer.memory_guard import patch_peft_lora_amp_forward
 from src.trainer.optimizer import build_optimizer, build_scheduler, get_module_learning_rates
 
 logger = logging.getLogger(__name__)
@@ -122,6 +123,13 @@ class ParallelEngine:
                 logger.info(
                     "Upcast %d trainable parameter tensors to float32 master weights for %s AMP training.",
                     n_upcast,
+                    self.precision,
+                )
+            n_lora_patched = patch_peft_lora_amp_forward(self._raw_model)
+            if n_lora_patched > 0:
+                logger.info(
+                    "Patched %d PEFT LoRA layers for AMP-native forward (eliminates redundant FP32 activation copies under %s).",
+                    n_lora_patched,
                     self.precision,
                 )
         self.optimizer = build_optimizer(self._raw_model, self.train_cfg)

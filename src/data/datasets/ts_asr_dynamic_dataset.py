@@ -424,6 +424,17 @@ class DynamicCocktailTSASRDataset(BaseAudioDataset):
     def _load_entry_wav(self, entry: _SourceEntry) -> Tuple[torch.Tensor, float]:
         return self.backends[entry.source_idx].load_waveform(entry.row_idx, self.processor)
 
+    @staticmethod
+    def _compute_sample_max_mix_samples(
+        base_wav: torch.Tensor,
+        sr: int,
+        max_mix_sec: float,
+    ) -> int:
+        """Bound interferer canvas expansion relative to base speech so short-bucket batches cannot spike VRAM."""
+        base_dur_sec = float(base_wav.numel()) / float(sr)
+        sample_max_mix_sec = min(max_mix_sec, max(base_dur_sec * 1.5, base_dur_sec + 4.0))
+        return max(int(base_wav.numel()), int(round(sample_max_mix_sec * sr)))
+
     def _load_target_with_optional_concat(
         self,
         target_entry: _SourceEntry,
@@ -514,6 +525,7 @@ class DynamicCocktailTSASRDataset(BaseAudioDataset):
                 interf_entry = rng.choice(self.spk_to_entries[other_spks[1]])
                 interf_wav, _ = self._load_entry_wav(interf_entry)
                 sir_db = rng.uniform(self.sir_min_db, self.sir_max_db)
+                neg_max_mix_samples = self._compute_sample_max_mix_samples(mix_wav, sr, max_mix_sec)
                 mixed_np = mix_waveforms_at_sir(
                     mix_wav.numpy(),
                     [interf_wav.numpy()],
@@ -521,7 +533,7 @@ class DynamicCocktailTSASRDataset(BaseAudioDataset):
                     rng=rng,
                     noise_wav=noise_wav_np,
                     noise_snr_db=noise_snr,
-                    max_length=max_mix_samples,
+                    max_length=neg_max_mix_samples,
                 )
                 mix_wav = torch.from_numpy(mixed_np)
             elif noise_wav_np is not None:
@@ -548,9 +560,7 @@ class DynamicCocktailTSASRDataset(BaseAudioDataset):
             sir_db = rng.uniform(self.sir_min_db, self.sir_max_db)
             # Allow longer interferers (leading/trailing bystander speech) while bounding expansion
             # relative to target_wav so short-bucket batches cannot explode past GPU VRAM limits.
-            target_dur_sec = float(target_wav.numel()) / float(sr)
-            sample_max_mix_sec = min(max_mix_sec, max(target_dur_sec * 2.5, target_dur_sec + 6.0))
-            sample_max_mix_samples = max(int(target_wav.numel()), int(round(sample_max_mix_sec * sr)))
+            sample_max_mix_samples = self._compute_sample_max_mix_samples(target_wav, sr, max_mix_sec)
             mixed_np = mix_waveforms_at_sir(
                 target_wav.numpy(),
                 interf_wavs,

@@ -13,6 +13,7 @@ from torch.utils.data import DataLoader
 from src.core.dist_utils import all_reduce_tensor, get_world_size, is_main_process
 from src.core.logger import MetricTracker, TensorBoardLogger
 from src.trainer.checkpoint import CheckpointManager, load_incremental_weights
+from src.trainer.memory_guard import maybe_empty_cuda_cache, split_batch_by_token_budget
 from src.trainer.parallel_wrapper import ParallelEngine
 
 logger = logging.getLogger(__name__)
@@ -55,6 +56,12 @@ class TrainerEngine:
         self.log_interval = max(1, int(self.log_cfg.get("log_interval", 10)))
         self.eval_interval_steps = int(self.train_cfg.get("eval_interval_steps", 500))
         self.save_interval_steps = int(self.train_cfg.get("save_interval_steps", 1000))
+        raw_max_tok = self.train_cfg.get("max_tokens_per_micro_batch")
+        self.max_tokens_per_micro_batch: Optional[int] = (
+            int(raw_max_tok) if raw_max_tok is not None and int(raw_max_tok) > 0 else None
+        )
+        self._audio_downsample_factor = self._infer_audio_downsample_factor()
+        self._split_log_count: int = 0
 
         self.tb_logger = tb_logger or TensorBoardLogger(
             log_dir=self.log_cfg.get("tensorboard_dir"),
@@ -73,13 +80,9 @@ class TrainerEngine:
         self.best_val_loss: Optional[float] = None
         self._resume_skip_batches: int = 0
 
-        # Optional Stage-N -> Stage-(N+1) weight transfer
-        init_ckpt = self.train_cfg.get("init_from_checkpoint")
-        if init_ckpt:
-            load_incremental_weights(self.parallel.raw_model, init_ckpt)
-
-        # Optional full crash resume
+        # Optional full crash resume takes precedence over Stage-N -> Stage-(N+1) weight transfer
         resume_ckpt = self.train_cfg.get("resume_from_checkpoint")
+        init_ckpt = self.train_cfg.get("init_from_checkpoint")
         if resume_ckpt:
             load_incremental_weights(self.parallel.raw_model, resume_ckpt)
             restored = CheckpointManager.load_trainer_state(resume_ckpt, self.parallel)
@@ -101,6 +104,8 @@ class TrainerEngine:
                     self._resume_skip_batches = min(
                         batches_per_epoch, steps_done * self.grad_accum_steps
                     )
+        elif init_ckpt:
+            load_incremental_weights(self.parallel.raw_model, init_ckpt)
 
         if bool(self.train_cfg.get("torch_compile", False)) and not self.parallel.is_deepspeed:
             try:
@@ -108,6 +113,15 @@ class TrainerEngine:
                 logger.info("Enabled torch.compile(dynamic=True).")
             except Exception as exc:
                 logger.warning("torch.compile failed (%s); continuing in eager mode.", exc)
+
+    def _infer_audio_downsample_factor(self) -> int:
+        """Infer total input-step-to-LLM-token downsampling ratio from encoder + adaptor."""
+        raw = self.parallel.raw_model
+        enc_rate = float(getattr(raw.encoder, "frame_rate", 50.0) or 50.0)
+        input_type = str(getattr(raw.encoder, "input_type", "whisper_mel")).lower()
+        input_rate = 16000.0 if input_type == "waveform" else 100.0
+        adaptor_ds = int(getattr(raw.adaptor, "downsample_rate", 4) or 4)
+        return max(1, int(round((input_rate / max(enc_rate, 1.0)) * adaptor_ds)))
 
     def _set_epoch(self, epoch: int) -> None:
         batch_sampler = getattr(self.train_loader, "batch_sampler", None)
@@ -145,6 +159,7 @@ class TrainerEngine:
                 n_tok = max(outputs.num_loss_tokens, 1)
                 loss_weighted_sum += float(outputs.loss.detach().item()) * n_tok
                 total_loss_tokens += float(n_tok)
+            del outputs, batch
 
         stats = torch.tensor(
             [loss_weighted_sum, total_loss_tokens],
@@ -223,66 +238,131 @@ class TrainerEngine:
                     is_accum_boundary = (micro_step % self.grad_accum_steps) == 0
 
                     batch = _move_batch_to_device(raw_batch, self.parallel.device)
-                    with self.parallel.sync_context(should_sync=is_accum_boundary):
-                        with self.parallel.autocast_context():
-                            outputs = self.parallel.model(
-                                audio_inputs=batch["audio_inputs"],
-                                audio_lens=batch["audio_lens"],
-                                input_ids=batch["input_ids"],
-                                attention_mask=batch["attention_mask"],
-                                labels=batch["labels"],
-                                audio_segment_ids=batch.get("audio_segment_ids"),
-                            )
-                            loss = outputs.loss
-
-                        local_finite = (
-                            loss is not None
-                            and bool(torch.isfinite(loss).all().item())
+                    sub_batches = split_batch_by_token_budget(
+                        batch,
+                        max_tokens_per_micro_batch=self.max_tokens_per_micro_batch,
+                        audio_downsample_factor=self._audio_downsample_factor,
+                    )
+                    if len(sub_batches) > 1 and self._split_log_count < 20:
+                        self._split_log_count += 1
+                        logger.warning(
+                            "Auto-split oversized micro-batch (B=%d -> %d sub-batches) at step=%d "
+                            "to stay within max_tokens_per_micro_batch=%s.",
+                            int(batch["input_ids"].shape[0]),
+                            len(sub_batches),
+                            self.global_step,
+                            self.max_tokens_per_micro_batch,
                         )
-                        if get_world_size() > 1:
-                            finite_flag = torch.tensor(
-                                [1.0 if local_finite else 0.0],
-                                dtype=torch.float32,
-                                device=self.parallel.device,
+
+                    local_finite = True
+                    all_ranks_finite = True
+                    micro_loss_val = 0.0
+                    micro_tokens = 0
+                    micro_audio_sec = 0.0
+                    micro_samples = 0
+
+                    for sub_idx, (sub_batch, loss_weight) in enumerate(sub_batches):
+                        is_last_sub = sub_idx == len(sub_batches) - 1
+                        # Only sync DDP gradients on the final sub-batch of an accumulation boundary
+                        should_sync_now = is_accum_boundary and is_last_sub
+                        with self.parallel.sync_context(should_sync=should_sync_now):
+                            with self.parallel.autocast_context():
+                                outputs = self.parallel.model(
+                                    audio_inputs=sub_batch["audio_inputs"],
+                                    audio_lens=sub_batch["audio_lens"],
+                                    input_ids=sub_batch["input_ids"],
+                                    attention_mask=sub_batch["attention_mask"],
+                                    labels=sub_batch["labels"],
+                                    audio_segment_ids=sub_batch.get("audio_segment_ids"),
+                                )
+                                loss = outputs.loss
+
+                            sub_finite = (
+                                loss is not None
+                                and bool(torch.isfinite(loss).all().item())
                             )
-                            all_reduce_tensor(finite_flag, op="min")
-                            all_ranks_finite = float(finite_flag.item()) > 0.5
-                        else:
-                            all_ranks_finite = local_finite
 
-                        if not all_ranks_finite:
-                            accum_has_nonfinite = True
-                            if not local_finite:
-                                logger.warning(
-                                    "Non-finite loss on this rank at micro_step=%d (step=%d); "
-                                    "all ranks skipping backward cleanly.",
-                                    micro_step,
-                                    self.global_step,
+                            if not is_last_sub:
+                                if sub_finite:
+                                    micro_loss_val += float(loss.detach().item()) * loss_weight
+                                    if loss_weight > 0.0:
+                                        self.parallel.backward(loss * loss_weight)
+                                else:
+                                    local_finite = False
+                                micro_audio_sec += (
+                                    float(sub_batch["durations"].sum().item())
+                                    if "durations" in sub_batch
+                                    else 0.0
                                 )
-                            elif is_main_process():
-                                logger.warning(
-                                    "Non-finite loss detected on peer rank at micro_step=%d (step=%d); "
-                                    "skipping backward cleanly.",
-                                    micro_step,
-                                    self.global_step,
+                                micro_tokens += int(
+                                    sub_batch["input_ids"].shape[0] * outputs.merged_seq_len
                                 )
-                            if is_accum_boundary:
-                                self.parallel.zero_grad()
-                                accum_has_nonfinite = False
-                            continue
+                                micro_samples += int(sub_batch["input_ids"].shape[0])
+                                del outputs, loss
+                                continue
 
-                        self.parallel.backward(loss)
+                            # Final sub-batch: single collective finite-loss check across all ranks
+                            local_finite = local_finite and sub_finite
+                            if get_world_size() > 1:
+                                finite_flag = torch.tensor(
+                                    [1.0 if local_finite else 0.0],
+                                    dtype=torch.float32,
+                                    device=self.parallel.device,
+                                )
+                                all_reduce_tensor(finite_flag, op="min")
+                                all_ranks_finite = float(finite_flag.item()) > 0.5
+                            else:
+                                all_ranks_finite = local_finite
+
+                            if not all_ranks_finite:
+                                # Release autograd graph immediately so it cannot coexist with the next forward
+                                del outputs, loss
+                                accum_has_nonfinite = True
+                                if not local_finite:
+                                    logger.warning(
+                                        "Non-finite loss on this rank at micro_step=%d (step=%d); "
+                                        "all ranks skipping backward cleanly.",
+                                        micro_step,
+                                        self.global_step,
+                                    )
+                                elif is_main_process():
+                                    logger.warning(
+                                        "Non-finite loss detected on peer rank at micro_step=%d (step=%d); "
+                                        "skipping backward cleanly.",
+                                        micro_step,
+                                        self.global_step,
+                                    )
+                                if is_accum_boundary:
+                                    self.parallel.zero_grad()
+                                    accum_has_nonfinite = False
+                                break
+
+                            micro_loss_val += float(loss.detach().item()) * loss_weight
+                            micro_audio_sec += (
+                                float(sub_batch["durations"].sum().item())
+                                if "durations" in sub_batch
+                                else 0.0
+                            )
+                            micro_tokens += int(
+                                sub_batch["input_ids"].shape[0] * outputs.merged_seq_len
+                            )
+                            micro_samples += int(sub_batch["input_ids"].shape[0])
+
+                            bw_loss = loss * loss_weight if len(sub_batches) > 1 else loss
+                            self.parallel.backward(bw_loss)
+                            del outputs, loss, bw_loss
+
+                    del sub_batches, batch
+
+                    if not all_ranks_finite:
+                        continue
 
                     # Local micro-step accumulation (ZERO inter-GPU communication)
-                    audio_sec = (
-                        float(batch["durations"].sum().item()) if "durations" in batch else 0.0
-                    )
-                    total_tokens = int(batch["input_ids"].shape[0] * outputs.merged_seq_len)
                     self.metric_tracker.update(
-                        loss,
-                        num_tokens=total_tokens,
-                        audio_seconds=audio_sec,
-                        num_samples=int(batch["input_ids"].shape[0]),
+                        micro_loss_val,
+                        num_tokens=micro_tokens,
+                        audio_seconds=micro_audio_sec,
+                        num_samples=micro_samples,
                     )
 
                     if not is_accum_boundary:
@@ -331,11 +411,8 @@ class TrainerEngine:
                                 last_metrics.get("gpu_reserved_gb", 0.0),
                             )
 
-                        # Release idle cached segments back to CUDA driver only after an outlier peak
-                        res_gb = last_metrics.get("gpu_reserved_gb", 0.0)
-                        alloc_gb = last_metrics.get("gpu_mem_gb", 0.0)
-                        if torch.cuda.is_available() and res_gb > 115.0 and (res_gb - alloc_gb) > 20.0:
-                            torch.cuda.empty_cache()
+                        # Release idle cached segments back to CUDA driver per rank after outlier peaks
+                        maybe_empty_cuda_cache(reserved_threshold_gb=110.0, idle_gap_gb=20.0)
 
                     # Periodic validation
                     val_loss: Optional[float] = None

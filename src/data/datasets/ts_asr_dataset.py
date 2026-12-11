@@ -208,6 +208,22 @@ class CocktailTSASRDataset(RecordAudioDataset):
             len(self.records),
         )
 
+    def get_durations(self) -> List[float]:
+        """Return effective combined audio durations (mix + ref [+ silence]) for accurate batch budgeting."""
+        max_total_sec = float(self.max_total_frames) / 100.0
+        ref_extra = float(self.ref_max_sec or 0.0)
+        sil_extra = self.silence_sec if self.concat_mode == "concat" else 0.0
+        durations: List[float] = []
+        for rec in self.records:
+            base_dur = float(rec.duration) if float(rec.duration) > 0.0 else 10.0
+            has_ref = bool((rec.metadata or {}).get("ref_audio_path"))
+            if self.concat_mode in {"segment", "concat"} and has_ref:
+                est = min(max_total_sec, base_dur + ref_extra + sil_extra)
+            else:
+                est = min(max_total_sec, base_dur)
+            durations.append(est)
+        return durations
+
     def _resolve_path(self, raw: Optional[str]) -> Optional[str]:
         if not raw:
             return None

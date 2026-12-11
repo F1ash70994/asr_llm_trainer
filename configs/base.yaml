@@ -71,6 +71,7 @@ train:
   warmup_steps: 0                         # > 0 overrides warmup_ratio
   min_lr_ratio: 0.1
   gradient_checkpointing: false
+  max_tokens_per_micro_batch: null        # Optional runtime token cap; auto-splits outlier batches cleanly
   torch_compile: false
   eval_interval_steps: 500
   save_interval_steps: 1000

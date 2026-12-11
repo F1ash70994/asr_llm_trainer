@@ -137,6 +137,15 @@ class MetricTracker:
             gpu_mem_gb = torch.cuda.max_memory_allocated() / (1024.0**3)
             gpu_reserved_gb = torch.cuda.memory_reserved() / (1024.0**3)
             torch.cuda.reset_peak_memory_stats()
+            if get_world_size() > 1:
+                mem_stats = torch.tensor(
+                    [gpu_mem_gb, gpu_reserved_gb],
+                    dtype=torch.float64,
+                    device=target_device,
+                )
+                all_reduce_tensor(mem_stats, op="max")
+                gpu_mem_gb = float(mem_stats[0].item())
+                gpu_reserved_gb = float(mem_stats[1].item())
 
         metrics = {
             "loss_step": global_loss,
