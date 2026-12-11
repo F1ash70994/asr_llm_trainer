@@ -782,6 +782,25 @@ def test_mix_waveforms_inserts_shorter_target_inside_longer_interferer() -> None
     assert len(mixed_capped) == 4 * sr
 
 
+def test_all_reduce_tensor_supports_min_op(monkeypatch: Any) -> None:
+    """Verify all_reduce_tensor accepts op='min' (used for pre-backward finite-loss sync)."""
+    from src.core import dist_utils
+
+    seen_ops: list[Any] = []
+    monkeypatch.setattr(dist_utils, "is_dist_initialized", lambda: True)
+    monkeypatch.setattr(dist_utils, "get_world_size", lambda: 2)
+
+    def _fake_all_reduce(t: torch.Tensor, op: Any = None) -> None:
+        seen_ops.append(op)
+        t.fill_(0.0)
+
+    monkeypatch.setattr(dist_utils.dist, "all_reduce", _fake_all_reduce)
+    flag = torch.tensor([1.0], dtype=torch.float32)
+    out = dist_utils.all_reduce_tensor(flag, op="min")
+    assert seen_ops == [dist_utils.dist.ReduceOp.MIN]
+    assert float(out.item()) == 0.0
+
+
 def test_sampler_exact_resume_skip_batches() -> None:
     """Verify index-level skip_batches yields exact remaining suffix and resets on next epoch."""
     from src.data.sampler import DistributedLengthGroupedSampler

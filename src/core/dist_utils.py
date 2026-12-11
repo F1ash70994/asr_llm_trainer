@@ -137,8 +137,10 @@ def all_reduce_tensor(
             tensor.div_(get_world_size())
     elif op_lower == "max":
         dist.all_reduce(tensor, op=dist.ReduceOp.MAX)
+    elif op_lower == "min":
+        dist.all_reduce(tensor, op=dist.ReduceOp.MIN)
     else:
-        raise ValueError(f"Unsupported all_reduce op: '{op}'. Expected 'avg', 'sum', or 'max'.")
+        raise ValueError(f"Unsupported all_reduce op: '{op}'. Expected 'avg', 'sum', 'min', or 'max'.")
     return tensor
 
 
