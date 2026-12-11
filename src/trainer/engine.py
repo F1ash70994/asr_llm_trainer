@@ -235,58 +235,68 @@ class TrainerEngine:
                             )
                             loss = outputs.loss
 
-                        local_nonfinite = loss is None or not torch.isfinite(loss)
-                        if local_nonfinite:
-                            accum_has_nonfinite = True
-                            logger.warning(
-                                "Non-finite loss encountered at micro_step=%d (step=%d); zeroing local grad.",
-                                micro_step,
-                                self.global_step,
+                        local_finite = (
+                            loss is not None
+                            and bool(torch.isfinite(loss).all().item())
+                        )
+                        if get_world_size() > 1:
+                            finite_flag = torch.tensor(
+                                [1.0 if local_finite else 0.0],
+                                dtype=torch.float32,
+                                device=self.parallel.device,
                             )
-                            if is_accum_boundary:
-                                # Keep DDP ALLREDUCE in strict lockstep across all ranks (prevents 30m NCCL deadlock)
-                                zero_loss = sum(
-                                    (p.sum() * 0.0 for p in self.parallel.model.parameters() if p.requires_grad),
-                                    torch.zeros((), device=self.parallel.device, dtype=torch.float32),
-                                )
-                                self.parallel.backward(zero_loss)
+                            all_reduce_tensor(finite_flag, op="min")
+                            all_ranks_finite = float(finite_flag.item()) > 0.5
                         else:
-                            self.parallel.backward(loss)
+                            all_ranks_finite = local_finite
+
+                        if not all_ranks_finite:
+                            accum_has_nonfinite = True
+                            if not local_finite:
+                                logger.warning(
+                                    "Non-finite loss on this rank at micro_step=%d (step=%d); "
+                                    "all ranks skipping backward cleanly.",
+                                    micro_step,
+                                    self.global_step,
+                                )
+                            elif is_main_process():
+                                logger.warning(
+                                    "Non-finite loss detected on peer rank at micro_step=%d (step=%d); "
+                                    "skipping backward cleanly.",
+                                    micro_step,
+                                    self.global_step,
+                                )
+                            if is_accum_boundary:
+                                self.parallel.zero_grad()
+                                accum_has_nonfinite = False
+                            continue
+
+                        self.parallel.backward(loss)
 
                     # Local micro-step accumulation (ZERO inter-GPU communication)
-                    if not local_nonfinite:
-                        audio_sec = (
-                            float(batch["durations"].sum().item()) if "durations" in batch else 0.0
-                        )
-                        total_tokens = int(batch["input_ids"].shape[0] * outputs.merged_seq_len)
-                        self.metric_tracker.update(
-                            loss,
-                            num_tokens=total_tokens,
-                            audio_seconds=audio_sec,
-                            num_samples=int(batch["input_ids"].shape[0]),
-                        )
+                    audio_sec = (
+                        float(batch["durations"].sum().item()) if "durations" in batch else 0.0
+                    )
+                    total_tokens = int(batch["input_ids"].shape[0] * outputs.merged_seq_len)
+                    self.metric_tracker.update(
+                        loss,
+                        num_tokens=total_tokens,
+                        audio_seconds=audio_sec,
+                        num_samples=int(batch["input_ids"].shape[0]),
+                    )
 
                     if not is_accum_boundary:
                         continue
 
-                    if accum_has_nonfinite or get_world_size() > 1:
-                        bad_flag = torch.tensor(
-                            [1.0 if accum_has_nonfinite else 0.0],
-                            dtype=torch.float32,
-                            device=self.parallel.device,
-                        )
-                        if get_world_size() > 1:
-                            all_reduce_tensor(bad_flag, op="sum")
-                        if float(bad_flag.item()) > 0.0:
-                            if is_main_process():
-                                logger.warning(
-                                    "Skipping optimizer step at global_step=%d due to non-finite loss on >=1 rank.",
-                                    self.global_step,
-                                )
-                            self.parallel.zero_grad()
-                            accum_has_nonfinite = False
-                            continue
-                    accum_has_nonfinite = False
+                    if accum_has_nonfinite:
+                        if is_main_process():
+                            logger.warning(
+                                "Skipping optimizer step at global_step=%d due to non-finite micro-step.",
+                                self.global_step,
+                            )
+                        self.parallel.zero_grad()
+                        accum_has_nonfinite = False
+                        continue
 
                     grad_norm = self.parallel.clip_and_step(self.max_grad_norm)
                     self.global_step += 1

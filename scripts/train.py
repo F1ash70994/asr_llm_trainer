@@ -156,13 +156,15 @@ def main() -> None:
             ),
             default_audio_position=str(prompt_cfg.get("default_audio_position", "prefix")),
         )
+        data_cfg = cfg.get("data", {})
+        raw_max_text_len = data_cfg.get("max_text_length", prompt_cfg.get("max_text_length"))
         collator = AudioLLMCollator(
             prompt_builder=prompt_builder,
             pad_token_id=model.llm.pad_token_id,
             mode="train",
+            max_text_length=int(raw_max_text_len) if raw_max_text_len else None,
         )
 
-        data_cfg = cfg.get("data", {})
         default_user_prompt = prompt_cfg.get("default_user_prompt")
         train_ds = build_dataset(
             data_cfg["train"],
@@ -208,6 +210,7 @@ def main() -> None:
             output_dir=output_dir,
             save_total_limit=int(cfg.train.get("save_total_limit", 3)),
             save_optimizer_state=bool(cfg.train.get("save_optimizer_state", True)),
+            save_dtype=cfg.train.get("save_dtype"),
         )
 
         trainer = TrainerEngine(
@@ -219,6 +222,14 @@ def main() -> None:
             ckpt_manager=ckpt_manager,
         )
         trainer.train()
+    except BaseException as exc:
+        logger.exception("Training aborted with %s: %s", type(exc).__name__, exc)
+        for h in logging.getLogger().handlers:
+            try:
+                h.flush()
+            except Exception:
+                pass
+        raise
     finally:
         cleanup_distributed()
 

@@ -19,6 +19,7 @@ prompt:
   default_user_prompt: "Based on the reference speech at the start, only transcribe the target speaker's speech into text."
 
 data:
+  max_text_length: 512                    # Caps outlier transcripts so batch padding never spikes Qwen3 activations
   train:
     name: "mixture"
     seed: 42
@@ -145,8 +146,8 @@ data:
     default_prompt: "Based on the reference speech at the start, only transcribe the target speaker's speech into text."
 
   sampler:
-    max_audio_seconds_per_batch: 160.0    # Keeps both 141GB GPUs safely below 0.90 memory_fraction (~95-108GB peak)
-    max_batch_size: 16
+    max_audio_seconds_per_batch: 180.0    # Keeps nominal VRAM at ~100GB on 141GB GPUs (~40GB headroom)
+    max_batch_size: 18
     min_batch_size: 1
     mega_batch_mult: 50
     drop_last: true
