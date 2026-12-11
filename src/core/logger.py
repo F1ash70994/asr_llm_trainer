@@ -132,8 +132,10 @@ class MetricTracker:
             self._ema_loss = self.ema_decay * self._ema_loss + (1.0 - self.ema_decay) * global_loss
 
         gpu_mem_gb = 0.0
+        gpu_reserved_gb = 0.0
         if torch.cuda.is_available():
             gpu_mem_gb = torch.cuda.max_memory_allocated() / (1024.0**3)
+            gpu_reserved_gb = torch.cuda.memory_reserved() / (1024.0**3)
             torch.cuda.reset_peak_memory_stats()
 
         metrics = {
@@ -143,6 +145,7 @@ class MetricTracker:
             "tokens_per_sec": total_tokens / elapsed,
             "samples_per_sec": total_samples / elapsed,
             "gpu_mem_gb": gpu_mem_gb,
+            "gpu_reserved_gb": gpu_reserved_gb,
             "world_size": float(get_world_size()),
         }
 
@@ -215,7 +218,7 @@ class TensorBoardLogger:
             for module_name, lr_val in lrs.items():
                 self._writer.add_scalar(f"train/lr_{module_name}", float(lr_val), step)
         if perf:
-            for key in ("audio_hours_per_sec", "tokens_per_sec", "gpu_mem_gb"):
+            for key in ("audio_hours_per_sec", "tokens_per_sec", "gpu_mem_gb", "gpu_reserved_gb"):
                 if key in perf:
                     self._writer.add_scalar(f"perf/{key}", float(perf[key]), step)
 

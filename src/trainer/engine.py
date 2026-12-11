@@ -319,7 +319,7 @@ class TrainerEngine:
                             lr_str = ", ".join(f"{k}={v:.2e}" for k, v in sorted(lrs.items()))
                             logger.info(
                                 "Step %6d | loss=%.4f (ema=%.4f) | gnorm=%.3f | %s | "
-                                "tok/s=%.0f | aud_h/s=%.4f | mem=%.2fGB",
+                                "tok/s=%.0f | aud_h/s=%.4f | mem=%.2fGB res=%.2fGB",
                                 self.global_step,
                                 last_metrics["loss_step"],
                                 last_metrics["loss_ema"],
@@ -328,7 +328,14 @@ class TrainerEngine:
                                 last_metrics["tokens_per_sec"],
                                 last_metrics["audio_hours_per_sec"],
                                 last_metrics["gpu_mem_gb"],
+                                last_metrics.get("gpu_reserved_gb", 0.0),
                             )
+
+                        # Release idle cached segments back to CUDA driver only after an outlier peak
+                        res_gb = last_metrics.get("gpu_reserved_gb", 0.0)
+                        alloc_gb = last_metrics.get("gpu_mem_gb", 0.0)
+                        if torch.cuda.is_available() and res_gb > 115.0 and (res_gb - alloc_gb) > 20.0:
+                            torch.cuda.empty_cache()
 
                     # Periodic validation
                     val_loss: Optional[float] = None
