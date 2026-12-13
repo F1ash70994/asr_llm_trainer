@@ -1437,27 +1437,51 @@ class EvalRunManager:
         allow_lazy_hf: bool = True,
     ) -> Tuple[bytes, str, str]:
         """Resolve an eval audio clip, using zero-copy seek slicing when start/end timestamps exist."""
+        local_file: Optional[Path] = None
         if audio_path_hint:
             local_file = self.audio_resolver._resolve_local_file(str(audio_path_hint))
-            if local_file is not None and seg_spec is not None:
-                cache_key = (
-                    f"{sample_id}__seg_{seg_spec['start']:.3f}_{seg_spec['end']:.3f}_{seg_spec.get('channel')}",
-                    str(local_file),
-                )
-                cached = self.audio_resolver._cache_get(cache_key)
-                if cached is not None:
-                    return cached
-                sliced = _extract_segment_wav(
-                    local_file, seg_spec["start"], seg_spec["end"], seg_spec.get("channel")
-                )
-                self.audio_resolver._cache_put(cache_key, sliced)
-                return sliced
+            if local_file is None and seg_spec is not None:
+                # Fallback to local index by filename/stem so moved/relative paths still get sliced
+                hint_p = Path(str(audio_path_hint))
+                for cand_key in (hint_p.name, hint_p.stem, sample_id):
+                    hit = self.audio_resolver._local_index.get(cand_key)
+                    if hit is not None and hit.is_file():
+                        local_file = hit
+                        break
+        if local_file is not None and seg_spec is not None:
+            cache_key = (
+                f"{sample_id}__seg_{seg_spec['start']:.3f}_{seg_spec['end']:.3f}_{seg_spec.get('channel')}",
+                str(local_file),
+            )
+            cached = self.audio_resolver._cache_get(cache_key)
+            if cached is not None:
+                return cached
+            sliced = _extract_segment_wav(
+                local_file, seg_spec["start"], seg_spec["end"], seg_spec.get("channel")
+            )
+            self.audio_resolver._cache_put(cache_key, sliced)
+            return sliced
         return self.audio_resolver.get_audio_bytes(
             sample_id,
             audio_path_hint=audio_path_hint,
             run_id_hint=run_id,
             allow_lazy_hf=allow_lazy_hf,
         )
+
+    @staticmethod
+    def _parse_optional_channel(*sources: Mapping[str, Any], keys: Tuple[str, ...]) -> Optional[int]:
+        for src in sources:
+            if not isinstance(src, Mapping):
+                continue
+            for k in keys:
+                val = src.get(k)
+                if val in (None, ""):
+                    continue
+                try:
+                    return int(val)
+                except (TypeError, ValueError):
+                    continue
+        return None
 
     @staticmethod
     def _extract_eval_seg_specs(
@@ -1467,20 +1491,60 @@ class EvalRunManager:
         if not rec:
             return None, None
         meta = rec.get("metadata") or {}
-        # Check explicit mix_start/mix_end first, then generic start/end on meta or rec
+        sources = (meta, rec)
+
+        # 1. Mix segment: check explicit mix_* keys first, then generic start/end on meta or rec
         mix_seg: Optional[Dict[str, Any]] = None
-        ms = _parse_optional_float(meta.get("mix_start"))
-        me = _parse_optional_float(meta.get("mix_end"))
+        ms: Optional[float] = None
+        me: Optional[float] = None
+        for src in sources:
+            if ms is None:
+                for k in ("mix_start", "mix_start_time", "mix_offset", "mix_seg_start"):
+                    ms = _parse_optional_float(src.get(k))
+                    if ms is not None:
+                        break
+            if me is None:
+                for k in ("mix_end", "mix_end_time", "mix_seg_end"):
+                    me = _parse_optional_float(src.get(k))
+                    if me is not None:
+                        break
         if ms is not None and me is not None and me > ms:
-            mix_seg = {"start": ms, "end": me, "channel": meta.get("mix_channel", meta.get("channel"))}
+            mch = EvalRunManager._parse_optional_channel(
+                meta, rec, keys=("mix_channel", "mix_channel_id", "mix_ch", "channel", "channel_id", "ch")
+            )
+            mix_seg = {"start": round(ms, 3), "end": round(me, 3), "channel": mch}
         if mix_seg is None:
             mix_seg = _extract_segment_spec(meta) or _extract_segment_spec(rec)
 
+        # 2. Ref segment: check ref_* keys on both meta and top-level rec
         ref_seg: Optional[Dict[str, Any]] = None
-        rs = _parse_optional_float(meta.get("ref_start"))
-        re_ = _parse_optional_float(meta.get("ref_end"))
+        rs: Optional[float] = None
+        re_: Optional[float] = None
+        for src in sources:
+            if rs is None:
+                for k in ("ref_start", "ref_start_time", "ref_offset", "ref_seg_start"):
+                    rs = _parse_optional_float(src.get(k))
+                    if rs is not None:
+                        break
+            if re_ is None:
+                for k in ("ref_end", "ref_end_time", "ref_seg_end"):
+                    re_ = _parse_optional_float(src.get(k))
+                    if re_ is not None:
+                        break
+        if rs is not None and re_ is None:
+            for src in sources:
+                for k in ("ref_duration", "ref_used_sec"):
+                    rdur = _parse_optional_float(src.get(k))
+                    if rdur is not None and rdur > 0:
+                        re_ = rs + rdur
+                        break
+                if re_ is not None:
+                    break
         if rs is not None and re_ is not None and re_ > rs:
-            ref_seg = {"start": rs, "end": re_, "channel": meta.get("ref_channel")}
+            rch = EvalRunManager._parse_optional_channel(
+                meta, rec, keys=("ref_channel", "ref_channel_id", "ref_ch")
+            )
+            ref_seg = {"start": round(rs, 3), "end": round(re_, 3), "channel": rch}
         return mix_seg, ref_seg
 
     def get_audio_bytes(
@@ -1499,11 +1563,11 @@ class EvalRunManager:
             if rec is not None:
                 meta = rec.get("metadata") or {}
                 audio_path_hint = meta.get("mix_audio_path") or rec.get("audio_path")
-                ref_path_hint = meta.get("ref_audio_path")
+                ref_path_hint = meta.get("ref_audio_path") or rec.get("ref_audio_path") or rec.get("ref_audio")
 
         mix_seg, ref_seg = self._extract_eval_seg_specs(rec)
         mode = str(audio_mode or "auto").lower()
-        if ref_path_hint and mode in {"auto", "concat", "ref"}:
+        if ref_path_hint and mode in {"concat", "ref"}:
             if mode == "ref":
                 return self._resolve_eval_audio_or_segment(
                     f"{sample_id}__ref",
@@ -1512,7 +1576,7 @@ class EvalRunManager:
                     seg_spec=ref_seg,
                     allow_lazy_hf=False,
                 )
-            # mode in {"auto", "concat"}: return [ref_audio + 1.0s silence + mix_audio]
+            # Explicit mode == "concat": return [ref_audio + 1.0s silence + mix_audio]
             try:
                 ref_bytes, _, _ = self._resolve_eval_audio_or_segment(
                     f"{sample_id}__ref",
@@ -1548,7 +1612,7 @@ class EvalRunManager:
         run_id: Optional[str] = None,
         audio_mode: str = "auto",
     ) -> Tuple[bytes, str, str, Optional[str], Optional[float]]:
-        """Fast single-pass preview path for `/api/audio` (avoids double decode/encode on ref+1s+mix)."""
+        """Fast single-pass preview path for `/api/audio`."""
         rec: Optional[Mapping[str, Any]] = None
         audio_path_hint: Optional[str] = None
         ref_path_hint: Optional[str] = None
@@ -1558,13 +1622,13 @@ class EvalRunManager:
             if rec is not None:
                 meta = rec.get("metadata") or {}
                 audio_path_hint = meta.get("mix_audio_path") or rec.get("audio_path")
-                ref_path_hint = meta.get("ref_audio_path")
+                ref_path_hint = meta.get("ref_audio_path") or rec.get("ref_audio_path") or rec.get("ref_audio")
 
         mix_seg, ref_seg = self._extract_eval_seg_specs(rec)
         mode = str(audio_mode or "auto").lower()
         cache_id = f"eval:{run_id}:{sample_id}:{mode}"
 
-        if ref_path_hint and mode in {"auto", "concat"}:
+        if ref_path_hint and mode == "concat":
             try:
                 ref_bytes, _, _ = self._resolve_eval_audio_or_segment(
                     f"{sample_id}__ref",
@@ -4931,7 +4995,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
       const modeParam = currentPlayingMode !== "auto" ? `&mode=${encodeURIComponent(currentPlayingMode)}` : "";
       const url = `/api/audio?run=${encodeURIComponent(currentRunId)}&id=${encodeURIComponent(id)}${modeParam}`;
-      const modeLabelMap = { concat: " [参考+1s静音+混音]", ref: " [仅参考音频]", mix: " [仅待识别音频]" };
+      const modeLabelMap = { ref: " [参考语音]", mix: " [待识别语音]" };
       const modeTag = modeLabelMap[currentPlayingMode] || "";
       document.getElementById("playerId").textContent = `[${currentRunId}]  ${id}${modeTag}`;
       document.getElementById("playerRef").textContent = refText;
@@ -5040,11 +5104,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
           const hasRef = Boolean(item.metadata && item.metadata.ref_audio_path);
           const errBadge = item.error_type ? `<span class="badge dur">${esc(item.error_type)}</span>` : "";
           const playButtons = hasRef
-            ? `<button type="button" class="play-btn" data-audio-mode="concat" data-idle-label="▶ 参考+1s+混音" onclick="playEvalItemByIdx(${idx}, 'concat')">▶ 参考+1s+混音</button>
-               <button type="button" class="play-btn" data-audio-mode="ref" data-idle-label="▶ 参考" onclick="playEvalItemByIdx(${idx}, 'ref')">▶ 参考</button>
-               <button type="button" class="play-btn" data-audio-mode="mix" data-idle-label="▶ 混音" onclick="playEvalItemByIdx(${idx}, 'mix')">▶ 混音</button>`
+            ? `<button type="button" class="play-btn" data-audio-mode="ref" data-idle-label="▶ 参考语音" onclick="playEvalItemByIdx(${idx}, 'ref')">▶ 参考语音</button>
+               <button type="button" class="play-btn" data-audio-mode="mix" data-idle-label="▶ 待识别语音" onclick="playEvalItemByIdx(${idx}, 'mix')">▶ 待识别语音</button>`
             : `<button type="button" class="play-btn" data-audio-mode="auto" data-idle-label="▶ 试听" onclick="playEvalItemByIdx(${idx}, 'auto')">▶ 试听</button>`;
-          const dlUrl = hasRef ? `${audioUrl}&mode=concat&download=1` : `${audioUrl}&download=1`;
+          const dlUrl = hasRef ? `${audioUrl}&mode=mix&download=1` : `${audioUrl}&download=1`;
           return `
             <div class="item${isPlaying}" data-id="${esc(item.id)}">
               <div class="item-top">
@@ -5089,7 +5152,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
       // Auto-play immediately if user searched an exact unique sample ID
       if (q.trim() && data.items.length === 1) {
         const only = data.items[0];
-        playItem(only.id, only.reference || "", only.prediction || "");
+        const onlyHasRef = Boolean(only.metadata && only.metadata.ref_audio_path);
+        playItem(only.id, only.reference || "", only.prediction || "", onlyHasRef ? "mix" : "auto");
       }
     }
 

@@ -9,7 +9,9 @@ without modifying any internal ``AudioLLM`` training code.
 from __future__ import annotations
 
 import logging
+import tempfile
 import time
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
 import torch
@@ -49,6 +51,31 @@ class BaseExternalPredictor:
         resolved = resolve_torch_dtype(dtype_str, default=torch.bfloat16)
         assert resolved is not None
         return resolved
+
+    def _materialize_audio_path(
+        self,
+        path: str,
+        *,
+        start_sec: Optional[float] = None,
+        end_sec: Optional[float] = None,
+        channel: Optional[int] = None,
+        tmp_dir: Path,
+        tag: str,
+    ) -> str:
+        """Return ``path`` directly if unsliced, or slice ``[start_sec, end_sec]`` into a temp WAV."""
+        if start_sec is None and end_sec is None and channel is None:
+            return str(path)
+        import soundfile as sf
+
+        wav, _ = self.processor.load_audio(
+            str(path),
+            start_sec=start_sec,
+            end_sec=end_sec,
+            channel=channel,
+        )
+        out_path = tmp_dir / f"{tag}.wav"
+        sf.write(str(out_path), wav.numpy(), self.processor.sample_rate, subtype="PCM_16")
+        return str(out_path)
 
     def predict_batch(
         self,
@@ -109,41 +136,64 @@ class CocktailASR1Predictor(BaseExternalPredictor):
         results: List[PredictionResult] = []
         use_cot = bool(gen_kwargs.get("cot", self.cot))
 
-        for sample in samples:
-            meta = sample.metadata or {}
-            mix_path = meta.get("mix_audio_path") or sample.audio_path
-            ref_path = meta.get("ref_audio_path")
-            if not mix_path:
-                raise ValueError(f"Sample '{sample.id}' is missing mix_audio_path / audio_path.")
+        with tempfile.TemporaryDirectory(prefix="cocktail_eval_") as tmp_root:
+            tmp_dir = Path(tmp_root)
+            for idx, sample in enumerate(samples):
+                meta = sample.metadata or {}
+                mix_path = meta.get("mix_audio_path") or sample.audio_path
+                ref_path = meta.get("ref_audio_path")
+                if not mix_path:
+                    raise ValueError(f"Sample '{sample.id}' is missing mix_audio_path / audio_path.")
 
-            if self.device.type == "cuda":
-                torch.cuda.synchronize() if self.device_map else torch.cuda.synchronize(self.device)
-            t0 = time.perf_counter()
-
-            if ref_path:
-                raw_out = self.model(str(mix_path), str(ref_path), cot=use_cot)
-            else:
-                raw_out = self.model(str(mix_path), cot=use_cot)
-
-            if self.device.type == "cuda":
-                torch.cuda.synchronize() if self.device_map else torch.cuda.synchronize(self.device)
-            elapsed = time.perf_counter() - t0
-
-            raw_text = str(raw_out or "").strip()
-            cleaned = strip_thinking(raw_text)
-            dur = float(sample.duration)
-            results.append(
-                PredictionResult(
-                    id=sample.id,
-                    text=cleaned,
-                    raw_text=raw_text,
-                    audio_duration_sec=dur,
-                    infer_time_sec=elapsed,
-                    rtf=elapsed / max(dur, 1e-6) if dur > 0 else 0.0,
-                    prompt=sample.prompt,
-                    audio_path=str(mix_path),
+                eff_mix_path = self._materialize_audio_path(
+                    str(mix_path),
+                    start_sec=meta.get("start"),
+                    end_sec=meta.get("end"),
+                    channel=meta.get("channel"),
+                    tmp_dir=tmp_dir,
+                    tag=f"mix_{idx}",
                 )
-            )
+                eff_ref_path = (
+                    self._materialize_audio_path(
+                        str(ref_path),
+                        start_sec=meta.get("ref_start"),
+                        end_sec=meta.get("ref_end"),
+                        channel=meta.get("ref_channel"),
+                        tmp_dir=tmp_dir,
+                        tag=f"ref_{idx}",
+                    )
+                    if ref_path
+                    else None
+                )
+
+                if self.device.type == "cuda":
+                    torch.cuda.synchronize() if self.device_map else torch.cuda.synchronize(self.device)
+                t0 = time.perf_counter()
+
+                if eff_ref_path:
+                    raw_out = self.model(eff_mix_path, eff_ref_path, cot=use_cot)
+                else:
+                    raw_out = self.model(eff_mix_path, cot=use_cot)
+
+                if self.device.type == "cuda":
+                    torch.cuda.synchronize() if self.device_map else torch.cuda.synchronize(self.device)
+                elapsed = time.perf_counter() - t0
+
+                raw_text = str(raw_out or "").strip()
+                cleaned = strip_thinking(raw_text)
+                dur = float(sample.duration)
+                results.append(
+                    PredictionResult(
+                        id=sample.id,
+                        text=cleaned,
+                        raw_text=raw_text,
+                        audio_duration_sec=dur,
+                        infer_time_sec=elapsed,
+                        rtf=elapsed / max(dur, 1e-6) if dur > 0 else 0.0,
+                        prompt=sample.prompt,
+                        audio_path=str(mix_path),
+                    )
+                )
         return results
 
 
@@ -183,10 +233,16 @@ class HFWhisperBaselinePredictor(BaseExternalPredictor):
         durs: List[float] = []
         paths: List[Optional[str]] = []
         for s in samples:
-            mix_path = (s.metadata or {}).get("mix_audio_path") or s.audio_path
+            meta = s.metadata or {}
+            mix_path = meta.get("mix_audio_path") or s.audio_path
             if not mix_path:
                 raise ValueError(f"Sample '{s.id}' is missing mix_audio_path / audio_path.")
-            wav, dur = self.processor.load_audio(mix_path)
+            wav, dur = self.processor.load_audio(
+                mix_path,
+                start_sec=meta.get("start"),
+                end_sec=meta.get("end"),
+                channel=meta.get("channel"),
+            )
             wavs.append(wav.numpy())
             durs.append(dur if s.duration <= 0 else float(s.duration))
             paths.append(str(mix_path))
@@ -272,26 +328,39 @@ class QwenASRBaselinePredictor(BaseExternalPredictor):
     ) -> List[PredictionResult]:
         if not samples:
             return []
-        paths = [
+        raw_paths = [
             str((s.metadata or {}).get("mix_audio_path") or s.audio_path)
             for s in samples
         ]
-        if self.device.type == "cuda":
-            torch.cuda.synchronize(self.device)
-        t0 = time.perf_counter()
-        transcribe_kwargs: Dict[str, Any] = {"audio": paths}
-        if self.language:
-            transcribe_kwargs["language"] = self.language
-        outs = self.model.transcribe(**transcribe_kwargs)
-        if not isinstance(outs, (list, tuple)):
-            outs = [outs]
-        if self.device.type == "cuda":
-            torch.cuda.synchronize(self.device)
-        elapsed = time.perf_counter() - t0
-        per_sample = elapsed / len(samples)
+        with tempfile.TemporaryDirectory(prefix="qwen_asr_eval_") as tmp_root:
+            tmp_dir = Path(tmp_root)
+            eff_paths = [
+                self._materialize_audio_path(
+                    raw_p,
+                    start_sec=(s.metadata or {}).get("start"),
+                    end_sec=(s.metadata or {}).get("end"),
+                    channel=(s.metadata or {}).get("channel"),
+                    tmp_dir=tmp_dir,
+                    tag=f"mix_{idx}",
+                )
+                for idx, (s, raw_p) in enumerate(zip(samples, raw_paths))
+            ]
+            if self.device.type == "cuda":
+                torch.cuda.synchronize(self.device)
+            t0 = time.perf_counter()
+            transcribe_kwargs: Dict[str, Any] = {"audio": eff_paths}
+            if self.language:
+                transcribe_kwargs["language"] = self.language
+            outs = self.model.transcribe(**transcribe_kwargs)
+            if not isinstance(outs, (list, tuple)):
+                outs = [outs]
+            if self.device.type == "cuda":
+                torch.cuda.synchronize(self.device)
+            elapsed = time.perf_counter() - t0
+            per_sample = elapsed / len(samples)
 
         results: List[PredictionResult] = []
-        for s, out, path in zip(samples, outs, paths):
+        for s, out, path in zip(samples, outs, raw_paths):
             raw_text = str(getattr(out, "text", out) or "").strip()
             dur = float(s.duration)
             results.append(
