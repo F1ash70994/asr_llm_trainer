@@ -432,6 +432,143 @@ def _extract_segment_wav(
             return buf.getvalue(), "audio/wav", fname
 
 
+def _encode_mono_preview_and_peaks(
+    mono: Any,
+    sr: int,
+    *,
+    num_bars: int = 260,
+    prefer_compress: bool = True,
+) -> Tuple[bytes, str, Optional[str], Optional[float]]:
+    """Compute 260-bar waveform peaks and encode mono float32 audio once to compact 16kHz MP3/FLAC/WAV."""
+    import numpy as np
+    import soundfile as sf
+
+    n_samples = int(mono.shape[0])
+    if sr <= 0 or n_samples <= 0:
+        return b"", "audio/wav", None, 0.0
+
+    duration_sec = round(n_samples / float(sr), 3)
+
+    # 1. Fast vectorized peak envelope (<0.5ms)
+    usable = (n_samples // num_bars) * num_bars
+    if usable >= num_bars:
+        blocks = np.abs(mono[:usable]).reshape(num_bars, -1)
+        if blocks.shape[1] > 128:
+            blocks = blocks[:, :: (blocks.shape[1] // 128)]
+        peaks = blocks.max(axis=1)
+    else:
+        peaks = np.abs(mono)
+        if peaks.shape[0] < num_bars:
+            peaks = np.interp(
+                np.linspace(0, max(0, peaks.shape[0] - 1), num_bars),
+                np.arange(peaks.shape[0]),
+                peaks,
+            )
+    max_v = float(peaks.max()) if peaks.size else 0.0
+    if max_v > 1e-4:
+        peaks = peaks / max_v
+    peaks_u8 = np.clip(np.round(peaks * 255.0), 0, 255).astype(np.uint8)
+    peaks_b64 = base64.b64encode(peaks_u8.tobytes()).decode("ascii")
+
+    # 2. Downsample high-SR (>22kHz) to 16kHz mono for fast SSH preview
+    enc_mono = mono
+    enc_sr = int(sr)
+    if enc_sr > 22050:
+        if enc_sr % 16000 == 0:
+            enc_mono = enc_mono[:: enc_sr // 16000]
+            enc_sr = 16000
+        else:
+            new_len = max(1, int(round(n_samples * 16000.0 / enc_sr)))
+            enc_mono = np.interp(
+                np.linspace(0, n_samples - 1, new_len),
+                np.arange(n_samples),
+                enc_mono,
+            ).astype(np.float32)
+            enc_sr = 16000
+
+    # 3. Single-pass encode to compact MP3 (or FLAC / WAV fallback)
+    if prefer_compress:
+        for fmt, subtype, cand_mime in (
+            ("MP3", None, "audio/mpeg"),
+            ("FLAC", "PCM_16", "audio/flac"),
+        ):
+            try:
+                buf = io.BytesIO()
+                if subtype:
+                    sf.write(buf, enc_mono, enc_sr, format=fmt, subtype=subtype)
+                else:
+                    sf.write(buf, enc_mono, enc_sr, format=fmt)
+                cand = buf.getvalue()
+                if cand:
+                    return cand, cand_mime, peaks_b64, duration_sec
+            except Exception:
+                continue
+
+    buf = io.BytesIO()
+    sf.write(buf, enc_mono, enc_sr, format="WAV", subtype="PCM_16")
+    return buf.getvalue(), "audio/wav", peaks_b64, duration_sec
+
+
+def _concat_ref_and_mix_preview(
+    cache_id: str,
+    ref_bytes: bytes,
+    mix_bytes: bytes,
+    *,
+    silence_sec: float = 1.0,
+    num_bars: int = 260,
+) -> Tuple[bytes, str, Optional[str], Optional[float]]:
+    """Single-pass decode -> 16kHz mono concat [ref + 1s silence + mix] -> peaks -> compact MP3/FLAC.
+
+    Eliminates redundant intermediate WAV encode + second decode in `_prepare_preview_audio`,
+    and caches the finished preview in `_PREVIEW_CACHE`.
+    """
+    ckey = (cache_id, len(ref_bytes) ^ (len(mix_bytes) << 1))
+    with _PREVIEW_CACHE_LOCK:
+        cached = _PREVIEW_CACHE.get(ckey)
+        if cached is not None:
+            _PREVIEW_CACHE.move_to_end(ckey)
+            return cached
+
+    import numpy as np
+    import soundfile as sf
+
+    ref_arr, ref_sr = sf.read(io.BytesIO(ref_bytes), dtype="float32", always_2d=False)
+    mix_arr, mix_sr = sf.read(io.BytesIO(mix_bytes), dtype="float32", always_2d=False)
+    ref_mono = ref_arr.mean(axis=1) if ref_arr.ndim == 2 else ref_arr
+    mix_mono = mix_arr.mean(axis=1) if mix_arr.ndim == 2 else mix_arr
+
+    # Target 16kHz for fast preview if source is high-SR (>22kHz), otherwise keep mix_sr
+    target_sr = 16000 if int(mix_sr) > 22050 else int(mix_sr)
+
+    def _resample_fast(arr: Any, src_sr: int, dst_sr: int) -> Any:
+        if src_sr == dst_sr or arr.size <= 1:
+            return arr.astype(np.float32, copy=False)
+        if src_sr > dst_sr and src_sr % dst_sr == 0:
+            return arr[:: src_sr // dst_sr].astype(np.float32, copy=False)
+        new_len = max(1, int(round(arr.shape[0] * float(dst_sr) / float(src_sr))))
+        return np.interp(
+            np.linspace(0, arr.shape[0] - 1, new_len),
+            np.arange(arr.shape[0]),
+            arr,
+        ).astype(np.float32)
+
+    ref_mono = _resample_fast(ref_mono, int(ref_sr), target_sr)
+    mix_mono = _resample_fast(mix_mono, int(mix_sr), target_sr)
+    sil = np.zeros(max(0, int(round(silence_sec * target_sr))), dtype=np.float32)
+    combined = np.concatenate([ref_mono, sil, mix_mono], axis=0)
+    peak = float(np.max(np.abs(combined))) if combined.size else 0.0
+    if peak > 0.99:
+        combined = combined * (0.99 / peak)
+
+    res = _encode_mono_preview_and_peaks(combined, target_sr, num_bars=num_bars, prefer_compress=True)
+    with _PREVIEW_CACHE_LOCK:
+        _PREVIEW_CACHE[ckey] = res
+        _PREVIEW_CACHE.move_to_end(ckey)
+        while len(_PREVIEW_CACHE) > _PREVIEW_CACHE_MAX:
+            _PREVIEW_CACHE.popitem(last=False)
+    return res
+
+
 def _concat_ref_and_mix_wav_bytes(
     ref_bytes: bytes,
     mix_bytes: bytes,
@@ -861,6 +998,7 @@ class MultiAudioResolver:
         *,
         audio_path_hint: Optional[str] = None,
         run_id_hint: Optional[str] = None,
+        allow_lazy_hf: bool = True,
     ) -> Tuple[bytes, str, str]:
         """Return ``(raw_bytes, mime_type, download_filename)`` for ``sample_id``."""
         cache_key = (sample_id, audio_path_hint or "")
@@ -869,7 +1007,10 @@ class MultiAudioResolver:
             return cached
 
         result = self._load_audio_bytes(
-            sample_id, audio_path_hint=audio_path_hint, run_id_hint=run_id_hint
+            sample_id,
+            audio_path_hint=audio_path_hint,
+            run_id_hint=run_id_hint,
+            allow_lazy_hf=allow_lazy_hf,
         )
         self._cache_put(cache_key, result)
         return result
@@ -976,11 +1117,16 @@ class MultiAudioResolver:
         candidates.sort(key=lambda x: x[0])
 
         with self._lazy_lock:
+            t_lazy_start = time.monotonic()
+            indexed_this_call = 0
             for _, ds_id, sub, sp in candidates:
+                if indexed_this_call >= 4 or (time.monotonic() - t_lazy_start) >= 4.0:
+                    break
                 key = (ds_id, sub, sp)
                 if key in self._lazy_indexed_keys:
                     continue
                 self._lazy_indexed_keys.add(key)
+                indexed_this_call += 1
                 try:
                     entry = self.ds_explorer._get_hf_split(ds_id, sub, sp)
                     src = _HFSourceIndex(
@@ -1007,6 +1153,7 @@ class MultiAudioResolver:
         *,
         audio_path_hint: Optional[str] = None,
         run_id_hint: Optional[str] = None,
+        allow_lazy_hf: bool = True,
     ) -> Tuple[bytes, str, str]:
         # 1. Direct local file path from eval_results.jsonl
         local_file = self._resolve_local_file(audio_path_hint)
@@ -1034,12 +1181,13 @@ class MultiAudioResolver:
             if hit is not None:
                 return hit
 
-        # 4. Lazy fallback: search HF test/dev splits under --datasets_dir on demand (no --eval_data needed!)
-        lazy_hit = self._lazy_find_in_ds_explorer(
-            sample_id, audio_path_hint=audio_path_hint, run_id_hint=run_id_hint
-        )
-        if lazy_hit is not None:
-            return lazy_hit
+        # 4. Lazy fallback: search HF test/dev splits under --datasets_dir on demand (bounded to 4s)
+        if allow_lazy_hf:
+            lazy_hit = self._lazy_find_in_ds_explorer(
+                sample_id, audio_path_hint=audio_path_hint, run_id_hint=run_id_hint
+            )
+            if lazy_hit is not None:
+                return lazy_hit
 
         raise FileNotFoundError(
             f"Audio not found for id='{sample_id}'. "
@@ -1279,6 +1427,62 @@ class EvalRunManager:
             "results_path": str(meta["results_path"]),
         }
 
+    def _resolve_eval_audio_or_segment(
+        self,
+        sample_id: str,
+        *,
+        audio_path_hint: Optional[str],
+        run_id: Optional[str],
+        seg_spec: Optional[Dict[str, Any]] = None,
+        allow_lazy_hf: bool = True,
+    ) -> Tuple[bytes, str, str]:
+        """Resolve an eval audio clip, using zero-copy seek slicing when start/end timestamps exist."""
+        if audio_path_hint:
+            local_file = self.audio_resolver._resolve_local_file(str(audio_path_hint))
+            if local_file is not None and seg_spec is not None:
+                cache_key = (
+                    f"{sample_id}__seg_{seg_spec['start']:.3f}_{seg_spec['end']:.3f}_{seg_spec.get('channel')}",
+                    str(local_file),
+                )
+                cached = self.audio_resolver._cache_get(cache_key)
+                if cached is not None:
+                    return cached
+                sliced = _extract_segment_wav(
+                    local_file, seg_spec["start"], seg_spec["end"], seg_spec.get("channel")
+                )
+                self.audio_resolver._cache_put(cache_key, sliced)
+                return sliced
+        return self.audio_resolver.get_audio_bytes(
+            sample_id,
+            audio_path_hint=audio_path_hint,
+            run_id_hint=run_id,
+            allow_lazy_hf=allow_lazy_hf,
+        )
+
+    @staticmethod
+    def _extract_eval_seg_specs(
+        rec: Optional[Mapping[str, Any]],
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+        """Extract optional (mix_seg, ref_seg) from eval record & its metadata."""
+        if not rec:
+            return None, None
+        meta = rec.get("metadata") or {}
+        # Check explicit mix_start/mix_end first, then generic start/end on meta or rec
+        mix_seg: Optional[Dict[str, Any]] = None
+        ms = _parse_optional_float(meta.get("mix_start"))
+        me = _parse_optional_float(meta.get("mix_end"))
+        if ms is not None and me is not None and me > ms:
+            mix_seg = {"start": ms, "end": me, "channel": meta.get("mix_channel", meta.get("channel"))}
+        if mix_seg is None:
+            mix_seg = _extract_segment_spec(meta) or _extract_segment_spec(rec)
+
+        ref_seg: Optional[Dict[str, Any]] = None
+        rs = _parse_optional_float(meta.get("ref_start"))
+        re_ = _parse_optional_float(meta.get("ref_end"))
+        if rs is not None and re_ is not None and re_ > rs:
+            ref_seg = {"start": rs, "end": re_, "channel": meta.get("ref_channel")}
+        return mix_seg, ref_seg
+
     def get_audio_bytes(
         self,
         sample_id: str,
@@ -1286,6 +1490,7 @@ class EvalRunManager:
         run_id: Optional[str] = None,
         audio_mode: str = "auto",
     ) -> Tuple[bytes, str, str]:
+        rec: Optional[Mapping[str, Any]] = None
         audio_path_hint: Optional[str] = None
         ref_path_hint: Optional[str] = None
         if self._runs:
@@ -1296,29 +1501,96 @@ class EvalRunManager:
                 audio_path_hint = meta.get("mix_audio_path") or rec.get("audio_path")
                 ref_path_hint = meta.get("ref_audio_path")
 
+        mix_seg, ref_seg = self._extract_eval_seg_specs(rec)
         mode = str(audio_mode or "auto").lower()
         if ref_path_hint and mode in {"auto", "concat", "ref"}:
             if mode == "ref":
-                return self.audio_resolver.get_audio_bytes(
-                    f"{sample_id}__ref", audio_path_hint=str(ref_path_hint)
+                return self._resolve_eval_audio_or_segment(
+                    f"{sample_id}__ref",
+                    audio_path_hint=str(ref_path_hint),
+                    run_id=run_id,
+                    seg_spec=ref_seg,
+                    allow_lazy_hf=False,
                 )
             # mode in {"auto", "concat"}: return [ref_audio + 1.0s silence + mix_audio]
             try:
-                ref_bytes, _, _ = self.audio_resolver.get_audio_bytes(
-                    f"{sample_id}__ref", audio_path_hint=str(ref_path_hint)
+                ref_bytes, _, _ = self._resolve_eval_audio_or_segment(
+                    f"{sample_id}__ref",
+                    audio_path_hint=str(ref_path_hint),
+                    run_id=run_id,
+                    seg_spec=ref_seg,
+                    allow_lazy_hf=False,
                 )
-                mix_bytes, _, _ = self.audio_resolver.get_audio_bytes(
-                    sample_id, audio_path_hint=audio_path_hint
+                mix_bytes, _, _ = self._resolve_eval_audio_or_segment(
+                    sample_id,
+                    audio_path_hint=audio_path_hint,
+                    run_id=run_id,
+                    seg_spec=mix_seg,
+                    allow_lazy_hf=not bool(audio_path_hint and ("/" in str(audio_path_hint) or "\\" in str(audio_path_hint))),
                 )
                 wav_bytes, wav_mime = _concat_ref_and_mix_wav_bytes(ref_bytes, mix_bytes, silence_sec=1.0)
                 return wav_bytes, wav_mime, f"{Path(sample_id).stem}_ref_1s_mix.wav"
-            except Exception:
-                # Fallback gracefully to mix_audio if ref_audio cannot be loaded
-                pass
+            except Exception as exc:
+                print(f"[AudioDemo] concat ref+mix failed for {sample_id}, falling back to mix: {exc}")
 
-        return self.audio_resolver.get_audio_bytes(
-            sample_id, audio_path_hint=audio_path_hint, run_id_hint=run_id
+        return self._resolve_eval_audio_or_segment(
+            sample_id,
+            audio_path_hint=audio_path_hint,
+            run_id=run_id,
+            seg_spec=mix_seg,
+            allow_lazy_hf=True,
         )
+
+    def get_preview_audio(
+        self,
+        sample_id: str,
+        *,
+        run_id: Optional[str] = None,
+        audio_mode: str = "auto",
+    ) -> Tuple[bytes, str, str, Optional[str], Optional[float]]:
+        """Fast single-pass preview path for `/api/audio` (avoids double decode/encode on ref+1s+mix)."""
+        rec: Optional[Mapping[str, Any]] = None
+        audio_path_hint: Optional[str] = None
+        ref_path_hint: Optional[str] = None
+        if self._runs:
+            _, _, by_id = self._get_run_records(run_id)
+            rec = by_id.get(sample_id)
+            if rec is not None:
+                meta = rec.get("metadata") or {}
+                audio_path_hint = meta.get("mix_audio_path") or rec.get("audio_path")
+                ref_path_hint = meta.get("ref_audio_path")
+
+        mix_seg, ref_seg = self._extract_eval_seg_specs(rec)
+        mode = str(audio_mode or "auto").lower()
+        cache_id = f"eval:{run_id}:{sample_id}:{mode}"
+
+        if ref_path_hint and mode in {"auto", "concat"}:
+            try:
+                ref_bytes, _, _ = self._resolve_eval_audio_or_segment(
+                    f"{sample_id}__ref",
+                    audio_path_hint=str(ref_path_hint),
+                    run_id=run_id,
+                    seg_spec=ref_seg,
+                    allow_lazy_hf=False,
+                )
+                mix_bytes, _, _ = self._resolve_eval_audio_or_segment(
+                    sample_id,
+                    audio_path_hint=audio_path_hint,
+                    run_id=run_id,
+                    seg_spec=mix_seg,
+                    allow_lazy_hf=not bool(audio_path_hint and ("/" in str(audio_path_hint) or "\\" in str(audio_path_hint))),
+                )
+                out_bytes, out_mime, peaks_b64, dur_sec = _concat_ref_and_mix_preview(
+                    cache_id, ref_bytes, mix_bytes, silence_sec=1.0
+                )
+                ext = ".mp3" if out_mime == "audio/mpeg" else (".flac" if out_mime == "audio/flac" else ".wav")
+                return out_bytes, out_mime, f"{Path(sample_id).stem}_ref_1s_mix{ext}", peaks_b64, dur_sec
+            except Exception as exc:
+                print(f"[AudioDemo] fast preview concat failed for {sample_id}, falling back to mix: {exc}")
+
+        data, mime, fname = self.get_audio_bytes(sample_id, run_id=run_id, audio_mode=mode)
+        out_bytes, out_mime, peaks_b64, dur_sec = _prepare_preview_audio(cache_id, data, mime)
+        return out_bytes, out_mime, fname, peaks_b64, dur_sec
 
 
 class DatasetExplorerManager:
@@ -6119,6 +6391,42 @@ def make_handler(manager: Optional[EvalRunManager], ds_explorer: DatasetExplorer
                 if not sample_id:
                     self._send_json({"error": "Missing 'id' query parameter."}, status=HTTPStatus.BAD_REQUEST)
                     return
+                t0 = time.monotonic()
+                cache_header = ("Cache-Control", "private, max-age=3600")
+                range_header = self.headers.get("Range")
+
+                # Fast single-pass preview path (non-download, non-Range) — avoids double decode/encode!
+                if not download and not (range_header and range_header.startswith("bytes=")):
+                    try:
+                        out_bytes, out_mime, fname, peaks_b64, dur_sec = manager.get_preview_audio(
+                            sample_id, run_id=run_id, audio_mode=audio_mode
+                        )
+                    except FileNotFoundError as exc:
+                        self._send_json({"error": str(exc)}, status=HTTPStatus.NOT_FOUND)
+                        return
+                    except Exception as exc:
+                        self._send_json({"error": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+                        return
+                    srv_ms = int(round((time.monotonic() - t0) * 1000))
+                    headers: List[Tuple[str, str]] = [
+                        ("Accept-Ranges", "bytes"),
+                        cache_header,
+                        ("X-Server-Ms", str(srv_ms)),
+                    ]
+                    if peaks_b64:
+                        headers.append(("X-Wave-Peaks", peaks_b64))
+                    if dur_sec is not None:
+                        headers.append(("X-Wave-Duration", str(dur_sec)))
+                    self._send_bytes(
+                        out_bytes,
+                        content_type=out_mime,
+                        status=HTTPStatus.OK,
+                        compress=(out_mime == "audio/wav"),
+                        compress_level=1,
+                        extra_headers=headers,
+                    )
+                    return
+
                 try:
                     data, mime, fname = manager.get_audio_bytes(
                         sample_id, run_id=run_id, audio_mode=audio_mode
@@ -6131,8 +6439,6 @@ def make_handler(manager: Optional[EvalRunManager], ds_explorer: DatasetExplorer
                     return
 
                 total = len(data)
-                cache_header = ("Cache-Control", "private, max-age=3600")
-                range_header = self.headers.get("Range")
                 if range_header and range_header.startswith("bytes=") and not download:
                     range_spec = range_header[len("bytes=") :].split(",")[0].strip()
                     start_s, _, end_s = range_spec.partition("-")
@@ -6158,29 +6464,12 @@ def make_handler(manager: Optional[EvalRunManager], ds_explorer: DatasetExplorer
                     )
                     return
 
-                headers: List[Tuple[str, str]] = [("Accept-Ranges", "bytes"), cache_header]
+                headers = [("Accept-Ranges", "bytes"), cache_header]
                 if download:
                     safe_name = urllib.parse.quote(fname)
                     headers.append(("Content-Disposition", f"attachment; filename*=UTF-8''{safe_name}"))
                     self._send_bytes(data, content_type=mime, status=HTTPStatus.OK, extra_headers=headers)
                     return
-
-                out_bytes, out_mime, peaks_b64, dur_sec = _prepare_preview_audio(
-                    f"eval:{run_id}:{sample_id}:{audio_mode}", data, mime
-                )
-                if peaks_b64:
-                    headers.append(("X-Wave-Peaks", peaks_b64))
-                if dur_sec is not None:
-                    headers.append(("X-Wave-Duration", str(dur_sec)))
-                self._send_bytes(
-                    out_bytes,
-                    content_type=out_mime,
-                    status=HTTPStatus.OK,
-                    compress=(out_mime == "audio/wav"),
-                    compress_level=1,
-                    extra_headers=headers,
-                )
-                return
 
             self._send_json({"error": "Not Found"}, status=HTTPStatus.NOT_FOUND)
 
