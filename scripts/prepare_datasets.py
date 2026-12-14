@@ -4,23 +4,30 @@ r"""Reproducible Open-Source ASR Dataset Registry, Downloader, Manifest Builder 
 Designed so you only need to back up this single script (committed in git) rather than
 hundreds of GB of raw open-source audio. On a fresh server, run:
 
+    # 0. Load your isolated terminal environment first (on shared multi-user container)
+    source /mnt/yanshuchang/lizhou/my_env.sh
+
     # 1. Inspect all registered datasets and current status on disk
     python scripts/prepare_datasets.py list
-    python scripts/prepare_datasets.py verify --data_root /lizhou/data
+    python scripts/prepare_datasets.py verify
 
     # 2. Download + extract + build manifests + verify selected (or all) datasets
-    python scripts/prepare_datasets.py all --data_root /lizhou/data \
+    #    Defaults: --root_dir /mnt/yanshuchang/lizhou
+    #      -> --data_root   /mnt/yanshuchang/lizhou/data
+    #      -> --models_root /mnt/yanshuchang/lizhou/models
+    #      -> --cache_root  /mnt/yanshuchang/lizhou/cache  (isolated HF/XDG cache, never touches /root)
+    python scripts/prepare_datasets.py all \
       --datasets aishell1_full magicdata magicdata_ramc aishell4 librispeech voxpopuli fleurs
 
     # 3. Run individual stages (supports resume via aria2c -c / wget -c / HF snapshot_download)
-    python scripts/prepare_datasets.py download --data_root /lizhou/data --datasets magicdata aishell4 --mirror elda
-    python scripts/prepare_datasets.py extract  --data_root /lizhou/data --datasets magicdata aishell4
-    python scripts/prepare_datasets.py manifest --data_root /lizhou/data --datasets magicdata aishell4
-    python scripts/prepare_datasets.py verify   --data_root /lizhou/data
+    python scripts/prepare_datasets.py download --datasets magicdata aishell4 --mirror elda
+    python scripts/prepare_datasets.py extract  --datasets magicdata aishell4
+    python scripts/prepare_datasets.py manifest --datasets magicdata aishell4
+    python scripts/prepare_datasets.py verify
 
     # Optional: use HuggingFace mirror in mainland China
     HF_ENDPOINT=https://hf-mirror.com python scripts/prepare_datasets.py download \
-      --data_root /lizhou/data --datasets librispeech voxpopuli fleurs aishell1_hf
+      --datasets librispeech voxpopuli fleurs aishell1_hf
 
 Note:
   - Non-public / custom folders (e.g. ``WSC-Train``) are marked ``manual`` and must be
@@ -42,6 +49,46 @@ from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+
+DEFAULT_ROOT_DIR = Path("/mnt/yanshuchang/lizhou")
+
+
+def _is_under_shared_root_home(path_str: str) -> bool:
+    """Return True if ``path_str`` points inside ``/root`` (shared container home)."""
+    try:
+        p = Path(path_str).expanduser().resolve()
+        return p == Path("/root") or Path("/root") in p.parents
+    except Exception:
+        return path_str.rstrip("/") == "/root" or path_str.startswith("/root/")
+
+
+def _configure_isolated_env(
+    cache_root: Path,
+    *,
+    force: bool = False,
+    create_dirs: bool = False,
+) -> Dict[str, str]:
+    """Isolate HuggingFace and XDG caches under ``cache_root`` so shared ``/root`` is never touched."""
+    hf_home = cache_root / "huggingface"
+    targets: Dict[str, Path] = {
+        "HF_HOME": hf_home,
+        "HF_HUB_CACHE": hf_home / "hub",
+        "HUGGINGFACE_HUB_CACHE": hf_home / "hub",
+        "HF_DATASETS_CACHE": cache_root / "hf_datasets",
+        "HF_MODULES_CACHE": hf_home / "modules",
+        "HF_XET_CACHE": hf_home / "xet",
+        "XDG_CACHE_HOME": cache_root / "xdg",
+    }
+    effective: Dict[str, str] = {}
+    for key, default_path in targets.items():
+        cur = os.environ.get(key)
+        if force or not cur or _is_under_shared_root_home(cur):
+            os.environ[key] = str(default_path)
+        effective[key] = os.environ[key]
+        if create_dirs:
+            Path(effective[key]).mkdir(parents=True, exist_ok=True)
+    return effective
 
 
 def _configure_hf_fast_download() -> None:
@@ -394,6 +441,7 @@ def _download_url(url: str, dest_dir: Path, filename: str, connections: int = 16
         _run_cmd(
             [
                 "aria2c",
+                "--no-conf=true",
                 "-c",
                 "-x",
                 str(connections),
@@ -410,7 +458,7 @@ def _download_url(url: str, dest_dir: Path, filename: str, connections: int = 16
             ]
         )
     elif shutil.which("wget"):
-        _run_cmd(["wget", "-c", "-O", str(target), url])
+        _run_cmd(["wget", "--no-config", "--no-hsts", "-c", "-O", str(target), url])
     else:
         raise RuntimeError("Neither `aria2c` nor `wget` found in PATH.")
     return target
@@ -840,7 +888,13 @@ def _build_fleurs_from_hf(ds_dir: Path) -> None:
     wav_root.mkdir(parents=True, exist_ok=True)
 
     for hf_split, out_name in (("train", "en_us_train"), ("validation", "en_us_dev")):
-        ds = datasets.load_dataset("google/fleurs", "en_us", split=hf_split, trust_remote_code=True)
+        ds = datasets.load_dataset(
+            "google/fleurs",
+            "en_us",
+            split=hf_split,
+            trust_remote_code=True,
+            cache_dir=os.environ.get("HF_DATASETS_CACHE"),
+        )
         out_path = out_dir / f"{out_name}.jsonl"
         cnt = 0
         with out_path.open("w", encoding="utf-8") as fout:
@@ -1353,16 +1407,35 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help="Pipeline stage to run.",
     )
     parser.add_argument(
+        "--root_dir",
+        type=Path,
+        default=DEFAULT_ROOT_DIR,
+        help=(
+            f"User-isolated root directory (default: {DEFAULT_ROOT_DIR}). "
+            "Derives default --data_root (<root>/data), --models_root (<root>/models), "
+            "and --cache_root (<root>/cache)."
+        ),
+    )
+    parser.add_argument(
         "--data_root",
         type=Path,
-        default=Path("/lizhou/data"),
-        help="Root directory holding all datasets (default: /lizhou/data).",
+        default=None,
+        help=f"Root directory holding all datasets (default: <root_dir>/data, i.e. {DEFAULT_ROOT_DIR / 'data'}).",
     )
     parser.add_argument(
         "--models_root",
         type=Path,
-        default=Path("/lizhou/models"),
-        help="Root directory holding all pretrained models (default: /lizhou/models).",
+        default=None,
+        help=f"Root directory holding all pretrained models (default: <root_dir>/models, i.e. {DEFAULT_ROOT_DIR / 'models'}).",
+    )
+    parser.add_argument(
+        "--cache_root",
+        type=Path,
+        default=None,
+        help=(
+            f"Isolated cache directory for HF/XDG caches (default: <root_dir>/cache, i.e. {DEFAULT_ROOT_DIR / 'cache'}). "
+            "Prevents writing into shared /root/.cache."
+        ),
     )
     parser.add_argument(
         "--datasets",
@@ -1411,17 +1484,31 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         default=None,
         help="Optional HF allow_patterns override for amphion/Emilia-Dataset (e.g. 'Emilia/ZH/ZH-B0000*.tar').",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    args.explicit_cache_root = args.cache_root is not None
+    if args.data_root is None:
+        args.data_root = args.root_dir / "data"
+    if args.models_root is None:
+        args.models_root = args.root_dir / "models"
+    if args.cache_root is None:
+        args.cache_root = args.root_dir / "cache"
+    return args
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parse_args(argv)
+    _configure_isolated_env(
+        args.cache_root,
+        force=args.explicit_cache_root,
+        create_dirs=args.action in ("download", "manifest", "all"),
+    )
     selected_ds = _resolve_selected(args.datasets)
     selected_models = _resolve_selected_models(args.models)
 
     if args.action == "list":
+        print(f"=== Isolated Paths (root={args.root_dir}, cache={args.cache_root}) ===")
         if selected_ds:
-            print("=== Datasets (--data_root /lizhou/data) ===")
+            print(f"=== Datasets (--data_root {args.data_root}) ===")
             print(f"{'KEY':16s} {'DIR':18s} {'TYPE':12s} {'SIZE':30s} DESCRIPTION")
             print("-" * 120)
             for spec in selected_ds:
@@ -1430,7 +1517,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     f"{spec.approx_size:30s} {spec.description}"
                 )
         if selected_models:
-            print("\n=== Pretrained Models (--models_root /lizhou/models) ===")
+            print(f"\n=== Pretrained Models (--models_root {args.models_root}) ===")
             print(f"{'KEY':22s} {'DIR':32s} {'HF_REPO':36s} {'SIZE':10s} DESCRIPTION")
             print("-" * 125)
             for mspec in selected_models:
