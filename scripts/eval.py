@@ -57,7 +57,7 @@ def parse_args() -> argparse.Namespace:
         "--baseline",
         type=str,
         default=None,
-        help="Optional external baseline predictor: cocktailasr1 | whisper | qwen3_asr.",
+        help="Optional external baseline predictor: cocktailasr1 | cocktailasr1_batch | whisper | qwen3_asr.",
     )
     parser.add_argument(
         "--baseline_model_id",
@@ -180,7 +180,8 @@ def _parse_field_map(pairs: list[str]) -> Dict[str, str]:
 
 def main() -> None:
     args = parse_args()
-    init_distributed(backend="auto")
+    # Long CoT generation can leave ranks finishing far apart; give the final all_gather ample headroom.
+    init_distributed(backend="auto", timeout_minutes=240)
 
     try:
         setup_logging()

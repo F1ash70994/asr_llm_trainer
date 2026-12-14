@@ -197,6 +197,190 @@ class CocktailASR1Predictor(BaseExternalPredictor):
         return results
 
 
+class CocktailASR1BatchPredictor(CocktailASR1Predictor):
+    """Batched-generation wrapper for Xiaomi-CocktailASR-1 that mirrors ``MicAsrModel.transcribe_prepared``.
+
+    Design (driven by the official ``modeling_mic_asr.py``):
+        1. Waveform layout: per-sample ``model._feature_extractor.prepare_audio(target, ref)`` in the
+           exact same order as the serial path, so the global ``random`` state used for ref cropping
+           is consumed identically.
+        2. Data2Vec2 encoder + adapter: run **per sample**, because ``AltAttention`` ignores
+           ``padding_mask`` (padded frames would leak into attention and change the embeddings).
+        3. Qwen3 generation: **batched**, left-padded. Padding uses ``audio_token_index`` (already
+           present in every row) instead of ``pad_token_id`` (151643 == ``<|endoftext|>`` == EOS), so
+           ``repetition_penalty`` penalizes exactly the same token set as the serial path. Padded
+           positions receive dummy zero embeddings and ``attention_mask = 0``.
+    """
+
+    def _encode_prepared(self, waveform: Any) -> torch.Tensor:
+        """Replicates the encoder part of ``transcribe_prepared`` for one waveform -> ``[T_audio, D]``."""
+        m = self.model
+        enc_param = next(m.audio_encoder.parameters())
+        device = enc_param.device
+        dtype = enc_param.dtype
+        if not torch.is_tensor(waveform):
+            waveform = m._feature_extractor._load(waveform)
+        audio = waveform.to(device=device, dtype=dtype).unsqueeze(0)
+        audio_lengths = torch.tensor([audio.shape[1]], dtype=torch.int32, device=device)
+        seq_range = torch.arange(0, audio.shape[1], dtype=torch.int32, device=device)
+        d2v2_mask = (seq_range.unsqueeze(0) >= audio_lengths.unsqueeze(-1)).long()
+        audio_embeds, x_lens = m.audio_encoder(audio, d2v2_mask)
+        seq_len = int(x_lens[0].item()) if x_lens is not None else int(audio_embeds.shape[1])
+        return audio_embeds[0, :seq_len, :]
+
+    def _generate_batch(
+        self,
+        embeds_list: List[torch.Tensor],
+        prompt_ids: List[int],
+        max_new_tokens: int,
+    ) -> List[str]:
+        m = self.model
+        cfg = m.config
+        embed_weight = getattr(m.model.embed_tokens, "weight", None)
+        device = embed_weight.device if embed_weight is not None else m.device
+        audio_tok = int(cfg.audio_token_index)
+        n_prompt = len(prompt_ids)
+        lens = [int(e.shape[0]) + n_prompt for e in embeds_list]
+        max_len = max(lens)
+        bsz = len(embeds_list)
+
+        input_ids = torch.full((bsz, max_len), audio_tok, dtype=torch.long, device=device)
+        attention_mask = torch.zeros((bsz, max_len), dtype=torch.long, device=device)
+        prompt_t = torch.tensor(prompt_ids, dtype=torch.long, device=device)
+        flat_chunks: List[torch.Tensor] = []
+        for i, emb in enumerate(embeds_list):
+            emb_dev = emb.to(device=device)
+            n_pad = max_len - lens[i]
+            n_aud = int(emb_dev.shape[0])
+            input_ids[i, n_pad + n_aud :] = prompt_t
+            attention_mask[i, n_pad:] = 1
+            if n_pad > 0:
+                flat_chunks.append(emb_dev.new_zeros((n_pad, emb_dev.shape[-1])))
+            flat_chunks.append(emb_dev)
+        # Row-major order matches masked_scatter fill order: [pad dummies..., audio frames...] per row.
+        audio_flat = torch.cat(flat_chunks, dim=0)
+
+        def embed_hook(module, args_tuple, output, _embeds=audio_flat, _token_id=audio_tok):
+            ids = args_tuple[0] if args_tuple else None
+            if ids is not None and ids.shape[-1] > 1:
+                audio_mask = ids == _token_id
+                if audio_mask.any():
+                    output = output.masked_scatter(
+                        audio_mask.unsqueeze(-1).expand_as(output),
+                        _embeds.to(device=output.device, dtype=output.dtype),
+                    )
+            return output
+
+        handle = m.model.embed_tokens.register_forward_hook(embed_hook)
+        try:
+            outputs = m.generate(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                max_new_tokens=max_new_tokens,
+                do_sample=False,
+                eos_token_id=cfg.eos_token_ids,
+                pad_token_id=cfg.pad_token_id,
+                repetition_penalty=cfg.repetition_penalty,
+            )
+        finally:
+            handle.remove()
+
+        gen = outputs[:, max_len:]
+        return [m.tokenizer.decode(row, skip_special_tokens=True).strip() for row in gen]
+
+    def _generate_with_oom_fallback(
+        self,
+        embeds_list: List[torch.Tensor],
+        prompt_ids: List[int],
+        max_new_tokens: int,
+    ) -> List[str]:
+        try:
+            return self._generate_batch(embeds_list, prompt_ids, max_new_tokens)
+        except torch.cuda.OutOfMemoryError:
+            if len(embeds_list) <= 1:
+                raise
+            torch.cuda.empty_cache()
+            mid = len(embeds_list) // 2
+            logger.warning("CocktailASR-1 batch OOM at bsz=%d; splitting into halves.", len(embeds_list))
+            return self._generate_with_oom_fallback(
+                embeds_list[:mid], prompt_ids, max_new_tokens
+            ) + self._generate_with_oom_fallback(embeds_list[mid:], prompt_ids, max_new_tokens)
+
+    @torch.inference_mode()
+    def predict_batch(
+        self,
+        samples: Sequence[AudioSample],
+        **gen_kwargs: Any,
+    ) -> List[PredictionResult]:
+        if not samples:
+            return []
+        m = self.model
+        cfg = m.config
+        use_cot = bool(gen_kwargs.get("cot", self.cot))
+        # Keep official defaults (256 std / 512 CoT); eval.py's --max_new_tokens would truncate CoT.
+        max_new_tokens = int(cfg.max_new_tokens_cot if use_cot else cfg.max_new_tokens)
+        prompt = cfg.prompt_cot if use_cot else cfg.prompt_standard
+        prompt_ids = m.tokenizer.encode(cfg.prompt_prefix + prompt, add_special_tokens=False)
+
+        mix_paths: List[str] = []
+        with tempfile.TemporaryDirectory(prefix="cocktail_batch_") as tmp_root:
+            tmp_dir = Path(tmp_root)
+            waveforms: List[torch.Tensor] = []
+            for idx, sample in enumerate(samples):
+                meta = sample.metadata or {}
+                mix_path = meta.get("mix_audio_path") or sample.audio_path
+                ref_path = meta.get("ref_audio_path")
+                if not mix_path:
+                    raise ValueError(f"Sample '{sample.id}' is missing mix_audio_path / audio_path.")
+                if not ref_path:
+                    raise ValueError(f"Sample '{sample.id}' is missing ref_audio_path (required by CocktailASR-1).")
+                eff_mix = self._materialize_audio_path(
+                    str(mix_path),
+                    start_sec=meta.get("start"),
+                    end_sec=meta.get("end"),
+                    channel=meta.get("channel"),
+                    tmp_dir=tmp_dir,
+                    tag=f"mix_{idx}",
+                )
+                eff_ref = self._materialize_audio_path(
+                    str(ref_path),
+                    start_sec=meta.get("ref_start"),
+                    end_sec=meta.get("ref_end"),
+                    channel=meta.get("ref_channel"),
+                    tmp_dir=tmp_dir,
+                    tag=f"ref_{idx}",
+                )
+                # Same call order as serial path -> identical global `random` consumption.
+                waveforms.append(m._feature_extractor.prepare_audio(eff_mix, eff_ref))
+                mix_paths.append(str(mix_path))
+
+        if self.device.type == "cuda":
+            torch.cuda.synchronize() if self.device_map else torch.cuda.synchronize(self.device)
+        t0 = time.perf_counter()
+        embeds_list = [self._encode_prepared(w) for w in waveforms]
+        texts = self._generate_with_oom_fallback(embeds_list, prompt_ids, max_new_tokens)
+        if self.device.type == "cuda":
+            torch.cuda.synchronize() if self.device_map else torch.cuda.synchronize(self.device)
+        per_sample = (time.perf_counter() - t0) / len(samples)
+
+        results: List[PredictionResult] = []
+        for sample, raw_text, path in zip(samples, texts, mix_paths):
+            dur = float(sample.duration)
+            results.append(
+                PredictionResult(
+                    id=sample.id,
+                    text=strip_thinking(raw_text),
+                    raw_text=raw_text,
+                    audio_duration_sec=dur,
+                    infer_time_sec=per_sample,
+                    rtf=per_sample / max(dur, 1e-6) if dur > 0 else 0.0,
+                    prompt=sample.prompt,
+                    audio_path=path,
+                )
+            )
+        return results
+
+
 class HFWhisperBaselinePredictor(BaseExternalPredictor):
     """Wrapper for HuggingFace ``openai/whisper-*`` models as standard single-speaker ASR baselines."""
 
@@ -381,6 +565,8 @@ class QwenASRBaselinePredictor(BaseExternalPredictor):
 EXTERNAL_BASELINES = {
     "cocktailasr1": CocktailASR1Predictor,
     "cocktail_asr_1": CocktailASR1Predictor,
+    "cocktailasr1_batch": CocktailASR1BatchPredictor,
+    "cocktail_asr_1_batch": CocktailASR1BatchPredictor,
     "hf_whisper": HFWhisperBaselinePredictor,
     "whisper": HFWhisperBaselinePredictor,
     "qwen3_asr": QwenASRBaselinePredictor,

@@ -79,20 +79,37 @@ def init_distributed(
         logger.warning("torch.distributed is not available; continuing in single-process mode.")
         return False
 
+    num_gpus = torch.cuda.device_count() if torch.cuda.is_available() else 0
+    local_world_size = int(os.environ.get("LOCAL_WORLD_SIZE", str(world_size)))
+    multi_proc_per_gpu = num_gpus > 0 and local_world_size > num_gpus
+
     resolved_backend = backend
     if resolved_backend is None or resolved_backend == "auto":
-        resolved_backend = "nccl" if torch.cuda.is_available() else "gloo"
+        if torch.cuda.is_available() and not multi_proc_per_gpu:
+            resolved_backend = "nccl"
+        else:
+            resolved_backend = "gloo"
 
+    gpu_id = 0
     if torch.cuda.is_available():
         local_rank = get_local_rank()
-        torch.cuda.set_device(local_rank)
+        gpu_id = local_rank % num_gpus if num_gpus > 0 else 0
+        torch.cuda.set_device(gpu_id)
+        if multi_proc_per_gpu and local_rank == 0:
+            # Intended for inference/eval only; DDP training with >1 rank per GPU will likely OOM.
+            logger.warning(
+                "Detected %d local processes on %d GPU(s); sharing GPUs round-robin with backend='%s'.",
+                local_world_size,
+                num_gpus,
+                resolved_backend,
+            )
 
     pg_kwargs: dict[str, Any] = {
         "backend": resolved_backend,
         "timeout": datetime.timedelta(minutes=timeout_minutes),
     }
     if torch.cuda.is_available() and resolved_backend == "nccl":
-        pg_kwargs["device_id"] = torch.device(f"cuda:{get_local_rank()}")
+        pg_kwargs["device_id"] = torch.device(f"cuda:{gpu_id}")
     try:
         dist.init_process_group(**pg_kwargs)
     except TypeError:

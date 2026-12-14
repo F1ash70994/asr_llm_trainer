@@ -327,3 +327,158 @@ def test_listen_demo_concat_ref_silence_mix(tmp_path: Path) -> None:
     mix_bytes, _, _ = mgr.get_audio_bytes("mix_001", run_id="zh_ts_run", audio_mode="mix")
     mix_arr, _ = sf.read(io.BytesIO(mix_bytes), dtype="float32")
     assert len(mix_arr) == int(2.0 * sr)
+
+
+def test_cocktailasr1_batch_predictor_layout_and_oom_split(tmp_path: Path) -> None:
+    """Verify left-padded audio_token layout, embed_hook scatter, and OOM auto-halving."""
+    from types import SimpleNamespace
+    import torch.nn as nn
+
+    from src.inference.external_baselines import CocktailASR1BatchPredictor
+
+    sr = 16000
+    d_model = 8
+    audio_tok = 99
+    pad_tok = 0
+    eos_toks = [1, 0]
+    prompt_tokens = [10, 11, 12]
+
+    # Write 3 WAVs of distinct lengths (with timestamps to test _materialize_audio_path too)
+    wav_paths = []
+    for idx, dur in enumerate((1.0, 2.0, 1.5)):
+        p = tmp_path / f"clip_{idx}.wav"
+        val = float(idx + 1) * 0.1
+        sf.write(str(p), np.full(int(dur * sr), val, dtype=np.float32), sr)
+        wav_paths.append(str(p))
+
+    class _FakeAudioEncoder(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.dummy = nn.Parameter(torch.zeros(1))
+
+        def forward(self, audio: torch.Tensor, d2v2_mask: torch.Tensor):
+            # 1 frame per 4000 samples so distinct wav lengths yield distinct token counts
+            t_frames = max(1, audio.shape[1] // 4000)
+            tag = float(audio.abs().mean().item())
+            embeds = torch.full((1, t_frames, d_model), tag, dtype=audio.dtype, device=audio.device)
+            lens = torch.tensor([t_frames], dtype=torch.long, device=audio.device)
+            return embeds, lens
+
+    class _FakeFeatureExtractor:
+        def prepare_audio(self, target: str, ref: str) -> torch.Tensor:
+            t_arr, _ = sf.read(target, dtype="float32")
+            r_arr, _ = sf.read(ref, dtype="float32")
+            return torch.from_numpy(np.concatenate([r_arr, t_arr]).astype(np.float32))
+
+    class _FakeTokenizer:
+        def encode(self, text: str, add_special_tokens: bool = False) -> List[int]:
+            return list(prompt_tokens)
+
+        def decode(self, ids: torch.Tensor, skip_special_tokens: bool = True) -> str:
+            vals = [int(x) for x in ids.tolist() if not (skip_special_tokens and int(x) in {pad_tok, *eos_toks})]
+            return "tok_" + "_".join(str(v) for v in vals)
+
+    class _FakeMicAsrModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.config = SimpleNamespace(
+                audio_token_index=audio_tok,
+                pad_token_id=pad_tok,
+                eos_token_ids=eos_toks,
+                repetition_penalty=1.1,
+                max_new_tokens=256,
+                max_new_tokens_cot=512,
+                prompt_standard="std",
+                prompt_cot="cot",
+                prompt_prefix="<|im_end|>",
+            )
+            self.audio_encoder = _FakeAudioEncoder()
+            self.model = SimpleNamespace(embed_tokens=nn.Embedding(128, d_model))
+            self._feature_extractor = _FakeFeatureExtractor()
+            self.tokenizer = _FakeTokenizer()
+            self.captured_calls: List[dict] = []
+            self.fail_once_bsz: int = 0
+
+        @property
+        def device(self) -> torch.device:
+            return torch.device("cpu")
+
+        def generate(self, *, input_ids, attention_mask, **kwargs):
+            bsz, max_len = input_ids.shape
+            if self.fail_once_bsz and bsz >= self.fail_once_bsz:
+                self.fail_once_bsz = 0
+                raise torch.cuda.OutOfMemoryError("simulated OOM")
+            # Invoke embed_tokens on full prefill input_ids to fire the registered forward hook
+            prefill_embeds = self.model.embed_tokens(input_ids)
+            # Also simulate 1-token decode step (hook must NOT touch length-1 inputs)
+            _ = self.model.embed_tokens(torch.full((bsz, 1), audio_tok, dtype=torch.long))
+            self.captured_calls.append(
+                {
+                    "input_ids": input_ids.clone(),
+                    "attention_mask": attention_mask.clone(),
+                    "prefill_embeds": prefill_embeds.clone(),
+                    "kwargs": dict(kwargs),
+                }
+            )
+            # Encode each row's non-padded audio length as the generated token ID
+            gen_toks = []
+            for i in range(bsz):
+                valid_len = int(attention_mask[i].sum().item())
+                gen_toks.append([20 + valid_len, eos_toks[0]])
+            gen_t = torch.tensor(gen_toks, dtype=torch.long)
+            return torch.cat([input_ids, gen_t], dim=1)
+
+    fake_model = _FakeMicAsrModel()
+    predictor = CocktailASR1BatchPredictor.__new__(CocktailASR1BatchPredictor)
+    predictor.model = fake_model
+    predictor.device = torch.device("cpu")
+    predictor.dtype = torch.float32
+    predictor.device_map = None
+    predictor.cot = True
+    predictor.processor = AudioProcessor(sample_rate=sr, feature_type="waveform")
+
+    samples = [
+        AudioSample(
+            id=f"s{i}",
+            audio_features=torch.zeros(1),
+            duration=1.0 + i * 0.5,
+            prompt="p",
+            target="t",
+            audio_path=wav_paths[i],
+            metadata={"mix_audio_path": wav_paths[i], "ref_audio_path": wav_paths[0]},
+        )
+        for i in range(3)
+    ]
+
+    results = predictor.predict_batch(samples)
+    assert len(results) == 3
+    assert len(fake_model.captured_calls) == 1
+    call = fake_model.captured_calls[0]
+    ids = call["input_ids"]
+    mask = call["attention_mask"]
+    embeds = call["prefill_embeds"]
+
+    # 1. Uses official CoT max_new_tokens=512 & repetition_penalty=1.1
+    assert call["kwargs"]["max_new_tokens"] == 512
+    assert math.isclose(call["kwargs"]["repetition_penalty"], 1.1)
+
+    # 2. Left-padding uses audio_tok (NOT pad_tok=0) so repetition_penalty set matches serial path
+    assert not (ids == pad_tok).any()
+    for i in range(3):
+        n_pad = int((mask[i] == 0).sum().item())
+        # Left pad positions must be zeroed in embeds and have audio_tok in input_ids
+        if n_pad > 0:
+            assert torch.all(ids[i, :n_pad] == audio_tok)
+            assert torch.all(embeds[i, :n_pad] == 0.0)
+        # Prompt tokens sit right-aligned at the end of every row
+        assert ids[i, -len(prompt_tokens) :].tolist() == prompt_tokens
+        # Audio frames immediately precede prompt and carry non-zero encoder embeddings
+        n_aud = int(mask[i].sum().item()) - len(prompt_tokens)
+        assert n_aud > 0
+        assert torch.all(ids[i, n_pad : n_pad + n_aud] == audio_tok)
+        assert embeds[i, n_pad : n_pad + n_aud].abs().mean().item() > 0.0
+
+    # 3. OOM fallback automatically splits the batch in half and returns identical outputs
+    fake_model.fail_once_bsz = 3
+    results_oom = predictor.predict_batch(samples)
+    assert [r.text for r in results_oom] == [r.text for r in results]
