@@ -71,7 +71,7 @@ _configure_hf_fast_download()
 @dataclass(frozen=True)
 class OpenSLRFile:
     filename: str
-    rel_url: str  # e.g. "resources/33/data_aishell.tgz"
+    rel_url: str  # e.g. "resources/33/data_aishell.tgz" or full "https://..." URL
     approx_gb: float
     expected_bytes: Optional[int] = None
 
@@ -184,6 +184,55 @@ DATASET_REGISTRY: Dict[str, DatasetSpec] = {
             "test": (5000, 10.0),
         },
     ),
+    "alimeeting": DatasetSpec(
+        key="alimeeting",
+        dir_name="AliMeeting",
+        source_type="openslr",
+        description="AliMeeting Multi-Channel Mandarin Meeting (OpenSLR SLR119: 118h near+far, TextGrid)",
+        approx_size="~108 GB archives (Aliyun OSS)",
+        openslr_files=(
+            OpenSLRFile(
+                "Eval_Ali.tar.gz",
+                "https://speech-lab-share-data.oss-cn-shanghai.aliyuncs.com/AliMeeting/openlr/Eval_Ali.tar.gz",
+                approx_gb=3.4,
+            ),
+            OpenSLRFile(
+                "Test_Ali.tar.gz",
+                "https://speech-lab-share-data.oss-cn-shanghai.aliyuncs.com/AliMeeting/openlr/Test_Ali.tar.gz",
+                approx_gb=8.9,
+            ),
+            OpenSLRFile(
+                "Train_Ali_near.tar.gz",
+                "https://speech-lab-share-data.oss-cn-shanghai.aliyuncs.com/AliMeeting/openlr/Train_Ali_near.tar.gz",
+                approx_gb=22.9,
+            ),
+            OpenSLRFile(
+                "Train_Ali_far.tar.gz",
+                "https://speech-lab-share-data.oss-cn-shanghai.aliyuncs.com/AliMeeting/openlr/Train_Ali_far.tar.gz",
+                approx_gb=73.2,
+            ),
+        ),
+        expected_manifests={
+            "train_near": (50000, 60.0),
+            "train_far": (50000, 60.0),
+        },
+    ),
+    "emilia": DatasetSpec(
+        key="emilia",
+        dir_name="Emilia-Dataset",
+        source_type="hf_snapshot",
+        description="Emilia ZH+EN Natural Speech PnC (HF amphion/Emilia-Dataset; gated, WebDataset tars)",
+        approx_size="ZH+EN only (use --emilia-patterns for subset)",
+        hf_repo_id="amphion/Emilia-Dataset",
+        hf_allow_patterns=(
+            "Emilia/ZH/*.tar",
+            "Emilia/EN/*.tar",
+            "README.md",
+        ),
+        expected_manifests={
+            "train": (1000, 1.0),
+        },
+    ),
     "librispeech": DatasetSpec(
         key="librispeech",
         dir_name="librispeech_asr",
@@ -193,6 +242,38 @@ DATASET_REGISTRY: Dict[str, DatasetSpec] = {
         hf_repo_id="openslr/librispeech_asr",
         hf_allow_patterns=("clean/test-*.parquet", "other/test-*.parquet", "*.json", "README.md"),
         expected_parquet_min_files=1,
+    ),
+    "librispeech_pc": DatasetSpec(
+        key="librispeech_pc",
+        dir_name="librispeech_pc",
+        source_type="openslr",
+        description="LibriSpeech-PC English PnC (OpenSLR SLR145 manifests + SLR12 audio: clean-100/360/dev/test)",
+        approx_size="~30 GB archives",
+        openslr_files=(
+            OpenSLRFile("manifests.tar.gz", "resources/145/manifests.tar.gz", approx_gb=0.025),
+            OpenSLRFile("dev-clean.tar.gz", "resources/12/dev-clean.tar.gz", approx_gb=0.34),
+            OpenSLRFile("test-clean.tar.gz", "resources/12/test-clean.tar.gz", approx_gb=0.35),
+            OpenSLRFile("train-clean-100.tar.gz", "resources/12/train-clean-100.tar.gz", approx_gb=6.3),
+            OpenSLRFile("train-clean-360.tar.gz", "resources/12/train-clean-360.tar.gz", approx_gb=23.0),
+        ),
+        expected_manifests={
+            "train_clean_100": (25000, 90.0),
+            "dev_clean": (2000, 4.5),
+            "test_clean": (2000, 4.5),
+        },
+    ),
+    "musan": DatasetSpec(
+        key="musan",
+        dir_name="musan",
+        source_type="openslr",
+        description="MUSAN Noise / Music / Speech Augmentation Corpus (OpenSLR SLR17: ~109h)",
+        approx_size="~11 GB archive / ~11 GB extracted",
+        openslr_files=(
+            OpenSLRFile("musan.tar.gz", "resources/17/musan.tar.gz", approx_gb=11.0),
+        ),
+        expected_manifests={
+            "all": (1500, 90.0),
+        },
     ),
     "voxpopuli": DatasetSpec(
         key="voxpopuli",
@@ -335,7 +416,14 @@ def _download_url(url: str, dest_dir: Path, filename: str, connections: int = 16
     return target
 
 
-def download_dataset(spec: DatasetSpec, data_root: Path, *, mirror: str = "elda", connections: int = 16) -> None:
+def download_dataset(
+    spec: DatasetSpec,
+    data_root: Path,
+    *,
+    mirror: str = "elda",
+    connections: int = 16,
+    emilia_patterns: Optional[Sequence[str]] = None,
+) -> None:
     ds_dir = data_root / spec.dir_name
     ds_dir.mkdir(parents=True, exist_ok=True)
 
@@ -346,7 +434,11 @@ def download_dataset(spec: DatasetSpec, data_root: Path, *, mirror: str = "elda"
     if spec.source_type == "openslr":
         base_url = OPENSLR_MIRRORS.get(mirror, OPENSLR_MIRRORS["elda"]).rstrip("/")
         for fspec in spec.openslr_files:
-            url = f"{base_url}/{fspec.rel_url.lstrip('/')}"
+            url = (
+                fspec.rel_url
+                if fspec.rel_url.startswith(("http://", "https://"))
+                else f"{base_url}/{fspec.rel_url.lstrip('/')}"
+            )
             target = ds_dir / fspec.filename
             if (
                 target.is_file()
@@ -356,7 +448,7 @@ def download_dataset(spec: DatasetSpec, data_root: Path, *, mirror: str = "elda"
             ):
                 print(f"[OK] Already complete: {target} ({fspec.expected_bytes} bytes)")
                 continue
-            print(f"[DOWNLOAD] {spec.key}: {fspec.filename} (~{fspec.approx_gb} GB) from {base_url}")
+            print(f"[DOWNLOAD] {spec.key}: {fspec.filename} (~{fspec.approx_gb} GB) from {url}")
             _download_url(url, ds_dir, fspec.filename, connections=connections)
         return
 
@@ -364,6 +456,9 @@ def download_dataset(spec: DatasetSpec, data_root: Path, *, mirror: str = "elda"
         from huggingface_hub import snapshot_download
 
         assert spec.hf_repo_id is not None
+        patterns = list(emilia_patterns) if (spec.key == "emilia" and emilia_patterns) else (
+            list(spec.hf_allow_patterns) if spec.hf_allow_patterns else None
+        )
         hf_fast = os.environ.get("HF_HUB_ENABLE_HF_TRANSFER", "0") == "1"
         print(
             f"[DOWNLOAD] HF snapshot {spec.hf_repo_id} -> {ds_dir} "
@@ -373,7 +468,7 @@ def download_dataset(spec: DatasetSpec, data_root: Path, *, mirror: str = "elda"
             repo_id=spec.hf_repo_id,
             repo_type="dataset",
             local_dir=str(ds_dir),
-            allow_patterns=list(spec.hf_allow_patterns) if spec.hf_allow_patterns else None,
+            allow_patterns=patterns,
             max_workers=connections,
         )
         return
@@ -466,14 +561,16 @@ def _unpack_nested_tar(args: Tuple[str, str, bool]) -> None:
 
 def extract_dataset(spec: DatasetSpec, data_root: Path, *, clean_archives: bool = False, workers: int = 16) -> None:
     ds_dir = data_root / spec.dir_name
-    if spec.key == "wsc_train":
+    if spec.key in ("wsc_train", "emilia"):
         archives = sorted(list(ds_dir.rglob("*.tar.gz")) + list(ds_dir.rglob("*.tgz")) + list(ds_dir.rglob("*.tar")))
         if not archives:
             print(f"[SKIP] {spec.key}: no tar archives found under {ds_dir}.")
             return
         for archive in archives:
-            print(f"[EXTRACT] {archive} -> {archive.parent}")
-            _extract_tar_archive(archive, archive.parent)
+            dest = (archive.parent / archive.stem) if spec.key == "emilia" else archive.parent
+            dest.mkdir(parents=True, exist_ok=True)
+            print(f"[EXTRACT] {archive} -> {dest}")
+            _extract_tar_archive(archive, dest)
             if clean_archives:
                 archive.unlink()
                 print(f"[CLEAN] Removed {archive}")
@@ -838,6 +935,224 @@ def _build_wsc_train_manifests(ds_dir: Path) -> None:
     print(f"[MANIFEST] WSC-Train train: {cnt:7d} samples (unresolved={missing}) -> {out_path}")
 
 
+def _build_alimeeting_manifests(ds_dir: Path) -> None:
+    """Parse AliMeeting TextGrid + near/far wavs into zero-copy timestamped manifests."""
+    out_dir = ds_dir / "manifests"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    wav_files = list(ds_dir.rglob("*.wav"))
+    wav_by_stem: Dict[str, List[Path]] = {}
+    for wp in wav_files:
+        wav_by_stem.setdefault(wp.stem, []).append(wp)
+
+    splits: Dict[str, List[Dict[str, Any]]] = {"train_near": [], "train_far": [], "eval": [], "test": []}
+    tg_files = sorted(ds_dir.rglob("*.TextGrid"))
+    for tg in _make_pbar(tg_files, total=len(tg_files), desc="Manifest AliMeeting", unit="file"):
+        tg_low = str(tg).lower()
+        is_near = "near" in tg_low
+        sp = "eval" if "eval" in tg_low else ("test" if "test" in tg_low else ("train_near" if is_near else "train_far"))
+        cands = wav_by_stem.get(tg.stem, [])
+        if not cands:
+            # Near-field TextGrid stem may be prefix of audio or vice versa
+            same_dir = list(tg.parent.parent.rglob(f"{tg.stem}*.wav")) if tg.parent.parent.is_dir() else []
+            cands = same_dir
+        if not cands:
+            continue
+        # Prefer matching near/far path when multiple wavs share stem
+        wp = next((c for c in cands if ("near" in str(c).lower()) == is_near), cands[0])
+        field_tag = "near" if ("near" in str(wp).lower()) else "far"
+        for i, (s, e, spk, txt) in enumerate(_parse_textgrid(tg)):
+            dur = round(e - s, 3)
+            if dur < 0.3 or dur > 35.0:
+                continue
+            splits[sp].append(
+                {
+                    "id": f"{tg.stem}_{field_tag}_{i:05d}",
+                    "audio_path": str(wp),
+                    "start": round(s, 3),
+                    "end": round(e, 3),
+                    "channel": 0,
+                    "duration": dur,
+                    "speaker_id": spk,
+                    "field": field_tag,
+                    "session_id": tg.stem,
+                    "text": txt,
+                }
+            )
+
+    for sp, recs in splits.items():
+        if not recs:
+            continue
+        out_path = out_dir / f"{sp}.jsonl"
+        with out_path.open("w", encoding="utf-8") as fout:
+            for r in recs:
+                fout.write(json.dumps(r, ensure_ascii=False) + "\n")
+        hrs = sum(r["duration"] for r in recs) / 3600.0
+        print(f"[MANIFEST] AliMeeting {sp:10s}: {len(recs):7d} segs ({hrs:.2f}h) -> {out_path}")
+
+
+def _build_emilia_manifests(ds_dir: Path) -> None:
+    """Build standard manifests/{zh,en,train}.jsonl from extracted Emilia WebDataset json + audio files."""
+    out_dir = ds_dir / "manifests"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    json_files = [p for p in sorted(ds_dir.rglob("*.json")) if p.parent != out_dir]
+    if not json_files:
+        print(f"[WARN] Emilia-Dataset: no extracted .json files found under {ds_dir}. Run `extract` first.")
+        return
+
+    audio_exts = (".mp3", ".wav", ".flac", ".ogg")
+    buckets: Dict[str, List[Dict[str, Any]]] = {"train": [], "zh": [], "en": []}
+    for jf in _make_pbar(json_files, total=len(json_files), desc="Manifest Emilia", unit="utt"):
+        audio_path = None
+        for ext in audio_exts:
+            cand = jf.with_suffix(ext)
+            if cand.is_file():
+                audio_path = cand
+                break
+        if audio_path is None:
+            continue
+        try:
+            obj = json.loads(jf.read_text(encoding="utf-8", errors="ignore"))
+        except Exception:
+            continue
+        txt = str(obj.get("text") or "").strip()
+        dur = float(obj.get("duration", 0.0) or 0.0)
+        if not txt or dur < 0.3 or dur > 35.0:
+            continue
+        lang = str(obj.get("language") or "").lower()
+        if not lang:
+            p_up = str(jf).upper()
+            lang = "zh" if "/ZH/" in p_up else ("en" if "/EN/" in p_up else "unknown")
+        rec = {
+            "id": str(obj.get("id") or jf.stem),
+            "audio_path": str(audio_path),
+            "text": txt,
+            "duration": round(dur, 3),
+            "language": lang,
+            "speaker_id": str(obj.get("speaker") or ""),
+            "dnsmos": obj.get("dnsmos"),
+        }
+        buckets["train"].append(rec)
+        if lang in ("zh", "en"):
+            buckets[lang].append(rec)
+
+    for sp, recs in buckets.items():
+        if not recs:
+            continue
+        out_path = out_dir / f"{sp}.jsonl"
+        with out_path.open("w", encoding="utf-8") as fout:
+            for r in recs:
+                fout.write(json.dumps(r, ensure_ascii=False) + "\n")
+        hrs = sum(r["duration"] for r in recs) / 3600.0
+        print(f"[MANIFEST] Emilia {sp:5s}: {len(recs):7d} samples ({hrs:.2f}h) -> {out_path}")
+
+
+def _build_librispeech_pc_manifests(ds_dir: Path) -> None:
+    """Convert OpenSLR 145 LibriSpeech-PC NeMo manifests into framework-standard manifests/*.jsonl."""
+    out_dir = ds_dir / "manifests"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    # Index all local .flac / .wav audio files by filename for O(1) resolution
+    audio_map = {p.name: str(p) for p in ds_dir.rglob("*.flac")}
+    audio_map.update({p.name: str(p) for p in ds_dir.rglob("*.wav")})
+    raw_manifests = [
+        p
+        for p in sorted(list(ds_dir.rglob("*.json")) + list(ds_dir.rglob("*.jsonl")))
+        if p.parent != out_dir or p.suffix == ".json"
+    ]
+    if not raw_manifests:
+        print(f"[WARN] LibriSpeech-PC: no source .json manifests found under {ds_dir}.")
+        return
+
+    for mp in _make_pbar(raw_manifests, total=len(raw_manifests), desc="Manifest LibriSpeech-PC", unit="file"):
+        stem = mp.stem.replace("-", "_").replace("_manifest", "")
+        out_path = out_dir / f"{stem}.jsonl"
+        cnt, missing = 0, 0
+        total_sec = 0.0
+        with mp.open(encoding="utf-8", errors="ignore") as fin, out_path.open("w", encoding="utf-8") as fout:
+            for idx, line in enumerate(fin):
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                raw_fp = str(obj.get("audio_filepath") or obj.get("audio_path") or "")
+                fname = Path(raw_fp).name
+                resolved = raw_fp if Path(raw_fp).is_file() else audio_map.get(fname)
+                if not resolved:
+                    missing += 1
+                    continue
+                txt = str(obj.get("text") or obj.get("target") or "").strip()
+                dur = float(obj.get("duration", 0.0) or 0.0)
+                if not txt:
+                    continue
+                rec = {
+                    "id": str(obj.get("id") or Path(fname).stem or f"{stem}_{idx}"),
+                    "audio_path": resolved,
+                    "text": txt,
+                    "duration": round(dur, 3),
+                    "language": "en",
+                }
+                fout.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                cnt += 1
+                total_sec += dur
+        if cnt == 0:
+            out_path.unlink(missing_ok=True)
+        else:
+            print(
+                f"[MANIFEST] LibriSpeech-PC {stem:18s}: {cnt:7d} samples ({total_sec/3600:.2f}h, missing={missing}) -> {out_path}"
+            )
+
+
+def _musan_worker(item: Tuple[str, str, str]) -> Optional[str]:
+    import soundfile as sf
+
+    uid, wp, cat = item
+    try:
+        dur = round(float(sf.info(wp).duration), 3)
+        if dur <= 0.0:
+            return None
+        return json.dumps(
+            {"id": uid, "audio_path": wp, "text": "", "duration": dur, "category": cat},
+            ensure_ascii=False,
+        )
+    except Exception:
+        return None
+
+
+def _build_musan_manifests(ds_dir: Path, workers: int = 16) -> None:
+    """Index MUSAN music/speech/noise wavs into manifests/{music,speech,noise,all}.jsonl."""
+    out_dir = ds_dir / "manifests"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    # MUSAN extracts to <ds_dir>/musan/{music,speech,noise} or directly <ds_dir>/{music,speech,noise}
+    base = (ds_dir / "musan") if (ds_dir / "musan").is_dir() else ds_dir
+    all_lines: List[str] = []
+    for cat in ("music", "speech", "noise"):
+        cat_dir = base / cat
+        if not cat_dir.is_dir():
+            continue
+        rows = [(f"{cat}_{p.stem}", str(p), cat) for p in sorted(cat_dir.rglob("*.wav"))]
+        cat_lines: List[str] = []
+        with ProcessPoolExecutor(max_workers=workers) as ex:
+            for line in _make_pbar(
+                ex.map(_musan_worker, rows, chunksize=200),
+                total=len(rows),
+                desc=f"Manifest MUSAN {cat}",
+                unit="wav",
+            ):
+                if line:
+                    cat_lines.append(line)
+        if cat_lines:
+            p = out_dir / f"{cat}.jsonl"
+            p.write_text("\n".join(cat_lines) + "\n", encoding="utf-8")
+            all_lines.extend(cat_lines)
+            print(f"[MANIFEST] MUSAN {cat:6s}: {len(cat_lines):6d} files -> {p}")
+    if all_lines:
+        all_p = out_dir / "all.jsonl"
+        all_p.write_text("\n".join(all_lines) + "\n", encoding="utf-8")
+        print(f"[MANIFEST] MUSAN all   : {len(all_lines):6d} files -> {all_p}")
+
+
 def build_manifests(spec: DatasetSpec, data_root: Path, *, workers: int = 16) -> None:
     ds_dir = data_root / spec.dir_name
     if spec.key == "aishell1_full":
@@ -848,6 +1163,14 @@ def build_manifests(spec: DatasetSpec, data_root: Path, *, workers: int = 16) ->
         _build_magicdata_ramc_manifests(ds_dir)
     elif spec.key == "aishell4":
         _build_aishell4_manifests(ds_dir)
+    elif spec.key == "alimeeting":
+        _build_alimeeting_manifests(ds_dir)
+    elif spec.key == "emilia":
+        _build_emilia_manifests(ds_dir)
+    elif spec.key == "librispeech_pc":
+        _build_librispeech_pc_manifests(ds_dir)
+    elif spec.key == "musan":
+        _build_musan_manifests(ds_dir, workers=workers)
     elif spec.key == "fleurs":
         _build_fleurs_from_hf(ds_dir)
     elif spec.key == "wsc_train":
@@ -1082,6 +1405,12 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         default=50,
         help="Number of random audio paths to stat-check per manifest during verify (default: 50).",
     )
+    parser.add_argument(
+        "--emilia-patterns",
+        nargs="+",
+        default=None,
+        help="Optional HF allow_patterns override for amphion/Emilia-Dataset (e.g. 'Emilia/ZH/ZH-B0000*.tar').",
+    )
     return parser.parse_args(argv)
 
 
@@ -1113,7 +1442,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.action in ("download", "all"):
         for spec in selected_ds:
-            download_dataset(spec, args.data_root, mirror=args.mirror, connections=args.connections)
+            download_dataset(
+                spec,
+                args.data_root,
+                mirror=args.mirror,
+                connections=args.connections,
+                emilia_patterns=args.emilia_patterns,
+            )
         for mspec in selected_models:
             download_model(mspec, args.models_root, connections=args.connections)
 
