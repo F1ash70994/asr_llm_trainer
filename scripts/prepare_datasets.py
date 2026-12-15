@@ -132,6 +132,7 @@ class DatasetSpec:
     approx_size: str
     openslr_files: Tuple[OpenSLRFile, ...] = ()
     hf_repo_id: Optional[str] = None
+    hf_revision: Optional[str] = None
     hf_allow_patterns: Tuple[str, ...] = ()
     # Verification expectations: split_name -> (min_samples, min_hours)
     expected_manifests: Dict[str, Tuple[int, float]] = field(default_factory=dict)
@@ -165,9 +166,9 @@ DATASET_REGISTRY: Dict[str, DatasetSpec] = {
         key="aishell1_hf",
         dir_name="AISHELL-1",
         source_type="hf_snapshot",
-        description="AISHELL-1 HuggingFace Parquet test split (used by configs/eval/zh_aishell.yaml)",
+        description="AISHELL-1 HuggingFace Parquet dataset (used by configs/eval/zh_aishell.yaml)",
         approx_size="~1.5 GB",
-        hf_repo_id="carlot/AISHELL-1",
+        hf_repo_id="TwinkStart/AISHELL-1",
         hf_allow_patterns=("*.parquet", "*.json", "README.md"),
         expected_parquet_min_files=1,
     ),
@@ -326,10 +327,11 @@ DATASET_REGISTRY: Dict[str, DatasetSpec] = {
         key="voxpopuli",
         dir_name="voxpopuli",
         source_type="hf_snapshot",
-        description="VoxPopuli English PnC ASR (HuggingFace facebook/voxpopuli: en train/val/test, ~507h)",
+        description="VoxPopuli English PnC ASR (HuggingFace facebook/voxpopuli parquet: en train/val/test, ~507h)",
         approx_size="~45 GB",
         hf_repo_id="facebook/voxpopuli",
-        hf_allow_patterns=("data/en/*", "en/*", "*.json", "README.md"),
+        hf_revision="refs/convert/parquet",
+        hf_allow_patterns=("en/*.parquet", "en/*/*.parquet", "*.json", "README.md"),
         expected_parquet_min_files=10,
     ),
     "fleurs": DatasetSpec(
@@ -508,13 +510,15 @@ def download_dataset(
             list(spec.hf_allow_patterns) if spec.hf_allow_patterns else None
         )
         hf_fast = os.environ.get("HF_HUB_ENABLE_HF_TRANSFER", "0") == "1"
+        rev_tag = f"@{spec.hf_revision}" if spec.hf_revision else ""
         print(
-            f"[DOWNLOAD] HF snapshot {spec.hf_repo_id} -> {ds_dir} "
+            f"[DOWNLOAD] HF snapshot {spec.hf_repo_id}{rev_tag} -> {ds_dir} "
             f"(hf_transfer={'ON' if hf_fast else 'OFF'}, max_workers={connections})"
         )
         snapshot_download(
             repo_id=spec.hf_repo_id,
             repo_type="dataset",
+            revision=spec.hf_revision,
             local_dir=str(ds_dir),
             allow_patterns=patterns,
             max_workers=connections,
@@ -888,13 +892,23 @@ def _build_fleurs_from_hf(ds_dir: Path) -> None:
     wav_root.mkdir(parents=True, exist_ok=True)
 
     for hf_split, out_name in (("train", "en_us_train"), ("validation", "en_us_dev")):
-        ds = datasets.load_dataset(
-            "google/fleurs",
-            "en_us",
-            split=hf_split,
-            trust_remote_code=True,
-            cache_dir=os.environ.get("HF_DATASETS_CACHE"),
-        )
+        try:
+            # Prefer HuggingFace auto-converted Parquet branch (required by datasets >= 4.0)
+            ds = datasets.load_dataset(
+                "google/fleurs",
+                "en_us",
+                split=hf_split,
+                revision="refs/convert/parquet",
+                cache_dir=os.environ.get("HF_DATASETS_CACHE"),
+            )
+        except Exception:
+            ds = datasets.load_dataset(
+                "google/fleurs",
+                "en_us",
+                split=hf_split,
+                trust_remote_code=True,
+                cache_dir=os.environ.get("HF_DATASETS_CACHE"),
+            )
         out_path = out_dir / f"{out_name}.jsonl"
         cnt = 0
         with out_path.open("w", encoding="utf-8") as fout:
