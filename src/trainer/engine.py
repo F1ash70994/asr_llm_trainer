@@ -243,9 +243,9 @@ class TrainerEngine:
                         max_tokens_per_micro_batch=self.max_tokens_per_micro_batch,
                         audio_downsample_factor=self._audio_downsample_factor,
                     )
-                    if len(sub_batches) > 1 and self._split_log_count < 20:
+                    if len(sub_batches) > 1:
                         self._split_log_count += 1
-                        logger.warning(
+                        logger.debug(
                             "Auto-split oversized micro-batch (B=%d -> %d sub-batches) at step=%d "
                             "to stay within max_tokens_per_micro_batch=%s.",
                             int(batch["input_ids"].shape[0]),
