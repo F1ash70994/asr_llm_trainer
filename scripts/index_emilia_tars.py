@@ -230,14 +230,21 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def _resolve_lang_dir(root: Path, lang: str) -> Optional[Path]:
+    for cand in (root / lang, root / "Emilia" / lang):
+        if cand.is_dir() and any(cand.glob("*.tar")):
+            return cand
+    return None
+
+
 def main() -> None:
     args = parse_args()
     root = Path(args.emilia_root)
     out_dir = Path(args.output_dir)
 
     if args.max_zh_tars > 0:
-        zh_dir = root / "ZH"
-        if zh_dir.is_dir():
+        zh_dir = _resolve_lang_dir(root, "ZH")
+        if zh_dir is not None:
             index_language_split(
                 zh_dir,
                 output_path=out_dir / "emilia_zh.jsonl",
@@ -249,11 +256,11 @@ def main() -> None:
                 workers=args.workers,
             )
         else:
-            logger.warning("Emilia ZH directory not found: %s", zh_dir)
+            logger.warning("Emilia ZH tar directory not found under %s (checked ZH/ and Emilia/ZH/).", root)
 
     if args.max_en_tars > 0:
-        en_dir = root / "EN"
-        if en_dir.is_dir():
+        en_dir = _resolve_lang_dir(root, "EN")
+        if en_dir is not None:
             index_language_split(
                 en_dir,
                 output_path=out_dir / "emilia_en.jsonl",
@@ -265,7 +272,7 @@ def main() -> None:
                 workers=args.workers,
             )
         else:
-            logger.warning("Emilia EN directory not found: %s", en_dir)
+            logger.warning("Emilia EN tar directory not found under %s (checked EN/ and Emilia/EN/).", root)
 
 
 if __name__ == "__main__":

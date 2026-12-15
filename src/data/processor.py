@@ -362,9 +362,21 @@ class AudioProcessor:
             waveform = self._to_mono_float_tensor(source)
             orig_sr = int(sample_rate or self.sample_rate)
         elif isinstance(source, Mapping):
+            # Zero-unpack WebDataset tar byte-offset slice: {"tar_path": ..., "tar_offset": ..., "tar_size": ...}
+            if (
+                source.get("tar_path") is not None
+                and source.get("tar_offset") is not None
+                and source.get("tar_size") is not None
+            ):
+                with open(str(source["tar_path"]), "rb") as tf:
+                    tf.seek(int(source["tar_offset"]))
+                    raw_bytes = tf.read(int(source["tar_size"]))
+                waveform, orig_sr = self._decode_encoded_source(
+                    raw_bytes, start_sec=start_sec, end_sec=end_sec, channel=channel
+                )
             # HuggingFace datasets Audio feature dict: {"array": ..., "sampling_rate": ...}
             # or non-decoded Audio(decode=False): {"bytes": ..., "path": ...}
-            if source.get("array") is not None:
+            elif source.get("array") is not None:
                 waveform = self._to_mono_float_tensor(source["array"])
                 orig_sr = int(source.get("sampling_rate", sample_rate or self.sample_rate))
             elif source.get("bytes") is not None:
@@ -378,7 +390,7 @@ class AudioProcessor:
             else:
                 raise ValueError(
                     f"Unsupported audio mapping keys: {list(source.keys())}. "
-                    "Expected 'array', 'bytes', or 'path'."
+                    "Expected 'array', 'bytes', 'path', or ('tar_path', 'tar_offset', 'tar_size')."
                 )
         elif isinstance(source, (str, Path, bytes, bytearray, io.BytesIO)):
             waveform, orig_sr = self._decode_encoded_source(

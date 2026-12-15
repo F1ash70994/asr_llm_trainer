@@ -1,7 +1,9 @@
-# Stage 1 Data Config (Scheme A): Balanced 1:1 Bilingual Single-Speaker ASR (~882h, all punctuated JSONL)
-#   - ZH (~450h): MagicData train_punc (~300h via weight=0.42 across all 1017 spk) + AISHELL-1 train_punc (~150.9h, 340 spk)
-#   - EN (~432h): LibriSpeech-PC train_clean_100 (~91.6h) + train_clean_360 (~340h), both weight=1.0
-# All sources are pure local JSONL with restored punctuation/casing and exact real durations.
+# Stage 1 Data Config: Balanced 1:1 Bilingual Single-Speaker ASR (~1,725h, all punctuated JSONL)
+#   - ZH (~862.7h): MagicData train_punc (711.8h, weight=1.0) + AISHELL-1 train_punc (150.9h, weight=1.0)
+#   - EN (~862.6h): LibriSpeech-PC clean-100 (91.6h) + clean-360 (~340h) + Emilia EN (sampled 431h via max_hours)
+# All sources use weight=1.0 (zero oversampling), unified punctuation/casing, and exact real durations.
+# Prerequisite for Emilia EN zero-unpack tar index (also reused by Stage 2):
+#   python scripts/index_emilia_tars.py --emilia_root ${DATA_ROOT}/Emilia-Dataset --max_zh_tars 0 --max_en_tars 20 --output_dir data/emilia_index
 
 data:
   train:
@@ -10,10 +12,10 @@ data:
     min_duration: 0.3
     max_duration: 30.0
     datasets:
-      # 1. MagicData ZH (~711.8h * 0.42 ≈ 299h, smartphone-recorded Mandarin with restored punctuation)
+      # 1. MagicData ZH (711.8h, smartphone-recorded Mandarin with restored punctuation)
       - name: "jsonl"
         manifest_path: "${DATA_ROOT}/MagicData/manifests/train_punc.jsonl"
-        weight: 0.42
+        weight: 1.0
         default_prompt: "Transcribe the audio accurately."
         field_map:
           id: "id"
@@ -21,7 +23,7 @@ data:
           target: "text"
           duration: "duration"
 
-      # 2. AISHELL-1 ZH (~150.9h, Mandarin with restored punctuation)
+      # 2. AISHELL-1 ZH (150.9h, Mandarin with restored punctuation)
       - name: "jsonl"
         manifest_path: "${DATA_ROOT}/AISHELL-1_full/manifests/train_punc.jsonl"
         weight: 1.0
@@ -32,7 +34,7 @@ data:
           target: "text"
           duration: "duration"
 
-      # 3. LibriSpeech-PC EN train-clean-100 (~91.6h, restored punctuation & casing, real durations)
+      # 3. LibriSpeech-PC EN train-clean-100 (91.6h, read speech with PnC & real durations)
       - name: "jsonl"
         manifest_path: "${DATA_ROOT}/librispeech_pc/manifests/train_clean_100.jsonl"
         weight: 1.0
@@ -43,10 +45,22 @@ data:
           target: "text"
           duration: "duration"
 
-      # 4. LibriSpeech-PC EN train-clean-360 (~340h, restored punctuation & casing, real durations)
+      # 4. LibriSpeech-PC EN train-clean-360 (~340h, read speech with PnC & real durations)
       - name: "jsonl"
         manifest_path: "${DATA_ROOT}/librispeech_pc/manifests/train_clean_360.jsonl"
         weight: 1.0
+        default_prompt: "Transcribe the audio accurately."
+        field_map:
+          id: "id"
+          audio: "audio_path"
+          target: "text"
+          duration: "duration"
+
+      # 5. Emilia EN (wild natural podcasts/interviews with PnC, zero-unpack tar seek, exact 431h cap for 1:1 ZH:EN)
+      - name: "jsonl"
+        manifest_path: "data/emilia_index/emilia_en.jsonl"
+        weight: 1.0
+        max_hours: 431.0
         default_prompt: "Transcribe the audio accurately."
         field_map:
           id: "id"

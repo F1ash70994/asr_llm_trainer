@@ -113,7 +113,19 @@ class JsonlAudioDataset(RecordAudioDataset):
         prompt_key = local_field_map.get("prompt", "prompt")
         target_key = local_field_map.get("target", "target")
         sys_key = local_field_map.get("system_prompt", "system_prompt")
-        known_keys = {id_key, audio_key, "audio_filepath", dur_key, prompt_key, target_key, "text", sys_key}
+        known_keys = {
+            id_key,
+            audio_key,
+            "audio_filepath",
+            "tar_path",
+            "tar_offset",
+            "tar_size",
+            dur_key,
+            prompt_key,
+            target_key,
+            "text",
+            sys_key,
+        }
 
         records: List[AudioRecord] = []
         with path.open("r", encoding="utf-8") as f:
@@ -123,7 +135,24 @@ class JsonlAudioDataset(RecordAudioDataset):
                     continue
                 item = json.loads(line)
                 raw_audio = item.get(audio_key) or item.get("audio_filepath")
-                resolved_audio = self._resolve_audio_path(str(raw_audio)) if raw_audio else None
+                if raw_audio:
+                    resolved_audio: Any = self._resolve_audio_path(str(raw_audio))
+                    audio_path_str: Optional[str] = str(resolved_audio)
+                elif (
+                    item.get("tar_path") is not None
+                    and item.get("tar_offset") is not None
+                    and item.get("tar_size") is not None
+                ):
+                    tp = self._resolve_audio_path(str(item["tar_path"]))
+                    resolved_audio = {
+                        "tar_path": tp,
+                        "tar_offset": int(item["tar_offset"]),
+                        "tar_size": int(item["tar_size"]),
+                    }
+                    audio_path_str = tp
+                else:
+                    resolved_audio = None
+                    audio_path_str = None
                 target_val = item.get(target_key)
                 if target_val is None:
                     target_val = item.get("text", "")
@@ -136,7 +165,7 @@ class JsonlAudioDataset(RecordAudioDataset):
                         prompt=str(item.get(prompt_key) or fallback_prompt),
                         target=str(target_val),
                         system_prompt=item.get(sys_key),
-                        audio_path=resolved_audio,
+                        audio_path=audio_path_str,
                         metadata={k: v for k, v in item.items() if k not in known_keys},
                     )
                 )

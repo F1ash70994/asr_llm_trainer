@@ -72,7 +72,9 @@ class MixtureAudioDataset(BaseAudioDataset):
         for ds_idx, spec in enumerate(datasets):
             spec_dict = dict(spec)
             weight = float(spec_dict.pop("weight", 1.0))
-            if weight <= 0:
+            max_hours_raw = spec_dict.pop("max_hours", None)
+            max_hours = float(max_hours_raw) if max_hours_raw is not None else None
+            if weight <= 0 or (max_hours is not None and max_hours <= 0):
                 continue
 
             # Inherit global defaults unless overridden by child spec
@@ -101,17 +103,37 @@ class MixtureAudioDataset(BaseAudioDataset):
             child_slot = len(self.sub_datasets)
             self.sub_datasets.append(child)
 
-            int_repeats = int(math.floor(weight))
-            frac = weight - int_repeats
-
             selected_indices: List[int] = []
-            for _ in range(int_repeats):
-                selected_indices.extend(range(n_child))
-            if frac > 0:
-                take = max(1, int(round(n_child * frac)))
+            if max_hours is not None:
+                # Deterministic random sampling capped by cumulative audio hours
+                target_sec = max_hours * 3600.0
                 perm = list(range(n_child))
                 rng.shuffle(perm)
-                selected_indices.extend(perm[:take])
+                acc_sec = 0.0
+                for local_i in perm:
+                    d_i = float(child_durs[local_i])
+                    if selected_indices and acc_sec + d_i > target_sec:
+                        break
+                    selected_indices.append(local_i)
+                    acc_sec += d_i
+                logger.info(
+                    "Mixture child #%d capped to max_hours=%.2fh -> selected %d / %d samples (%.2fh).",
+                    ds_idx,
+                    max_hours,
+                    len(selected_indices),
+                    n_child,
+                    acc_sec / 3600.0,
+                )
+            else:
+                int_repeats = int(math.floor(weight))
+                frac = weight - int_repeats
+                for _ in range(int_repeats):
+                    selected_indices.extend(range(n_child))
+                if frac > 0:
+                    take = max(1, int(round(n_child * frac)))
+                    perm = list(range(n_child))
+                    rng.shuffle(perm)
+                    selected_indices.extend(perm[:take])
 
             for local_i in selected_indices:
                 self._index_map.append((child_slot, local_i))

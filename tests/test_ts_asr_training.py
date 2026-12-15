@@ -544,6 +544,59 @@ def test_read_hf_column_avoids_per_row_lazy_indexing() -> None:
     assert lazy_col.per_item_calls == 0
 
 
+def test_jsonl_tar_offset_and_mixture_max_hours(tmp_path: Path) -> None:
+    """Verify JsonlAudioDataset zero-unpack tar byte-offset seek + MixtureAudioDataset max_hours cap."""
+    import tarfile
+
+    sr = 16000
+    wav_np = (0.1 * np.sin(2 * np.pi * 440 * np.linspace(0, 1.0, sr, dtype=np.float32))).astype(np.float32)
+    tar_path = tmp_path / "emilia_en_0000.tar"
+    with tarfile.open(tar_path, "w") as tf:
+        for i in range(6):
+            w = tmp_path / f"utt_{i}.wav"
+            sf.write(str(w), wav_np, sr)
+            tf.add(w, arcname=f"utt_{i}.wav")
+
+    manifest_path = tmp_path / "emilia_en.jsonl"
+    with tarfile.open(tar_path, "r:") as tf, manifest_path.open("w", encoding="utf-8") as mf:
+        for i, m in enumerate(tf.getmembers()):
+            mf.write(
+                json.dumps(
+                    {
+                        "id": f"EN_{i:04d}",
+                        "tar_path": str(tar_path),
+                        "tar_offset": int(m.offset_data),
+                        "tar_size": int(m.size),
+                        "text": f"Hello world number {i}.",
+                        "duration": 1.0,
+                    }
+                )
+                + "\n"
+            )
+
+    proc = AudioProcessor(sample_rate=sr, feature_type="fbank", n_mels=16)
+    mix = build_dataset(
+        {
+            "name": "mixture",
+            "seed": 42,
+            "datasets": [
+                {
+                    "name": "jsonl",
+                    "manifest_path": str(manifest_path),
+                    "weight": 1.0,
+                    "max_hours": 3.0 / 3600.0,  # Cap at exactly 3 seconds (3 out of 6 utterances)
+                }
+            ],
+        },
+        processor=proc,
+        is_training=True,
+    )
+    assert len(mix) == 3
+    sample = mix[0]
+    assert sample.audio_features.ndim == 2
+    assert sample.target.startswith("Hello world number ")
+
+
 def test_prepare_real_ts_data_and_zero_copy_slicing(tmp_path: Path) -> None:
     """Verify real multi-speaker windowing (AISHELL-4/RAMC/AliMeeting) + zero-copy ref/mix slicing."""
     from scripts.prepare_real_ts_data import (
