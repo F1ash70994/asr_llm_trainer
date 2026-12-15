@@ -21,7 +21,8 @@ train:
   scheduler: "cosine"
   warmup_ratio: 0.05
   min_lr_ratio: 0.05
-  gradient_checkpointing: false           # Label-Only CE + real durations keep 141GB GPU at ~75-95GB without recomputation overhead
+  gradient_checkpointing: false           # Label-Only CE + real durations keep 141GB GPU at ~95-105GB without recomputation overhead
+  max_tokens_per_micro_batch: 12288       # Auto-splits fast-speech/long-text outlier batches (e.g. Emilia) to hard-cap VRAM <110GB
   eval_interval_steps: 2000
   save_interval_steps: 1000
   save_total_limit: 3

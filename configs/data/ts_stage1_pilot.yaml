@@ -81,7 +81,7 @@ data:
       duration: "duration"
 
   sampler:
-    max_audio_seconds_per_batch: 680.0    # Tuned for 141GB GPUs (~98-110GB peak, ~35GB safety headroom)
+    max_audio_seconds_per_batch: 600.0    # Tuned for 141GB GPUs with Emilia fast speech (~95-105GB nominal, <110GB with token guard)
     max_batch_size: 96
     min_batch_size: 1
     mega_batch_mult: 50
