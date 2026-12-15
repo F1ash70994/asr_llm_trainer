@@ -1,7 +1,7 @@
-# Stage 1 Data Config: Bilingual Single-Speaker ASR Alignment (~1,822 hours, natural ~47% ZH : 53% EN)
-#   - ZH (~862h): MagicData train_punc (~712h, 1017 spk) + AISHELL-1 (~150h, 340 spk)
-#   - EN (~960h): LibriSpeech clean (~460h) + LibriSpeech other (~500h)
-# All sources use weight=1.0 (zero artificial oversampling).
+# Stage 1 Data Config (Scheme A): Balanced 1:1 Bilingual Single-Speaker ASR (~882h, all punctuated JSONL)
+#   - ZH (~450h): MagicData train_punc (~300h via weight=0.42 across all 1017 spk) + AISHELL-1 train_punc (~150.9h, 340 spk)
+#   - EN (~432h): LibriSpeech-PC train_clean_100 (~91.6h) + train_clean_360 (~340h), both weight=1.0
+# All sources are pure local JSONL with restored punctuation/casing and exact real durations.
 
 data:
   train:
@@ -10,10 +10,10 @@ data:
     min_duration: 0.3
     max_duration: 30.0
     datasets:
-      # 1. MagicData ZH (~712h, smartphone-recorded Mandarin with punctuation)
+      # 1. MagicData ZH (~711.8h * 0.42 ≈ 299h, smartphone-recorded Mandarin with restored punctuation)
       - name: "jsonl"
         manifest_path: "${DATA_ROOT}/MagicData/manifests/train_punc.jsonl"
-        weight: 1.0
+        weight: 0.42
         default_prompt: "Transcribe the audio accurately."
         field_map:
           id: "id"
@@ -21,7 +21,7 @@ data:
           target: "text"
           duration: "duration"
 
-      # 2. AISHELL-1 ZH (~150h, with punctuation matching MagicData)
+      # 2. AISHELL-1 ZH (~150.9h, Mandarin with restored punctuation)
       - name: "jsonl"
         manifest_path: "${DATA_ROOT}/AISHELL-1_full/manifests/train_punc.jsonl"
         weight: 1.0
@@ -32,33 +32,27 @@ data:
           target: "text"
           duration: "duration"
 
-      # 3. LibriSpeech EN clean (~460h, labels overridden with LibriSpeech-PC OpenSLR 145 punctuation & casing)
-      - name: "huggingface"
-        path: "${DATA_ROOT}/librispeech_asr"
-        subset: "clean"
-        split: "train.100+train.360"
+      # 3. LibriSpeech-PC EN train-clean-100 (~91.6h, restored punctuation & casing, real durations)
+      - name: "jsonl"
+        manifest_path: "${DATA_ROOT}/librispeech_pc/manifests/train_clean_100.jsonl"
         weight: 1.0
-        text_override_path: "${DATA_ROOT}/librispeech_pc"
-        drop_unmatched_text_override: true
         default_prompt: "Transcribe the audio accurately."
         field_map:
           id: "id"
-          audio: "audio"
+          audio: "audio_path"
           target: "text"
+          duration: "duration"
 
-      # 4. LibriSpeech EN other (~500h, labels overridden with LibriSpeech-PC OpenSLR 145 punctuation & casing)
-      - name: "huggingface"
-        path: "${DATA_ROOT}/librispeech_asr"
-        subset: "other"
-        split: "train.500"
+      # 4. LibriSpeech-PC EN train-clean-360 (~340h, restored punctuation & casing, real durations)
+      - name: "jsonl"
+        manifest_path: "${DATA_ROOT}/librispeech_pc/manifests/train_clean_360.jsonl"
         weight: 1.0
-        text_override_path: "${DATA_ROOT}/librispeech_pc"
-        drop_unmatched_text_override: true
         default_prompt: "Transcribe the audio accurately."
         field_map:
           id: "id"
-          audio: "audio"
+          audio: "audio_path"
           target: "text"
+          duration: "duration"
 
   val:
     name: "jsonl"
