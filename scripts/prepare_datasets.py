@@ -403,34 +403,55 @@ MODEL_REGISTRY: Dict[str, ModelSpec] = {
 # ==============================================================================
 
 
-def _run_cmd(cmd: Sequence[str], *, cwd: Optional[Path] = None) -> None:
+def _run_cmd(
+    cmd: Sequence[str],
+    *,
+    cwd: Optional[Path] = None,
+    restore_signals: bool = True,
+) -> None:
     print(f"[CMD] {' '.join(cmd)}")
-    subprocess.run(list(cmd), cwd=str(cwd) if cwd else None, check=True)
+    subprocess.run(
+        list(cmd),
+        cwd=str(cwd) if cwd else None,
+        check=True,
+        restore_signals=restore_signals,
+    )
 
 
 def _download_url(url: str, dest_dir: Path, filename: str, connections: int = 16) -> Path:
     dest_dir.mkdir(parents=True, exist_ok=True)
     target = dest_dir / filename
     if shutil.which("aria2c"):
-        _run_cmd(
-            [
-                "aria2c",
-                "--no-conf=true",
-                "-c",
-                "-x",
-                str(connections),
-                "-s",
-                str(connections),
-                "-k",
-                "10M",
-                "--file-allocation=none",
-                "-d",
-                str(dest_dir),
-                "-o",
-                filename,
-                url,
-            ]
-        )
+        cmd = [
+            "aria2c",
+            "--no-conf=true",
+            "-c",
+            "-x",
+            str(connections),
+            "-s",
+            str(connections),
+            "-k",
+            "10M",
+            "--file-allocation=none",
+            "-d",
+            str(dest_dir),
+            "-o",
+            filename,
+            url,
+        ]
+        try:
+            # Keep Python's SIGPIPE=SIG_IGN in child so aria2c does not die with -13
+            # when tearing down 16 HTTPS/TLS connections at download completion.
+            _run_cmd(cmd, restore_signals=False)
+        except subprocess.CalledProcessError as exc:
+            aria_ctrl = dest_dir / f"{filename}.aria2"
+            if exc.returncode == -13 and target.is_file() and target.stat().st_size > 0 and not aria_ctrl.exists():
+                print(
+                    f"[WARN] aria2c exited with SIGPIPE (-13) on teardown, but {target} "
+                    f"({target.stat().st_size:,} bytes) completed cleanly with no .aria2 leftover; continuing."
+                )
+            else:
+                raise
     elif shutil.which("wget"):
         _run_cmd(["wget", "--no-config", "--no-hsts", "-c", "-O", str(target), url])
     else:
