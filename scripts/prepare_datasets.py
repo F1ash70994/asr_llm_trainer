@@ -37,14 +37,15 @@ Note:
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import os
 import random
 import re
 import shutil
+import struct
 import subprocess
 import sys
-import tarfile
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -418,6 +419,54 @@ def _run_cmd(
     )
 
 
+def _done_marker_path(parent: Path, kind: str, name: str) -> Path:
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", name)
+    return parent / f".{kind}.{safe}.done"
+
+
+def _is_done_marker_valid(marker: Path, expected_size: Optional[int] = None) -> bool:
+    if not marker.is_file():
+        return False
+    if expected_size is None:
+        return True
+    try:
+        meta = json.loads(marker.read_text(encoding="utf-8"))
+        return int(meta.get("size", -1)) == int(expected_size)
+    except Exception:
+        return False
+
+
+def _write_done_marker(marker: Path, *, size: Optional[int] = None) -> None:
+    try:
+        payload = {"size": int(size)} if size is not None else {"done": True}
+        marker.write_text(json.dumps(payload), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _fast_wav_duration(path_str: str) -> float:
+    """Fast 44-byte RIFF/PCM WAV duration reader (3-5x faster than soundfile.info on NFS).
+
+    Falls back cleanly to ``soundfile.info`` for extended WAV headers or non-WAV formats.
+    """
+    if path_str.lower().endswith(".wav"):
+        try:
+            with open(path_str, "rb") as f:
+                hdr = f.read(44)
+            if len(hdr) == 44 and hdr[0:4] == b"RIFF" and hdr[8:12] == b"WAVE" and hdr[12:16] == b"fmt ":
+                fmt_size = struct.unpack_from("<I", hdr, 16)[0]
+                byte_rate = struct.unpack_from("<I", hdr, 28)[0]
+                if fmt_size == 16 and hdr[36:40] == b"data" and byte_rate > 0:
+                    data_size = struct.unpack_from("<I", hdr, 40)[0]
+                    if data_size > 0:
+                        return data_size / float(byte_rate)
+        except Exception:
+            pass
+    import soundfile as sf
+
+    return float(sf.info(path_str).duration)
+
+
 def _download_url(url: str, dest_dir: Path, filename: str, connections: int = 16) -> Path:
     dest_dir.mkdir(parents=True, exist_ok=True)
     target = dest_dir / filename
@@ -426,6 +475,12 @@ def _download_url(url: str, dest_dir: Path, filename: str, connections: int = 16
             "aria2c",
             "--no-conf=true",
             "-c",
+            "--auto-file-renaming=false",
+            "--allow-overwrite=true",
+            "--max-tries=5",
+            "--retry-wait=3",
+            "--connect-timeout=15",
+            "--timeout=60",
             "-x",
             str(connections),
             "-s",
@@ -453,7 +508,7 @@ def _download_url(url: str, dest_dir: Path, filename: str, connections: int = 16
             else:
                 raise
     elif shutil.which("wget"):
-        _run_cmd(["wget", "--no-config", "--no-hsts", "-c", "-O", str(target), url])
+        _run_cmd(["wget", "--no-config", "--no-hsts", "-c", "--tries=5", "-O", str(target), url])
     else:
         raise RuntimeError("Neither `aria2c` nor `wget` found in PATH.")
     return target
@@ -466,6 +521,7 @@ def download_dataset(
     mirror: str = "elda",
     connections: int = 16,
     emilia_patterns: Optional[Sequence[str]] = None,
+    force: bool = False,
 ) -> None:
     ds_dir = data_root / spec.dir_name
     ds_dir.mkdir(parents=True, exist_ok=True)
@@ -483,16 +539,23 @@ def download_dataset(
                 else f"{base_url}/{fspec.rel_url.lstrip('/')}"
             )
             target = ds_dir / fspec.filename
-            if (
-                target.is_file()
-                and not (ds_dir / f"{fspec.filename}.aria2").exists()
-                and fspec.expected_bytes is not None
-                and target.stat().st_size == fspec.expected_bytes
-            ):
-                print(f"[OK] Already complete: {target} ({fspec.expected_bytes} bytes)")
-                continue
+            aria_ctrl = ds_dir / f"{fspec.filename}.aria2"
+            dl_marker = _done_marker_path(ds_dir, "downloaded", fspec.filename)
+            ex_marker = _done_marker_path(ds_dir, "extracted", fspec.filename)
+            if not force:
+                # Skip if already extracted (e.g. previous run used --clean-archives)
+                if ex_marker.is_file() and not target.exists():
+                    print(f"[SKIP] Already extracted: {spec.key}/{fspec.filename}")
+                    continue
+                if target.is_file() and not aria_ctrl.exists():
+                    sz = target.stat().st_size
+                    if (fspec.expected_bytes is not None and sz == fspec.expected_bytes) or _is_done_marker_valid(dl_marker, sz):
+                        print(f"[OK] Already complete: {target} ({sz:,} bytes)")
+                        continue
             print(f"[DOWNLOAD] {spec.key}: {fspec.filename} (~{fspec.approx_gb} GB) from {url}")
             _download_url(url, ds_dir, fspec.filename, connections=connections)
+            if target.is_file() and not aria_ctrl.exists():
+                _write_done_marker(dl_marker, size=target.stat().st_size)
         return
 
     if spec.source_type == "hf_snapshot":
@@ -520,7 +583,7 @@ def download_dataset(
 
     if spec.source_type == "hf_fleurs":
         # FLEURS en_us is downloaded & exported directly via datasets -> wav + manifests
-        _build_fleurs_from_hf(ds_dir)
+        _build_fleurs_from_hf(ds_dir, force=force)
         return
 
     raise ValueError(f"Unsupported source_type: {spec.source_type}")
@@ -584,11 +647,19 @@ def _extract_tar_archive(archive: Path, dest_dir: Path) -> None:
                 chunk = f.read(1024 * 1024)
                 if not chunk:
                     break
-                proc.stdin.write(chunk)
+                try:
+                    proc.stdin.write(chunk)
+                except BrokenPipeError:
+                    # Let proc.wait() below surface the true tar error code
+                    break
                 pbar.update(len(chunk))
-        proc.stdin.close()
+        try:
+            proc.stdin.close()
+        except BrokenPipeError:
+            pass
     except Exception:
         proc.kill()
+        proc.wait()
         raise
     ret = proc.wait()
     if ret != 0:
@@ -598,27 +669,68 @@ def _extract_tar_archive(archive: Path, dest_dir: Path) -> None:
 def _unpack_nested_tar(args: Tuple[str, str, bool]) -> None:
     tar_path_s, out_dir_s, clean = args
     tar_path = Path(tar_path_s)
-    with tarfile.open(tar_path, "r:gz") as tf:
-        tf.extractall(path=out_dir_s)
+    # Use system `tar` instead of Python's `tarfile.extractall` to avoid parallel
+    # os.makedirs(exist_ok=False) FileExistsError race on shared train/dev/test dirs
+    # and to get much faster native decompression.
+    is_gz = tar_path.name.endswith((".gz", ".tgz"))
+    flag = "-xzf" if is_gz else "-xf"
+    subprocess.run(["tar", flag, tar_path_s, "-C", out_dir_s], check=True)
     if clean:
-        tar_path.unlink()
+        tar_path.unlink(missing_ok=True)
 
 
-def extract_dataset(spec: DatasetSpec, data_root: Path, *, clean_archives: bool = False, workers: int = 16) -> None:
+def _unpack_shard_worker(args: Tuple[str, str, bool, bool]) -> str:
+    """Parallel worker for Emilia / WSC-Train tar shards with idempotent done-markers."""
+    tar_path_s, dest_dir_s, clean, force = args
+    archive = Path(tar_path_s)
+    dest = Path(dest_dir_s)
+    marker = _done_marker_path(archive.parent, "extracted", archive.name)
+    sz = archive.stat().st_size
+    if not force and _is_done_marker_valid(marker, sz):
+        return "skipped"
+    dest.mkdir(parents=True, exist_ok=True)
+    is_gz = archive.name.endswith((".gz", ".tgz"))
+    flag = "-xzf" if is_gz else "-xf"
+    subprocess.run(["tar", flag, tar_path_s, "-C", dest_dir_s], check=True)
+    _write_done_marker(marker, size=sz)
+    if clean:
+        archive.unlink(missing_ok=True)
+    return "extracted"
+
+
+def extract_dataset(
+    spec: DatasetSpec,
+    data_root: Path,
+    *,
+    clean_archives: bool = False,
+    workers: int = 16,
+    force: bool = False,
+) -> None:
     ds_dir = data_root / spec.dir_name
     if spec.key in ("wsc_train", "emilia"):
         archives = sorted(list(ds_dir.rglob("*.tar.gz")) + list(ds_dir.rglob("*.tgz")) + list(ds_dir.rglob("*.tar")))
         if not archives:
             print(f"[SKIP] {spec.key}: no tar archives found under {ds_dir}.")
             return
+        tasks = []
         for archive in archives:
             dest = (archive.parent / archive.stem) if spec.key == "emilia" else archive.parent
-            dest.mkdir(parents=True, exist_ok=True)
-            print(f"[EXTRACT] {archive} -> {dest}")
-            _extract_tar_archive(archive, dest)
-            if clean_archives:
-                archive.unlink()
-                print(f"[CLEAN] Removed {archive}")
+            tasks.append((str(archive), str(dest), clean_archives, force))
+        n_workers = max(1, min(workers, len(tasks)))
+        print(f"[EXTRACT] {spec.key}: {len(tasks)} shard(s) using {n_workers} worker(s)...")
+        extracted_cnt, skipped_cnt = 0, 0
+        with ProcessPoolExecutor(max_workers=n_workers) as ex:
+            for status in _make_pbar(
+                ex.map(_unpack_shard_worker, tasks),
+                total=len(tasks),
+                desc=f"Extract {spec.key}",
+                unit="tar",
+            ):
+                if status == "extracted":
+                    extracted_cnt += 1
+                else:
+                    skipped_cnt += 1
+        print(f"[EXTRACT] {spec.key}: extracted={extracted_cnt}, skipped={skipped_cnt}")
         return
 
     if spec.source_type != "openslr":
@@ -627,15 +739,24 @@ def extract_dataset(spec: DatasetSpec, data_root: Path, *, clean_archives: bool 
 
     for fspec in spec.openslr_files:
         archive = ds_dir / fspec.filename
+        marker = _done_marker_path(ds_dir, "extracted", fspec.filename)
         if not archive.is_file():
-            print(f"[WARN] Archive not found, skipping: {archive}")
+            if marker.is_file():
+                print(f"[SKIP] Already extracted: {spec.key}/{fspec.filename}")
+            else:
+                print(f"[WARN] Archive not found, skipping: {archive}")
             continue
         if (ds_dir / f"{fspec.filename}.aria2").exists():
             raise RuntimeError(f"Incomplete download detected (.aria2 exists): {archive}")
+        sz = archive.stat().st_size
+        if not force and _is_done_marker_valid(marker, sz):
+            print(f"[SKIP] Already extracted: {archive}")
+            continue
         print(f"[EXTRACT] {archive} -> {ds_dir}")
         _extract_tar_archive(archive, ds_dir)
+        _write_done_marker(marker, size=sz)
         if clean_archives:
-            archive.unlink()
+            archive.unlink(missing_ok=True)
             print(f"[CLEAN] Removed {archive}")
 
     # AISHELL-1_full has ~400 nested per-speaker tar.gz archives inside data_aishell/wav/
@@ -643,6 +764,13 @@ def extract_dataset(spec: DatasetSpec, data_root: Path, *, clean_archives: bool 
         wav_dir = ds_dir / "data_aishell" / "wav"
         nested = sorted(wav_dir.glob("*.tar.gz")) if wav_dir.is_dir() else []
         if nested:
+            nested_marker = _done_marker_path(wav_dir, "extracted", "nested_speakers")
+            if not force and _is_done_marker_valid(nested_marker, len(nested)):
+                print(f"[SKIP] AISHELL-1 nested speaker archives already unpacked ({len(nested)} tars).")
+                return
+            # Pre-create shared split dirs before parallel unpacking to prevent any mkdir races
+            for split_sub in ("train", "dev", "test"):
+                (wav_dir / split_sub).mkdir(parents=True, exist_ok=True)
             print(f"[EXTRACT] Unpacking {len(nested)} nested AISHELL-1 speaker archives ({workers} workers)...")
             tasks = [(str(p), str(wav_dir), clean_archives) for p in nested]
             with ProcessPoolExecutor(max_workers=workers) as ex:
@@ -653,6 +781,7 @@ def extract_dataset(spec: DatasetSpec, data_root: Path, *, clean_archives: bool 
                     unit="tar",
                 ):
                     pass
+            _write_done_marker(nested_marker, size=len(nested))
 
 
 # ==============================================================================
@@ -661,11 +790,9 @@ def extract_dataset(spec: DatasetSpec, data_root: Path, *, clean_archives: bool 
 
 
 def _sf_duration_worker(item: Tuple[str, str, str, str]) -> Optional[str]:
-    import soundfile as sf
-
     uid, wp, txt, spk = item
     try:
-        dur = round(float(sf.info(wp).duration), 3)
+        dur = round(_fast_wav_duration(wp), 3)
         if dur < 0.3 or dur > 35.0:
             return None
         return json.dumps(
@@ -875,7 +1002,7 @@ def _build_aishell4_manifests(ds_dir: Path) -> None:
         print(f"[MANIFEST] AISHELL-4 {sp:5s}: {len(recs):7d} segs ({hrs:.2f}h) -> {out_path}")
 
 
-def _build_fleurs_from_hf(ds_dir: Path) -> None:
+def _build_fleurs_from_hf(ds_dir: Path, *, force: bool = False) -> None:
     import datasets
     import soundfile as sf
 
@@ -885,6 +1012,10 @@ def _build_fleurs_from_hf(ds_dir: Path) -> None:
     wav_root.mkdir(parents=True, exist_ok=True)
 
     for hf_split, out_name in (("train", "en_us_train"), ("validation", "en_us_dev")):
+        out_path = out_dir / f"{out_name}.jsonl"
+        if not force and out_path.is_file() and out_path.stat().st_size > 0:
+            print(f"[SKIP] FLEURS {out_name} manifest already exists: {out_path}")
+            continue
         try:
             # Prefer HuggingFace auto-converted Parquet branch (required by datasets >= 4.0)
             ds = datasets.load_dataset(
@@ -902,17 +1033,38 @@ def _build_fleurs_from_hf(ds_dir: Path) -> None:
                 trust_remote_code=True,
                 cache_dir=os.environ.get("HF_DATASETS_CACHE"),
             )
-        out_path = out_dir / f"{out_name}.jsonl"
+        # Disable torchcodec decoding (datasets >= 4.0) and decode raw bytes via soundfile
+        if "audio" in ds.column_names:
+            ds = ds.cast_column("audio", datasets.Audio(decode=False))
         cnt = 0
         with out_path.open("w", encoding="utf-8") as fout:
             for idx, row in enumerate(_make_pbar(ds, total=len(ds), desc=f"Export FLEURS {out_name}", unit="utt")):
                 audio = row["audio"]
-                arr, sr = audio["array"], int(audio["sampling_rate"])
                 uid = str(row.get("id", f"{out_name}_{idx}"))
                 wp = wav_root / f"{out_name}_{uid}_{idx}.wav"
-                if not wp.is_file():
-                    sf.write(str(wp), arr, sr, subtype="PCM_16")
-                dur = round(len(arr) / float(sr), 3)
+                if isinstance(audio, dict) and audio.get("bytes") is not None:
+                    raw_bytes = bytes(audio["bytes"])
+                    if not wp.is_file():
+                        arr, sr = sf.read(io.BytesIO(raw_bytes), dtype="float32")
+                        sf.write(str(wp), arr, int(sr), subtype="PCM_16")
+                        dur = round(len(arr) / float(sr), 3)
+                    else:
+                        dur = round(_fast_wav_duration(str(wp)), 3)
+                elif isinstance(audio, dict) and audio.get("array") is not None:
+                    arr, sr = audio["array"], int(audio["sampling_rate"])
+                    if not wp.is_file():
+                        sf.write(str(wp), arr, sr, subtype="PCM_16")
+                    dur = round(len(arr) / float(sr), 3)
+                elif isinstance(audio, dict) and audio.get("path") and Path(str(audio["path"])).is_file():
+                    src_p = Path(str(audio["path"]))
+                    if not wp.is_file():
+                        arr, sr = sf.read(str(src_p), dtype="float32")
+                        sf.write(str(wp), arr, int(sr), subtype="PCM_16")
+                        dur = round(len(arr) / float(sr), 3)
+                    else:
+                        dur = round(_fast_wav_duration(str(wp)), 3)
+                else:
+                    continue
                 txt = str(row.get("raw_transcription") or row.get("transcription") or "").strip()
                 if not txt:
                     continue
@@ -1051,60 +1203,86 @@ def _build_alimeeting_manifests(ds_dir: Path) -> None:
         print(f"[MANIFEST] AliMeeting {sp:10s}: {len(recs):7d} segs ({hrs:.2f}h) -> {out_path}")
 
 
-def _build_emilia_manifests(ds_dir: Path) -> None:
-    """Build standard manifests/{zh,en,train}.jsonl from extracted Emilia WebDataset json + audio files."""
+def _emilia_json_worker(jf_str: str) -> Optional[Tuple[str, float, str]]:
+    jf = Path(jf_str)
+    audio_path = None
+    for ext in (".mp3", ".wav", ".flac", ".ogg"):
+        cand = jf.with_suffix(ext)
+        if cand.is_file():
+            audio_path = cand
+            break
+    if audio_path is None:
+        return None
+    try:
+        obj = json.loads(jf.read_text(encoding="utf-8", errors="ignore"))
+    except Exception:
+        return None
+    txt = str(obj.get("text") or "").strip()
+    dur = float(obj.get("duration", 0.0) or 0.0)
+    if not txt or dur < 0.3 or dur > 35.0:
+        return None
+    lang = str(obj.get("language") or "").lower()
+    if not lang:
+        p_up = jf_str.upper()
+        lang = "zh" if "/ZH/" in p_up else ("en" if "/EN/" in p_up else "unknown")
+    rec = {
+        "id": str(obj.get("id") or jf.stem),
+        "audio_path": str(audio_path),
+        "text": txt,
+        "duration": round(dur, 3),
+        "language": lang,
+        "speaker_id": str(obj.get("speaker") or ""),
+        "dnsmos": obj.get("dnsmos"),
+    }
+    return lang, dur, json.dumps(rec, ensure_ascii=False)
+
+
+def _build_emilia_manifests(ds_dir: Path, workers: int = 16) -> None:
+    """Build standard manifests/{zh,en,train}.jsonl in parallel with streaming writes."""
     out_dir = ds_dir / "manifests"
     out_dir.mkdir(parents=True, exist_ok=True)
-    json_files = [p for p in sorted(ds_dir.rglob("*.json")) if p.parent != out_dir]
+    json_files = [str(p) for p in sorted(ds_dir.rglob("*.json")) if p.parent != out_dir]
     if not json_files:
         print(f"[WARN] Emilia-Dataset: no extracted .json files found under {ds_dir}. Run `extract` first.")
         return
 
-    audio_exts = (".mp3", ".wav", ".flac", ".ogg")
-    buckets: Dict[str, List[Dict[str, Any]]] = {"train": [], "zh": [], "en": []}
-    for jf in _make_pbar(json_files, total=len(json_files), desc="Manifest Emilia", unit="utt"):
-        audio_path = None
-        for ext in audio_exts:
-            cand = jf.with_suffix(ext)
-            if cand.is_file():
-                audio_path = cand
-                break
-        if audio_path is None:
-            continue
-        try:
-            obj = json.loads(jf.read_text(encoding="utf-8", errors="ignore"))
-        except Exception:
-            continue
-        txt = str(obj.get("text") or "").strip()
-        dur = float(obj.get("duration", 0.0) or 0.0)
-        if not txt or dur < 0.3 or dur > 35.0:
-            continue
-        lang = str(obj.get("language") or "").lower()
-        if not lang:
-            p_up = str(jf).upper()
-            lang = "zh" if "/ZH/" in p_up else ("en" if "/EN/" in p_up else "unknown")
-        rec = {
-            "id": str(obj.get("id") or jf.stem),
-            "audio_path": str(audio_path),
-            "text": txt,
-            "duration": round(dur, 3),
-            "language": lang,
-            "speaker_id": str(obj.get("speaker") or ""),
-            "dnsmos": obj.get("dnsmos"),
-        }
-        buckets["train"].append(rec)
-        if lang in ("zh", "en"):
-            buckets[lang].append(rec)
+    counts = {"train": 0, "zh": 0, "en": 0}
+    secs = {"train": 0.0, "zh": 0.0, "en": 0.0}
+    p_train = out_dir / "train.jsonl"
+    p_zh = out_dir / "zh.jsonl"
+    p_en = out_dir / "en.jsonl"
+    with (
+        ProcessPoolExecutor(max_workers=workers) as ex,
+        p_train.open("w", encoding="utf-8") as f_train,
+        p_zh.open("w", encoding="utf-8") as f_zh,
+        p_en.open("w", encoding="utf-8") as f_en,
+    ):
+        for res in _make_pbar(
+            ex.map(_emilia_json_worker, json_files, chunksize=500),
+            total=len(json_files),
+            desc="Manifest Emilia",
+            unit="utt",
+        ):
+            if res is None:
+                continue
+            lang, dur, line = res
+            f_train.write(line + "\n")
+            counts["train"] += 1
+            secs["train"] += dur
+            if lang == "zh":
+                f_zh.write(line + "\n")
+                counts["zh"] += 1
+                secs["zh"] += dur
+            elif lang == "en":
+                f_en.write(line + "\n")
+                counts["en"] += 1
+                secs["en"] += dur
 
-    for sp, recs in buckets.items():
-        if not recs:
-            continue
-        out_path = out_dir / f"{sp}.jsonl"
-        with out_path.open("w", encoding="utf-8") as fout:
-            for r in recs:
-                fout.write(json.dumps(r, ensure_ascii=False) + "\n")
-        hrs = sum(r["duration"] for r in recs) / 3600.0
-        print(f"[MANIFEST] Emilia {sp:5s}: {len(recs):7d} samples ({hrs:.2f}h) -> {out_path}")
+    for sp, p in (("train", p_train), ("zh", p_zh), ("en", p_en)):
+        if counts[sp] == 0:
+            p.unlink(missing_ok=True)
+        else:
+            print(f"[MANIFEST] Emilia {sp:5s}: {counts[sp]:7d} samples ({secs[sp]/3600:.2f}h) -> {p}")
 
 
 def _build_librispeech_pc_manifests(ds_dir: Path) -> None:
@@ -1166,11 +1344,9 @@ def _build_librispeech_pc_manifests(ds_dir: Path) -> None:
 
 
 def _musan_worker(item: Tuple[str, str, str]) -> Optional[str]:
-    import soundfile as sf
-
     uid, wp, cat = item
     try:
-        dur = round(float(sf.info(wp).duration), 3)
+        dur = round(_fast_wav_duration(wp), 3)
         if dur <= 0.0:
             return None
         return json.dumps(
@@ -1214,7 +1390,7 @@ def _build_musan_manifests(ds_dir: Path, workers: int = 16) -> None:
         print(f"[MANIFEST] MUSAN all   : {len(all_lines):6d} files -> {all_p}")
 
 
-def build_manifests(spec: DatasetSpec, data_root: Path, *, workers: int = 16) -> None:
+def build_manifests(spec: DatasetSpec, data_root: Path, *, workers: int = 16, force: bool = False) -> None:
     ds_dir = data_root / spec.dir_name
     if spec.key == "aishell1_full":
         _build_aishell1_full_manifests(ds_dir, workers=workers)
@@ -1227,13 +1403,13 @@ def build_manifests(spec: DatasetSpec, data_root: Path, *, workers: int = 16) ->
     elif spec.key == "alimeeting":
         _build_alimeeting_manifests(ds_dir)
     elif spec.key == "emilia":
-        _build_emilia_manifests(ds_dir)
+        _build_emilia_manifests(ds_dir, workers=workers)
     elif spec.key == "librispeech_pc":
         _build_librispeech_pc_manifests(ds_dir)
     elif spec.key == "musan":
         _build_musan_manifests(ds_dir, workers=workers)
     elif spec.key == "fleurs":
-        _build_fleurs_from_hf(ds_dir)
+        _build_fleurs_from_hf(ds_dir, force=force)
     elif spec.key == "wsc_train":
         _build_wsc_train_manifests(ds_dir)
     else:
@@ -1492,6 +1668,11 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         default=None,
         help="Optional HF allow_patterns override for amphion/Emilia-Dataset (e.g. 'Emilia/ZH/ZH-B0000*.tar').",
     )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Ignore .done skip markers and re-run download/extract/fleurs export from scratch.",
+    )
     args = parser.parse_args(argv)
     args.explicit_cache_root = args.cache_root is not None
     resolved = resolve_paths(
@@ -1549,6 +1730,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 mirror=args.mirror,
                 connections=args.connections,
                 emilia_patterns=args.emilia_patterns,
+                force=args.force,
             )
         for mspec in selected_models:
             download_model(mspec, args.models_root, connections=args.connections)
@@ -1560,11 +1742,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 args.data_root,
                 clean_archives=args.clean_archives,
                 workers=args.workers,
+                force=args.force,
             )
 
     if args.action in ("manifest", "all"):
         for spec in selected_ds:
-            build_manifests(spec, args.data_root, workers=args.workers)
+            build_manifests(spec, args.data_root, workers=args.workers, force=args.force)
 
     if args.action in ("verify", "all"):
         has_issues = False
