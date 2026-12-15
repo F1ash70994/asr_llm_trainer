@@ -68,7 +68,8 @@ class _FunASRPuncBackend:
             ) from exc
 
         logger.info("Loading FunASR punctuation model '%s' on %s ...", model_name, device)
-        self.model = AutoModel(model=model_name, device=device, disable_update=True)
+        hub = "hf" if (Path(model_name).is_dir() or model_name.startswith("funasr/")) else "ms"
+        self.model = AutoModel(model=model_name, hub=hub, device=device, disable_update=True)
 
     def punctuate_batch(self, texts: Sequence[str]) -> List[str]:
         outputs: List[str] = []
