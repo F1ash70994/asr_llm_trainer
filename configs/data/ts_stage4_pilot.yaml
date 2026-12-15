@@ -42,30 +42,34 @@ data:
           target: "text"
           speaker_id: "speaker_id"
           duration: "duration"
-      - format: "huggingface"
-        alias: "librispeech_clean"
-        path: "${DATA_ROOT}/librispeech_asr"
-        subset: "clean"
-        split: "train.100+train.360"
+      - format: "jsonl"
+        alias: "librispeech_clean_100"
+        manifest_path: "${DATA_ROOT}/librispeech_pc/manifests/train_clean_100.jsonl"
         weight: 1.0
-        text_override_path: "${DATA_ROOT}/librispeech_pc"
-        drop_unmatched_text_override: true
         field_map:
           id: "id"
-          audio: "audio"
+          audio: "audio_path"
           target: "text"
-      - format: "huggingface"
-        alias: "librispeech_other"
-        path: "${DATA_ROOT}/librispeech_asr"
-        subset: "other"
-        split: "train.500"
+          duration: "duration"
+      - format: "jsonl"
+        alias: "librispeech_clean_360"
+        manifest_path: "${DATA_ROOT}/librispeech_pc/manifests/train_clean_360.jsonl"
         weight: 1.0
-        text_override_path: "${DATA_ROOT}/librispeech_pc"
-        drop_unmatched_text_override: true
         field_map:
           id: "id"
-          audio: "audio"
+          audio: "audio_path"
           target: "text"
+          duration: "duration"
+      - format: "jsonl"
+        alias: "emilia_en"
+        manifest_path: "data/emilia_index/emilia_en.jsonl"
+        weight: 1.0
+        max_hours: 431.0
+        field_map:
+          id: "id"
+          target: "text"
+          speaker_id: "speaker_id"
+          duration: "duration"
 
   val:
     name: "ts_asr"

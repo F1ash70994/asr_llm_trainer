@@ -62,6 +62,8 @@ class _CorpusBackend:
         self.field_map = dict(spec.get("field_map") or {})
         self.default_duration = float(spec.get("default_duration", 5.0))
         self.weight = float(spec.get("weight", 1.0))
+        raw_max_h = spec.get("max_hours")
+        self.max_hours: Optional[float] = float(raw_max_h) if raw_max_h is not None else None
         self.max_samples = int(spec["max_samples"]) if spec.get("max_samples") else None
         self.audio_root = Path(spec["audio_root"]) if spec.get("audio_root") else None
         override_path = spec.get("text_override_path")
@@ -348,16 +350,41 @@ class DynamicCocktailTSASRDataset(BaseAudioDataset):
                     self.source_to_spks[src_idx].append(spk)
                     eligible_entries.extend(spk_list)
 
-            # Apply source weight via integer/fractional repetition
+            # Apply optional max_hours cap or integer/fractional weight (shuffled across speakers)
             weight = backend.weight
-            if eligible_entries and weight > 0:
-                reps = int(math.floor(weight))
-                frac = weight - reps
-                for _ in range(reps):
-                    self.items.extend(eligible_entries)
-                if frac > 0:
-                    take = max(1, int(round(len(eligible_entries) * frac)))
-                    self.items.extend(eligible_entries[:take])
+            max_hours = backend.max_hours
+            if eligible_entries and weight > 0 and (max_hours is None or max_hours > 0):
+                src_rng = random.Random(self.seed + src_idx * 9973)
+                if max_hours is not None:
+                    target_sec = max_hours * 3600.0
+                    shuffled = list(eligible_entries)
+                    src_rng.shuffle(shuffled)
+                    acc_sec = 0.0
+                    picked: List[_SourceEntry] = []
+                    for e in shuffled:
+                        if picked and acc_sec + e.duration > target_sec:
+                            break
+                        picked.append(e)
+                        acc_sec += e.duration
+                    self.items.extend(picked)
+                    logger.info(
+                        "Dynamic TS-ASR source '%s' capped to max_hours=%.2fh -> %d / %d entries (%.2fh).",
+                        backend.name,
+                        max_hours,
+                        len(picked),
+                        len(eligible_entries),
+                        acc_sec / 3600.0,
+                    )
+                else:
+                    reps = int(math.floor(weight))
+                    frac = weight - reps
+                    for _ in range(reps):
+                        self.items.extend(eligible_entries)
+                    if frac > 0:
+                        take = max(1, int(round(len(eligible_entries) * frac)))
+                        shuffled = list(eligible_entries)
+                        src_rng.shuffle(shuffled)
+                        self.items.extend(shuffled[:take])
 
         self.all_speakers: List[str] = sorted(self.spk_to_entries.keys())
         if len(self.all_speakers) < 2:

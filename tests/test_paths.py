@@ -61,8 +61,8 @@ def test_load_config_expands_data_root_placeholders(monkeypatch) -> None:
         "/mnt/yanshuchang/lizhou/data/musan/music",
     ]
     assert dyn.sources[0].manifest_path == "/mnt/yanshuchang/lizhou/data/MagicData/manifests/train_punc.jsonl"
-    assert dyn.sources[4].path == "/mnt/yanshuchang/lizhou/data/librispeech_asr"
-    assert dyn.sources[4].text_override_path == "/mnt/yanshuchang/lizhou/data/librispeech_pc"
+    assert dyn.sources[3].manifest_path == "/mnt/yanshuchang/lizhou/data/librispeech_pc/manifests/train_clean_100.jsonl"
+    assert dyn.sources[4].manifest_path == "/mnt/yanshuchang/lizhou/data/librispeech_pc/manifests/train_clean_360.jsonl"
 
     # CLI override paths.root_dir re-roots every placeholder in the YAML
     cfg_override = load_config(

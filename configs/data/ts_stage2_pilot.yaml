@@ -1,18 +1,22 @@
-# Stage 2 Data Config: Real Multi-Speaker + Online Dynamic-Mixing Bilingual TS-ASR (~4,000+ hours)
+# Stage 2 Data Config: Real Multi-Speaker + Online Dynamic-Mixing Bilingual TS-ASR (~4,045h/epoch, exact 1:1 ZH:EN)
 # Uses Feature-Level Separate Conv + BERT Segment Embedding (seg_id=0 ref / seg_id=1 mix, zero silence gap).
+# All sources are pure local JSONL with restored punctuation/casing and exact real durations.
 #
-# Before running Stage 2, generate the two lightweight zero-copy JSONL indices (uses 0 GB extra WAV disk):
-#   1) Real multi-speaker meetings & dialogues (AliMeeting + AISHELL-4 + MagicData-RAMC):
+# Pre-Stage-2 lightweight zero-copy index prep (uses 0 GB extra WAV disk):
+#   1) Real multi-speaker meetings & dialogues (AliMeeting + AISHELL-4 + MagicData-RAMC) + Chinese punctuation:
 #        python scripts/prepare_real_ts_data.py \
-#          --aishell4_manifest /mnt/yanshuchang/lizhou/data/AISHELL-4/manifests/train.jsonl \
-#          --aishell4_test_manifest /mnt/yanshuchang/lizhou/data/AISHELL-4/manifests/test.jsonl \
-#          --ramc_manifest /mnt/yanshuchang/lizhou/data/MagicData-RAMC/manifests/train.jsonl \
-#          --alimeeting_root /mnt/yanshuchang/lizhou/data/AliMeeting \
+#          --aishell4_manifest ${DATA_ROOT}/AISHELL-4/manifests/train.jsonl \
+#          --aishell4_test_manifest ${DATA_ROOT}/AISHELL-4/manifests/test.jsonl \
+#          --ramc_manifest ${DATA_ROOT}/MagicData-RAMC/manifests/train.jsonl \
+#          --alimeeting_root ${DATA_ROOT}/AliMeeting \
 #          --output_dir data/real_ts_train
-#   2) Emilia zero-unpack tar byte-offset index (e.g. 30 ZH tars ~1,500h + 20 EN tars ~800h):
+#        python scripts/add_zh_punctuation.py \
+#          --backend funasr --model_path ${MODELS_ROOT}/ct-punc --text_field target \
+#          --inputs data/real_ts_train/all_real_train.jsonl
+#   2) Emilia zero-unpack tar byte-offset index (e.g. 15 ZH tars ~600h + 20 EN tars ~800h):
 #        python scripts/index_emilia_tars.py \
-#          --emilia_root /mnt/yanshuchang/lizhou/data/Emilia-Dataset \
-#          --max_zh_tars 30 --max_en_tars 20 --workers 16 \
+#          --emilia_root ${DATA_ROOT}/Emilia-Dataset \
+#          --max_zh_tars 15 --max_en_tars 20 --workers 16 \
 #          --output_dir data/emilia_index
 
 prompt:
@@ -26,12 +30,12 @@ data:
     default_prompt: "Based on the reference speech at the start, only transcribe the target speaker's speech into text."
     datasets:
       # ========================================================================
-      # Track A (~25-30% steps): REAL Multi-Speaker Meetings & Phone Dialogues
+      # Track A (~16-18% steps, ~650h ZH): REAL Multi-Speaker Meetings & Dialogues
       # AliMeeting (far-field overlap + near-field headset ref) + AISHELL-4 + MagicData-RAMC
       # ========================================================================
       - name: "ts_asr"
-        weight: 3.0
-        manifest_path: "data/real_ts_train/all_real_train.jsonl"
+        weight: 2.0
+        manifest_path: "data/real_ts_train/all_real_train_punc.jsonl"
         concat_mode: "segment"
         ref_min_sec: 1.0
         ref_max_sec: 4.0
@@ -39,8 +43,8 @@ data:
         default_prompt: "Based on the reference speech at the start, only transcribe the target speaker's speech into text."
 
       # ========================================================================
-      # Track B (~70-75% steps): Online Dynamic-Mixing TS-ASR + MUSAN Noise
-      # Natural ~50% ZH : 50% EN, 10,000+ speakers, SIR [-10, +10] dB, 2-3 spk
+      # Track B (~82-84% steps): Online Dynamic-Mixing TS-ASR + MUSAN Noise
+      # Balanced 50% ZH (~1,363h + Track A 650h = 2,013h) : 50% EN (~2,032h)
       # ========================================================================
       - name: "ts_asr_dynamic"
         weight: 1.0
@@ -64,7 +68,7 @@ data:
         max_duration: 25.0
         default_prompt: "Based on the reference speech at the start, only transcribe the target speaker's speech into text."
         sources:
-          # 1. MagicData ZH (~712h, 1017 speakers, smartphone-recorded with punctuation)
+          # 1. MagicData ZH (711.8h, 1017 speakers, smartphone-recorded with restored punctuation)
           - format: "jsonl"
             alias: "magicdata_zh"
             manifest_path: "${DATA_ROOT}/MagicData/manifests/train_punc.jsonl"
@@ -76,7 +80,7 @@ data:
               speaker_id: "speaker_id"
               duration: "duration"
 
-          # 2. AISHELL-1 ZH (~150h, 340 speakers, with punctuation)
+          # 2. AISHELL-1 ZH (150.9h, 340 speakers, with restored punctuation)
           - format: "jsonl"
             alias: "aishell1_zh"
             manifest_path: "${DATA_ROOT}/AISHELL-1_full/manifests/train_punc.jsonl"
@@ -88,55 +92,52 @@ data:
               speaker_id: "speaker_id"
               duration: "duration"
 
-          # 3. Emilia ZH (wild natural long-form podcasts/interviews, zero-unpack tar seek)
+          # 3. Emilia ZH (wild natural long-form podcasts/interviews, zero-unpack tar seek, capped at 500h for 1:1 ZH:EN)
           - format: "jsonl"
             alias: "emilia_zh"
             manifest_path: "data/emilia_index/emilia_zh.jsonl"
             weight: 1.0
+            max_hours: 500.0
             field_map:
               id: "id"
               target: "text"
               speaker_id: "speaker_id"
               duration: "duration"
 
-          # 4. Emilia EN (wild natural long-form English podcasts/interviews, zero-unpack tar seek)
+          # 4. LibriSpeech-PC EN train-clean-100 (91.6h, restored PnC, pure JSONL; speaker_id auto-parsed from id)
+          - format: "jsonl"
+            alias: "librispeech_clean_100"
+            manifest_path: "${DATA_ROOT}/librispeech_pc/manifests/train_clean_100.jsonl"
+            weight: 1.0
+            field_map:
+              id: "id"
+              audio: "audio_path"
+              target: "text"
+              duration: "duration"
+
+          # 5. LibriSpeech-PC EN train-clean-360 (~340h, restored PnC, pure JSONL; speaker_id auto-parsed from id)
+          - format: "jsonl"
+            alias: "librispeech_clean_360"
+            manifest_path: "${DATA_ROOT}/librispeech_pc/manifests/train_clean_360.jsonl"
+            weight: 1.0
+            field_map:
+              id: "id"
+              audio: "audio_path"
+              target: "text"
+              duration: "duration"
+
+          # 6. Emilia EN (wild natural long-form podcasts/interviews, zero-unpack tar seek)
+          # With 20 EN tars (~800h), weight=2.0 gives ~1,600h of distinct dynamic mixtures (exact 1:1 ZH:EN).
+          # If you index 40+ EN tars (~1,600h+), switch to weight=1.0 and max_hours=1550.0.
           - format: "jsonl"
             alias: "emilia_en"
             manifest_path: "data/emilia_index/emilia_en.jsonl"
-            weight: 1.0
+            weight: 2.0
             field_map:
               id: "id"
               target: "text"
               speaker_id: "speaker_id"
               duration: "duration"
-
-          # 5. LibriSpeech EN clean (~460h, LibriSpeech-PC restored punctuation & casing)
-          - format: "huggingface"
-            alias: "librispeech_clean"
-            path: "${DATA_ROOT}/librispeech_asr"
-            subset: "clean"
-            split: "train.100+train.360"
-            weight: 1.0
-            text_override_path: "${DATA_ROOT}/librispeech_pc"
-            drop_unmatched_text_override: true
-            field_map:
-              id: "id"
-              audio: "audio"
-              target: "text"
-
-          # 6. LibriSpeech EN other (~500h, LibriSpeech-PC restored punctuation & casing)
-          - format: "huggingface"
-            alias: "librispeech_other"
-            path: "${DATA_ROOT}/librispeech_asr"
-            subset: "other"
-            split: "train.500"
-            weight: 1.0
-            text_override_path: "${DATA_ROOT}/librispeech_pc"
-            drop_unmatched_text_override: true
-            field_map:
-              id: "id"
-              audio: "audio"
-              target: "text"
 
   val:
     name: "ts_asr"
