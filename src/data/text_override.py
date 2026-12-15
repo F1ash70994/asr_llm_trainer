@@ -13,6 +13,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Union
 
+from src.core.paths import data_path
+
 logger = logging.getLogger(__name__)
 
 
@@ -37,11 +39,12 @@ def load_text_override_entries(path: Union[str, Path]) -> Dict[str, TextOverride
         return _ENTRY_CACHE[cache_key]
 
     if not p.exists():
+        hint_dir = data_path("librispeech_pc")
         raise FileNotFoundError(
             f"text_override_path not found: {p}\n"
             "If using LibriSpeech-PC (OpenSLR 145), download & extract it first:\n"
-            "  mkdir -p /lizhou/data/librispeech_pc && cd /lizhou/data/librispeech_pc\n"
-            "  wget http://openslr.magicdatatech.com/resources/145/manifests.tar.gz && tar -xzf manifests.tar.gz"
+            f"  mkdir -p {hint_dir} && cd {hint_dir}\n"
+            "  wget --no-config --no-hsts http://openslr.magicdatatech.com/resources/145/manifests.tar.gz && tar -xzf manifests.tar.gz"
         )
 
     files: List[Path]

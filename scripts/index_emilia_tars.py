@@ -8,7 +8,7 @@ to the exact byte range in O(1) time with zero disk duplication.
 
 Example:
     python scripts/index_emilia_tars.py \
-      --emilia_root /lizhou/data/Emilia-Dataset \
+      --emilia_root /mnt/yanshuchang/lizhou/data/Emilia-Dataset \
       --max_zh_tars 30 \
       --max_en_tars 20 \
       --min_dnsmos 3.0 \
@@ -22,11 +22,18 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import sys
 import tarfile
 from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from src.core.paths import data_path
 
 logging.basicConfig(level=logging.INFO, format="[%(asctime)s][%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
@@ -211,7 +218,7 @@ def index_language_split(
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Zero-unpack tar byte-offset indexer for Emilia-Dataset.")
-    parser.add_argument("--emilia_root", type=str, default="/lizhou/data/Emilia-Dataset")
+    parser.add_argument("--emilia_root", type=str, default=data_path("Emilia-Dataset"))
     parser.add_argument("--max_zh_tars", type=int, default=30, help="Number of ZH tar archives to index (0 to skip; ~50h/tar).")
     parser.add_argument("--max_en_tars", type=int, default=20, help="Number of EN tar archives to index (0 to skip; ~40h/tar).")
     parser.add_argument("--min_duration", type=float, default=1.0)

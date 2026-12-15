@@ -9,8 +9,8 @@ Checks:
 
 Usage:
     python scripts/verify_stage2_data.py \
-      --whisper_path /lizhou/models/whisper-large-v3 \
-      --qwen_path /lizhou/models/Qwen3-8B
+      --whisper_path /mnt/yanshuchang/lizhou/models/whisper-large-v3 \
+      --qwen_path /mnt/yanshuchang/lizhou/models/Qwen3-8B
 """
 
 from __future__ import annotations
@@ -27,6 +27,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.core.config import load_config
+from src.core.paths import model_path
 from src.data import AudioProcessor, build_dataset
 
 
@@ -97,8 +98,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--model_cfg", type=str, default="configs/model/whisper_qwen3_8b_ts.yaml")
     parser.add_argument("--data_cfg", type=str, default="configs/data/ts_stage2_pilot.yaml")
     parser.add_argument("--train_cfg", type=str, default="configs/train/ts_stage2_ts_asr.yaml")
-    parser.add_argument("--whisper_path", type=str, default="/lizhou/models/whisper-large-v3")
-    parser.add_argument("--qwen_path", type=str, default="/lizhou/models/Qwen3-8B")
+    parser.add_argument("--whisper_path", type=str, default=model_path("whisper-large-v3"))
+    parser.add_argument("--qwen_path", type=str, default=model_path("Qwen3-8B"))
     parser.add_argument("--samples_per_track", type=int, default=3)
     return parser.parse_args()
 

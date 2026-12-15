@@ -1,0 +1,21 @@
+# ==============================================================================
+# Single Entry Point for Framework Root Paths (Data / Models / Cache)
+# ==============================================================================
+# To relocate this project to another server, disk, or user directory, ONLY edit
+# `root_dir` below (or export ASR_LLM_ROOT_DIR=/new/root in your shell / my_env.sh).
+#
+# Placeholders automatically expanded in ALL YAML configs by `src/core/config.py`:
+#   ${ROOT_DIR}    -> root_dir    (default: /mnt/yanshuchang/lizhou)
+#   ${DATA_ROOT}   -> data_root   or <root_dir>/data
+#   ${MODELS_ROOT} -> models_root or <root_dir>/models
+#   ${CACHE_ROOT}  -> cache_root  or <root_dir>/cache
+#
+# All Python scripts (`src/core/paths.py`) and Shell scripts (`scripts/run_ts_*.sh`)
+# also read directly from this file.
+
+root_dir: "/mnt/yanshuchang/lizhou"
+
+# Optional explicit overrides (leave null to derive from root_dir):
+data_root: null
+models_root: null
+cache_root: null

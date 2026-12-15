@@ -9,6 +9,8 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Union
 
 import yaml
 
+from src.core.paths import expand_path_placeholders
+
 logger = logging.getLogger(__name__)
 
 
@@ -167,6 +169,9 @@ def load_config(
     cli_dict = parse_cli_overrides(overrides)
     if cli_dict:
         merged = deep_merge(merged, cli_dict)
+
+    paths_override = merged.get("paths") if isinstance(merged.get("paths"), Mapping) else None
+    merged = expand_path_placeholders(merged, overrides=paths_override)
 
     config = ConfigDict(merged)
     if validate:

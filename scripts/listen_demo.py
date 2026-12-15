@@ -12,20 +12,20 @@ Examples:
     # 1. Browse ALL eval runs under outputs/ (with both Chinese & English audio datasets loaded)
     python scripts/listen_demo.py \
       --outputs_dir outputs/ \
-      --eval_data /lizhou/data/AISHELL-1 /lizhou/data/librispeech_asr:clean:test \
+      --eval_data /mnt/yanshuchang/lizhou/data/AISHELL-1 /mnt/yanshuchang/lizhou/data/librispeech_asr:clean:test \
       --port 7860
 
     # 2. Browse ALL eval runs under outputs/ using eval YAML configs
     python scripts/listen_demo.py \
       --outputs_dir outputs/ \
       --data_cfg configs/eval/zh_aishell.yaml \
-      --override data.eval.path=/lizhou/data/AISHELL-1 \
+      --override data.eval.path=/mnt/yanshuchang/lizhou/data/AISHELL-1 \
       --port 7860
 
     # 3. Single eval_results.jsonl mode (still supported)
     python scripts/listen_demo.py \
       --eval_results outputs/canary_ft_zh_v3/eval_results.jsonl \
-      --eval_data /lizhou/data/AISHELL-1 \
+      --eval_data /mnt/yanshuchang/lizhou/data/AISHELL-1 \
       --port 7860
 """
 
@@ -64,6 +64,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.core.config import load_config
+from src.core.paths import get_data_root
 
 
 _PREVIEW_CACHE_LOCK = threading.Lock()
@@ -1191,7 +1192,7 @@ class MultiAudioResolver:
 
         raise FileNotFoundError(
             f"Audio not found for id='{sample_id}'. "
-            "Pass --datasets_dir /lizhou/data or --eval_data <dataset_path>."
+            f"Pass --datasets_dir {get_data_root()} or --eval_data <dataset_path>."
         )
 
 
@@ -5530,13 +5531,13 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
       if (!dsListAll.length) {
         sel.disabled = true;
-        sel.innerHTML = '<option value="">未发现数据集（请传 --datasets_dir /lizhou/data 或 --eval_data）</option>';
+        sel.innerHTML = '<option value="">未发现数据集（请传 --datasets_dir /mnt/yanshuchang/lizhou/data 或 --eval_data）</option>';
         currentDsId = "";
         dsClosePlayer();
         document.getElementById("dsSubsetSelect").innerHTML = "";
         document.getElementById("dsSplitSelect").innerHTML = "";
         document.getElementById("dsList").innerHTML =
-          '<div class="empty">当前未配置数据集目录。启动时加上 <code>--datasets_dir /lizhou/data</code> 即可在此懒加载浏览全部数据集。</div>';
+          '<div class="empty">当前未配置数据集目录。启动时加上 <code>--datasets_dir /mnt/yanshuchang/lizhou/data</code> 即可在此懒加载浏览全部数据集。</div>';
         document.getElementById("dsLoadMoreWrap").innerHTML = "";
         setDsLoading(false);
         return;
@@ -6548,7 +6549,7 @@ def parse_args() -> argparse.Namespace:
         "--datasets_dir",
         type=str,
         default=None,
-        help="Optional root directory of raw datasets to browse lazily in Tab 1 (e.g. /lizhou/data).",
+        help=f"Optional root directory of raw datasets to browse lazily in Tab 1 (e.g. {get_data_root()}).",
     )
     parser.add_argument(
         "--browse_data",
@@ -6580,7 +6581,7 @@ def parse_args() -> argparse.Namespace:
         default=[],
         help=(
             "Optional dataset path(s) for audio lookup. Supports PATH or PATH:SUBSET:SPLIT, "
-            "e.g. --eval_data /lizhou/data/AISHELL-1 /lizhou/data/librispeech_asr:clean:test"
+            f"e.g. --eval_data {get_data_root()}/AISHELL-1 {get_data_root()}/librispeech_asr:clean:test"
         ),
     )
     parser.add_argument("--eval_format", type=str, default=None, help="huggingface | kaldi | jsonl")

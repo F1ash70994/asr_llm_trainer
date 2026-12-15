@@ -4,14 +4,14 @@
 # Before running Stage 2, generate the two lightweight zero-copy JSONL indices (uses 0 GB extra WAV disk):
 #   1) Real multi-speaker meetings & dialogues (AliMeeting + AISHELL-4 + MagicData-RAMC):
 #        python scripts/prepare_real_ts_data.py \
-#          --aishell4_manifest /lizhou/data/AISHELL-4/manifests/train.jsonl \
-#          --aishell4_test_manifest /lizhou/data/AISHELL-4/manifests/test.jsonl \
-#          --ramc_manifest /lizhou/data/MagicData-RAMC/manifests/train.jsonl \
-#          --alimeeting_root /lizhou/data/AliMeeting \
+#          --aishell4_manifest /mnt/yanshuchang/lizhou/data/AISHELL-4/manifests/train.jsonl \
+#          --aishell4_test_manifest /mnt/yanshuchang/lizhou/data/AISHELL-4/manifests/test.jsonl \
+#          --ramc_manifest /mnt/yanshuchang/lizhou/data/MagicData-RAMC/manifests/train.jsonl \
+#          --alimeeting_root /mnt/yanshuchang/lizhou/data/AliMeeting \
 #          --output_dir data/real_ts_train
 #   2) Emilia zero-unpack tar byte-offset index (e.g. 30 ZH tars ~1,500h + 20 EN tars ~800h):
 #        python scripts/index_emilia_tars.py \
-#          --emilia_root /lizhou/data/Emilia-Dataset \
+#          --emilia_root /mnt/yanshuchang/lizhou/data/Emilia-Dataset \
 #          --max_zh_tars 30 --max_en_tars 20 --workers 16 \
 #          --output_dir data/emilia_index
 
@@ -54,8 +54,8 @@ data:
         sir_min_db: -10.0                 # Covers extreme negative SIR (-5 / -10 dB)
         sir_max_db: 10.0
         noise_dir:                        # Real environmental noise + BGM (excludes musan/speech!)
-          - "/lizhou/data/musan/noise"
-          - "/lizhou/data/musan/music"
+          - "${DATA_ROOT}/musan/noise"
+          - "${DATA_ROOT}/musan/music"
         noise_prob: 0.25
         noise_snr_min_db: 0.0
         noise_snr_max_db: 20.0
@@ -67,7 +67,7 @@ data:
           # 1. MagicData ZH (~712h, 1017 speakers, smartphone-recorded with punctuation)
           - format: "jsonl"
             alias: "magicdata_zh"
-            manifest_path: "/lizhou/data/MagicData/manifests/train_punc.jsonl"
+            manifest_path: "${DATA_ROOT}/MagicData/manifests/train_punc.jsonl"
             weight: 1.0
             field_map:
               id: "id"
@@ -79,7 +79,7 @@ data:
           # 2. AISHELL-1 ZH (~150h, 340 speakers, with punctuation)
           - format: "jsonl"
             alias: "aishell1_zh"
-            manifest_path: "/lizhou/data/AISHELL-1_full/manifests/train_punc.jsonl"
+            manifest_path: "${DATA_ROOT}/AISHELL-1_full/manifests/train_punc.jsonl"
             weight: 1.0
             field_map:
               id: "id"
@@ -113,11 +113,11 @@ data:
           # 5. LibriSpeech EN clean (~460h, LibriSpeech-PC restored punctuation & casing)
           - format: "huggingface"
             alias: "librispeech_clean"
-            path: "/lizhou/data/librispeech_asr"
+            path: "${DATA_ROOT}/librispeech_asr"
             subset: "clean"
             split: "train.100+train.360"
             weight: 1.0
-            text_override_path: "/lizhou/data/librispeech_pc"
+            text_override_path: "${DATA_ROOT}/librispeech_pc"
             drop_unmatched_text_override: true
             field_map:
               id: "id"
@@ -127,11 +127,11 @@ data:
           # 6. LibriSpeech EN other (~500h, LibriSpeech-PC restored punctuation & casing)
           - format: "huggingface"
             alias: "librispeech_other"
-            path: "/lizhou/data/librispeech_asr"
+            path: "${DATA_ROOT}/librispeech_asr"
             subset: "other"
             split: "train.500"
             weight: 1.0
-            text_override_path: "/lizhou/data/librispeech_pc"
+            text_override_path: "${DATA_ROOT}/librispeech_pc"
             drop_unmatched_text_override: true
             field_map:
               id: "id"

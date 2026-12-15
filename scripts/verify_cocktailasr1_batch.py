@@ -8,7 +8,7 @@ Runs the exact same subset of samples (with identical Python ``random.seed`` so 
 
 Example:
     python scripts/verify_cocktailasr1_batch.py \
-      --model_id /lizhou/models/Xiaomi-CocktailASR-1 \
+      --model_id /mnt/yanshuchang/lizhou/models/Xiaomi-CocktailASR-1 \
       --manifest data/real_ts_train/aishell4_test.jsonl \
       --num_samples 32 --batch_size 16 --cot
 """
@@ -28,6 +28,7 @@ if str(PROJECT_ROOT) not in sys.path:
 import torch
 
 from src.core.metrics import TargetSpeakerCERMetric, TargetSpeakerWERMetric
+from src.core.paths import model_path
 from src.data.datasets.ts_asr_dataset import CocktailTSASRDataset
 from src.data.processor import AudioProcessor
 from src.inference.external_baselines import CocktailASR1BatchPredictor, CocktailASR1Predictor
@@ -35,7 +36,7 @@ from src.inference.external_baselines import CocktailASR1BatchPredictor, Cocktai
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Verify CocktailASR-1 serial vs batched parity & speedup.")
-    p.add_argument("--model_id", type=str, default="/lizhou/models/Xiaomi-CocktailASR-1")
+    p.add_argument("--model_id", type=str, default=model_path("Xiaomi-CocktailASR-1"))
     p.add_argument("--manifest", type=str, default="data/real_ts_train/aishell4_test.jsonl")
     p.add_argument("--num_samples", type=int, default=32)
     p.add_argument("--batch_size", type=int, default=16)

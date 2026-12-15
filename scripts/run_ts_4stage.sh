@@ -3,14 +3,17 @@
 # Hardware target: Dual H200 (2 x 141 GB VRAM) with Whisper-Large-v3 (seg_id=0/1) + FrameStackMLP + Qwen3-8B
 #
 # Usage:
-#   # Run all 4 stages (pilot scale on /lizhou/data/AISHELL-1 + /lizhou/data/librispeech_asr):
+#   # Root path is configured centrally in configs/paths.yaml (default: /mnt/yanshuchang/lizhou)
+#   # Override on the fly via ASR_LLM_ROOT_DIR=/new/root if needed.
+#
+#   # Run all 4 stages (auto-detects local models/datasets under ${MODELS_ROOT} & ${DATA_ROOT}):
 #   NPROC=2 bash scripts/run_ts_4stage.sh
 #
 #   # Run specific stages only (e.g. Stage 1 & Stage 2 first):
 #   NPROC=2 START_STAGE=1 END_STAGE=2 bash scripts/run_ts_4stage.sh
 #
-#   # Point to local model directories if pre-downloaded:
-#   WHISPER_PATH=/lizhou/models/whisper-large-v3 QWEN_PATH=/lizhou/models/Qwen3-8B NPROC=2 bash scripts/run_ts_4stage.sh
+#   # Explicitly point to custom model directories if desired:
+#   WHISPER_PATH=/mnt/yanshuchang/lizhou/models/whisper-large-v3 QWEN_PATH=/mnt/yanshuchang/lizhou/models/Qwen3-8B NPROC=2 bash scripts/run_ts_4stage.sh
 
 set -euo pipefail
 
@@ -26,10 +29,26 @@ PARALLEL_CFG="${PARALLEL_CFG:-configs/parallel/ddp.yaml}"
 MODEL_CFG="${MODEL_CFG:-configs/model/whisper_qwen3_8b_ts.yaml}"
 PYTHON_BIN="${PYTHON_BIN:-python}"
 
+# Resolve centralized data/model roots from configs/paths.yaml (or ASR_LLM_ROOT_DIR)
+DATA_ROOT="${DATA_ROOT:-$(${PYTHON_BIN} -c 'from src.core.paths import get_data_root; print(get_data_root())')}"
+MODELS_ROOT="${MODELS_ROOT:-$(${PYTHON_BIN} -c 'from src.core.paths import get_models_root; print(get_models_root())')}"
+
 mkdir -p "logs/${EXP_NAME}" "runs/${EXP_NAME}"
 
-WHISPER_PATH="${WHISPER_PATH:-openai/whisper-large-v3}"
-QWEN_PATH="${QWEN_PATH:-Qwen/Qwen3-8B}"
+if [[ -z "${WHISPER_PATH:-}" ]]; then
+  if [[ -d "${MODELS_ROOT}/whisper-large-v3" ]]; then
+    WHISPER_PATH="${MODELS_ROOT}/whisper-large-v3"
+  else
+    WHISPER_PATH="openai/whisper-large-v3"
+  fi
+fi
+if [[ -z "${QWEN_PATH:-}" ]]; then
+  if [[ -d "${MODELS_ROOT}/Qwen3-8B" ]]; then
+    QWEN_PATH="${MODELS_ROOT}/Qwen3-8B"
+  else
+    QWEN_PATH="Qwen/Qwen3-8B"
+  fi
+fi
 COT_SAMPLES="${COT_SAMPLES:-10000}"
 
 MODEL_OVERRIDES=(
@@ -108,7 +127,7 @@ if [[ "${START_STAGE}" -le 3 && "${END_STAGE}" -ge 3 ]]; then
   if [[ ! -f data/ts_cot_pilot/stage3_cot_train.jsonl ]]; then
     echo ">>> Generating Stage-3 CoT + Standard 1:1 dataset (${COT_SAMPLES} samples)..."
     ${PYTHON_BIN} scripts/generate_cot_data.py \
-      --hf_dataset /lizhou/data/AISHELL-1 --hf_split train \
+      --hf_dataset "${DATA_ROOT}/AISHELL-1" --hf_split train \
       --output_dir data/ts_cot_pilot \
       --num_samples "${COT_SAMPLES}" \
       --mix_standard_ratio 0.5 \

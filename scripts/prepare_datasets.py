@@ -50,45 +50,17 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
-DEFAULT_ROOT_DIR = Path("/mnt/yanshuchang/lizhou")
+from src.core.paths import (
+    configure_isolated_cache_env as _configure_isolated_env,
+    get_root_dir,
+    resolve_paths,
+)
 
-
-def _is_under_shared_root_home(path_str: str) -> bool:
-    """Return True if ``path_str`` points inside ``/root`` (shared container home)."""
-    try:
-        p = Path(path_str).expanduser().resolve()
-        return p == Path("/root") or Path("/root") in p.parents
-    except Exception:
-        return path_str.rstrip("/") == "/root" or path_str.startswith("/root/")
-
-
-def _configure_isolated_env(
-    cache_root: Path,
-    *,
-    force: bool = False,
-    create_dirs: bool = False,
-) -> Dict[str, str]:
-    """Isolate HuggingFace and XDG caches under ``cache_root`` so shared ``/root`` is never touched."""
-    hf_home = cache_root / "huggingface"
-    targets: Dict[str, Path] = {
-        "HF_HOME": hf_home,
-        "HF_HUB_CACHE": hf_home / "hub",
-        "HUGGINGFACE_HUB_CACHE": hf_home / "hub",
-        "HF_DATASETS_CACHE": cache_root / "hf_datasets",
-        "HF_MODULES_CACHE": hf_home / "modules",
-        "HF_XET_CACHE": hf_home / "xet",
-        "XDG_CACHE_HOME": cache_root / "xdg",
-    }
-    effective: Dict[str, str] = {}
-    for key, default_path in targets.items():
-        cur = os.environ.get(key)
-        if force or not cur or _is_under_shared_root_home(cur):
-            os.environ[key] = str(default_path)
-        effective[key] = os.environ[key]
-        if create_dirs:
-            Path(effective[key]).mkdir(parents=True, exist_ok=True)
-    return effective
+DEFAULT_ROOT_DIR = get_root_dir()
 
 
 def _configure_hf_fast_download() -> None:
@@ -1420,12 +1392,13 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         choices=["list", "download", "extract", "manifest", "verify", "all"],
         help="Pipeline stage to run.",
     )
+    default_paths = resolve_paths()
     parser.add_argument(
         "--root_dir",
         type=Path,
-        default=DEFAULT_ROOT_DIR,
+        default=None,
         help=(
-            f"User-isolated root directory (default: {DEFAULT_ROOT_DIR}). "
+            f"User-isolated root directory (default from configs/paths.yaml: {default_paths['root_dir']}). "
             "Derives default --data_root (<root>/data), --models_root (<root>/models), "
             "and --cache_root (<root>/cache)."
         ),
@@ -1434,20 +1407,20 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         "--data_root",
         type=Path,
         default=None,
-        help=f"Root directory holding all datasets (default: <root_dir>/data, i.e. {DEFAULT_ROOT_DIR / 'data'}).",
+        help=f"Root directory holding all datasets (default: {default_paths['data_root']}).",
     )
     parser.add_argument(
         "--models_root",
         type=Path,
         default=None,
-        help=f"Root directory holding all pretrained models (default: <root_dir>/models, i.e. {DEFAULT_ROOT_DIR / 'models'}).",
+        help=f"Root directory holding all pretrained models (default: {default_paths['models_root']}).",
     )
     parser.add_argument(
         "--cache_root",
         type=Path,
         default=None,
         help=(
-            f"Isolated cache directory for HF/XDG caches (default: <root_dir>/cache, i.e. {DEFAULT_ROOT_DIR / 'cache'}). "
+            f"Isolated cache directory for HF/XDG caches (default: {default_paths['cache_root']}). "
             "Prevents writing into shared /root/.cache."
         ),
     )
@@ -1500,12 +1473,18 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     )
     args = parser.parse_args(argv)
     args.explicit_cache_root = args.cache_root is not None
-    if args.data_root is None:
-        args.data_root = args.root_dir / "data"
-    if args.models_root is None:
-        args.models_root = args.root_dir / "models"
-    if args.cache_root is None:
-        args.cache_root = args.root_dir / "cache"
+    resolved = resolve_paths(
+        overrides={
+            "root_dir": args.root_dir,
+            "data_root": args.data_root,
+            "models_root": args.models_root,
+            "cache_root": args.cache_root,
+        }
+    )
+    args.root_dir = resolved["root_dir"]
+    args.data_root = resolved["data_root"]
+    args.models_root = resolved["models_root"]
+    args.cache_root = resolved["cache_root"]
     return args
 
 

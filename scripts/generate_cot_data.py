@@ -8,7 +8,7 @@ paired with ``COCKTAIL_COT_PROMPT`` (as well as 1:1 mixed standard-mode samples 
 
 Example:
     python scripts/generate_cot_data.py \\
-      --hf_dataset /lizhou/data/AISHELL-1 --hf_split train \\
+      --hf_dataset /mnt/yanshuchang/lizhou/data/AISHELL-1 --hf_split train \\
       --output_dir data/ts_cot_aishell \\
       --num_samples 10000 \\
       --mix_standard_ratio 0.5 \\

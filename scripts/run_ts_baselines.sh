@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # End-to-end TS-ASR Baseline Evaluation Pipeline:
-#   Datasets:  Local /lizhou/data/AISHELL-1 (zh) + /lizhou/data/librispeech_asr (en)
+#   Paths:     Resolved centrally from configs/paths.yaml (default root: /mnt/yanshuchang/lizhou)
+#   Datasets:  Local ${DATA_ROOT}/AISHELL-1 (zh) + ${DATA_ROOT}/librispeech_asr (en)
 #              (automatically falls back to HuggingFace Hub IDs if local paths do not exist)
 #              each with single_speaker + negative + 2/3spk @ +5, 0, -5, -10 dB
-#   Baselines: Ease3/Xiaomi-CocktailASR-1 (standard & CoT) + Qwen/Qwen3-ASR-1.7B
+#   Baselines: ${MODELS_ROOT}/Xiaomi-CocktailASR-1 + ${MODELS_ROOT}/Qwen3-ASR-1.7B (fallback: HF Hub)
 #
 # Usage on GPU server:
 #   NPROC=1 NUM_SAMPLES=100 bash scripts/run_ts_baselines.sh
@@ -19,10 +20,26 @@ BATCH_SIZE="${BATCH_SIZE:-8}"
 OUT_ROOT="${OUT_ROOT:-outputs/ts_asr/ts_baselines}"
 PYTHON_BIN="${PYTHON_BIN:-python}"
 
-AISHELL_PATH="${AISHELL_PATH:-/lizhou/data/AISHELL-1}"
-LIBRI_PATH="${LIBRI_PATH:-/lizhou/data/librispeech_asr}"
-COCKTAIL_MODEL="${COCKTAIL_MODEL:-Ease3/Xiaomi-CocktailASR-1}"
-QWEN_ASR_MODEL="${QWEN_ASR_MODEL:-Qwen/Qwen3-ASR-1.7B}"
+# Resolve centralized data/model roots from configs/paths.yaml (or ASR_LLM_ROOT_DIR)
+DATA_ROOT="${DATA_ROOT:-$(${PYTHON_BIN} -c 'from src.core.paths import get_data_root; print(get_data_root())')}"
+MODELS_ROOT="${MODELS_ROOT:-$(${PYTHON_BIN} -c 'from src.core.paths import get_models_root; print(get_models_root())')}"
+
+AISHELL_PATH="${AISHELL_PATH:-${DATA_ROOT}/AISHELL-1}"
+LIBRI_PATH="${LIBRI_PATH:-${DATA_ROOT}/librispeech_asr}"
+if [[ -z "${COCKTAIL_MODEL:-}" ]]; then
+  if [[ -d "${MODELS_ROOT}/Xiaomi-CocktailASR-1" ]]; then
+    COCKTAIL_MODEL="${MODELS_ROOT}/Xiaomi-CocktailASR-1"
+  else
+    COCKTAIL_MODEL="Ease3/Xiaomi-CocktailASR-1"
+  fi
+fi
+if [[ -z "${QWEN_ASR_MODEL:-}" ]]; then
+  if [[ -d "${MODELS_ROOT}/Qwen3-ASR-1.7B" ]]; then
+    QWEN_ASR_MODEL="${MODELS_ROOT}/Qwen3-ASR-1.7B"
+  else
+    QWEN_ASR_MODEL="Qwen/Qwen3-ASR-1.7B"
+  fi
+fi
 
 if [[ ! -e "${AISHELL_PATH}" ]]; then
   AISHELL_PATH="TwinkStart/AISHELL-1"

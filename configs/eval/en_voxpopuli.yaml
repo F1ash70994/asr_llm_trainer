@@ -3,7 +3,7 @@
 #   python scripts/eval.py \
 #     --model_cfg configs/model/canary_qwen_2.5b.yaml \
 #     --data_cfg configs/eval/en_voxpopuli.yaml \
-#     --override data.eval.path=/lizhou/data/voxpopuli \
+#     --override data.eval.path=${DATA_ROOT}/voxpopuli \
 #     --output_dir outputs/canary_baseline_en_voxpopuli/
 
 data:

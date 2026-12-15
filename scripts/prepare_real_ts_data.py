@@ -15,9 +15,9 @@ Features:
 
 Example:
     python scripts/prepare_real_ts_data.py \
-      --aishell4_manifest /lizhou/data/AISHELL-4/manifests/train.jsonl \
-      --ramc_manifest /lizhou/data/MagicData-RAMC/manifests/train.jsonl \
-      --alimeeting_root /lizhou/data/AliMeeting \
+      --aishell4_manifest /mnt/yanshuchang/lizhou/data/AISHELL-4/manifests/train.jsonl \
+      --ramc_manifest /mnt/yanshuchang/lizhou/data/MagicData-RAMC/manifests/train.jsonl \
+      --alimeeting_root /mnt/yanshuchang/lizhou/data/AliMeeting \
       --output_dir data/real_ts_train
 """
 

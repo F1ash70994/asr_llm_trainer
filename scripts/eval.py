@@ -30,6 +30,11 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from src.core.paths import configure_isolated_cache_env, get_root_dir
+
+if get_root_dir().is_dir():
+    configure_isolated_cache_env(create_dirs=False)
+
 from src.core.config import load_config
 from src.core.dist_utils import (
     cleanup_distributed,
