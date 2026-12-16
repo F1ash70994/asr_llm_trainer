@@ -370,6 +370,13 @@ MODEL_REGISTRY: Dict[str, ModelSpec] = {
         description="Alibaba Qwen3-ASR-1.7B Multilingual ASR",
         approx_size="~3.8 GB",
     ),
+    "qwen3_forced_aligner_0_6b": ModelSpec(
+        key="qwen3_forced_aligner_0_6b",
+        dir_name="Qwen3-ForcedAligner-0.6B",
+        hf_repo_id="Qwen/Qwen3-ForcedAligner-0.6B",
+        description="Alibaba Qwen3-ForcedAligner-0.6B Word/Char Timestamp Aligner",
+        approx_size="~1.8 GB",
+    ),
     "qwen3_tts_voicedesign": ModelSpec(
         key="qwen3_tts_voicedesign",
         dir_name="Qwen3-TTS-12Hz-1.7B-VoiceDesign",
