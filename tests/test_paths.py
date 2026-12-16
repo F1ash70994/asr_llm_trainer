@@ -57,8 +57,8 @@ def test_load_config_expands_data_root_placeholders(monkeypatch) -> None:
     cfg = load_config(data_cfg="configs/data/ts_stage2_pilot.yaml", validate=False)
     dyn = cfg.data.train.datasets[1]
     assert dyn.noise_dir == [
-        "/mnt/yanshuchang/lizhou/data/musan/noise",
-        "/mnt/yanshuchang/lizhou/data/musan/music",
+        "/mnt/yanshuchang/lizhou/data/musan/musan/noise",
+        "/mnt/yanshuchang/lizhou/data/musan/musan/music",
     ]
     assert dyn.sources[0].manifest_path == "/mnt/yanshuchang/lizhou/data/MagicData/manifests/train_punc.jsonl"
     assert dyn.sources[3].manifest_path == "/mnt/yanshuchang/lizhou/data/librispeech_pc/manifests/train_clean_100.jsonl"

@@ -219,8 +219,18 @@ def index_language_split(
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Zero-unpack tar byte-offset indexer for Emilia-Dataset.")
     parser.add_argument("--emilia_root", type=str, default=data_path("Emilia-Dataset"))
-    parser.add_argument("--max_zh_tars", type=int, default=30, help="Number of ZH tar archives to index (0 to skip; ~50h/tar).")
-    parser.add_argument("--max_en_tars", type=int, default=20, help="Number of EN tar archives to index (0 to skip; ~40h/tar).")
+    parser.add_argument(
+        "--max_zh_tars",
+        type=int,
+        default=-1,
+        help="Number of ZH tar archives to index (-1 for ALL tars, 0 to skip; ~40-50h/tar).",
+    )
+    parser.add_argument(
+        "--max_en_tars",
+        type=int,
+        default=-1,
+        help="Number of EN tar archives to index (-1 for ALL tars, 0 to skip; ~40h/tar).",
+    )
     parser.add_argument("--min_duration", type=float, default=1.0)
     parser.add_argument("--max_duration", type=float, default=25.0)
     parser.add_argument("--min_dnsmos", type=float, default=3.0)
@@ -242,13 +252,13 @@ def main() -> None:
     root = Path(args.emilia_root)
     out_dir = Path(args.output_dir)
 
-    if args.max_zh_tars > 0:
+    if args.max_zh_tars != 0:
         zh_dir = _resolve_lang_dir(root, "ZH")
         if zh_dir is not None:
             index_language_split(
                 zh_dir,
                 output_path=out_dir / "emilia_zh.jsonl",
-                max_tars=args.max_zh_tars,
+                max_tars=args.max_zh_tars if args.max_zh_tars > 0 else None,
                 min_duration=args.min_duration,
                 max_duration=args.max_duration,
                 min_dnsmos=args.min_dnsmos,
@@ -258,13 +268,13 @@ def main() -> None:
         else:
             logger.warning("Emilia ZH tar directory not found under %s (checked ZH/ and Emilia/ZH/).", root)
 
-    if args.max_en_tars > 0:
+    if args.max_en_tars != 0:
         en_dir = _resolve_lang_dir(root, "EN")
         if en_dir is not None:
             index_language_split(
                 en_dir,
                 output_path=out_dir / "emilia_en.jsonl",
-                max_tars=args.max_en_tars,
+                max_tars=args.max_en_tars if args.max_en_tars > 0 else None,
                 min_duration=args.min_duration,
                 max_duration=args.max_duration,
                 min_dnsmos=args.min_dnsmos,

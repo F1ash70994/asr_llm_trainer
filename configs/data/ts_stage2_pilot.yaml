@@ -58,8 +58,8 @@ data:
         sir_min_db: -10.0                 # Covers extreme negative SIR (-5 / -10 dB)
         sir_max_db: 10.0
         noise_dir:                        # Real environmental noise + BGM (excludes musan/speech!)
-          - "${DATA_ROOT}/musan/noise"
-          - "${DATA_ROOT}/musan/music"
+          - "${DATA_ROOT}/musan/musan/noise"
+          - "${DATA_ROOT}/musan/musan/music"
         noise_prob: 0.25
         noise_snr_min_db: 0.0
         noise_snr_max_db: 20.0
