@@ -13,10 +13,10 @@
 #        python scripts/add_zh_punctuation.py \
 #          --backend funasr --model_path ${MODELS_ROOT}/ct-punc --text_field target \
 #          --inputs data/real_ts_train/all_real_train.jsonl
-#   2) Emilia zero-unpack tar byte-offset index (e.g. 15 ZH tars ~600h + 20 EN tars ~800h):
+#   2) Emilia zero-unpack tar byte-offset index (e.g. 20 ZH tars ~900h + 50 EN tars ~1,900h):
 #        python scripts/index_emilia_tars.py \
-#          --emilia_root ${DATA_ROOT}/Emilia-Dataset \
-#          --max_zh_tars 15 --max_en_tars 20 --workers 16 \
+#          --emilia_root /mnt/yanshuchang/lizhou/Emilia-Dataset/Emilia \
+#          --max_zh_tars 20 --max_en_tars 50 --min_dnsmos 3.0 --workers 16 \
 #          --output_dir data/emilia_index
 
 prompt:
@@ -126,13 +126,13 @@ data:
               target: "text"
               duration: "duration"
 
-          # 6. Emilia EN (wild natural long-form podcasts/interviews, zero-unpack tar seek)
-          # With 20 EN tars (~800h), weight=2.0 gives ~1,600h of distinct dynamic mixtures (exact 1:1 ZH:EN).
-          # If you index 40+ EN tars (~1,600h+), switch to weight=1.0 and max_hours=1550.0.
+          # 6. Emilia EN (wild natural long-form podcasts/interviews, zero-unpack tar seek, zero oversampling)
+          # Capped at 1,580h (plus 432h LibriSpeech-PC = 2,012h EN) to match ~2,013h ZH at exact 1:1.
           - format: "jsonl"
             alias: "emilia_en"
             manifest_path: "data/emilia_index/emilia_en.jsonl"
-            weight: 2.0
+            weight: 1.0
+            max_hours: 1580.0
             field_map:
               id: "id"
               target: "text"
