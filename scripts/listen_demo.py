@@ -6660,7 +6660,23 @@ def main() -> None:
             "Please provide at least one of --datasets_dir, --browse_data, --outputs_dir, or --eval_results."
         )
 
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(manager, ds_explorer))
+    class _FastShutdownHTTPServer(ThreadingHTTPServer):
+        daemon_threads = True
+        block_on_close = False
+        allow_reuse_address = True
+
+    server = _FastShutdownHTTPServer((args.host, args.port), make_handler(manager, ds_explorer))
+
+    def _handle_term(signum: int, _frame: Any) -> None:
+        raise KeyboardInterrupt()
+
+    try:
+        import signal
+
+        signal.signal(signal.SIGTERM, _handle_term)
+    except Exception:
+        pass
+
     print("=" * 72)
     print(f"Audio Eval Browser running at: http://127.0.0.1:{args.port}")
     print(f"If on remote Linux server, forward port locally via:")
@@ -6668,10 +6684,15 @@ def main() -> None:
     print("Press Ctrl+C to stop.")
     print("=" * 72)
     try:
-        server.serve_forever()
+        server.serve_forever(poll_interval=0.2)
     except KeyboardInterrupt:
-        print("\nShutting down Audio Eval Browser.")
-        server.server_close()
+        print("\nShutting down Audio Eval Browser...", flush=True)
+        try:
+            server.server_close()
+        except Exception:
+            pass
+        # Exit immediately so lingering background stats/ThreadPoolExecutor workers don't block Ctrl+C
+        os._exit(0)
 
 
 if __name__ == "__main__":
