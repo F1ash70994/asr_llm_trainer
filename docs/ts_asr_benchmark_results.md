@@ -28,20 +28,20 @@
 
 ### 1.3 单说话人基准（论文 Table 3，指标：FRR % ↓ / Non-empty WER·CER % ↓）
 
-| 论文评测集 | 指标 | Xiaomi（论文） | Xiaomi（实测） | 我们 Stage 2 (`final`) | 口径与状态 |
+| 论文评测集 | 指标 | Xiaomi（论文） | Xiaomi（实测 Std） | 我们 Stage 2 (`final`) | 口径与状态 |
 | :--- | :---: | :---: | :---: | :---: | :--- |
-| **LibriSpeech** (`test-clean`) | FRR / Non-empty WER | `0.36%` / `1.73%` | `0.00%` / `1.95%` *(Std, N=100)*<br>`0.00%` / `1.99%` *(CoT, N=100)* | `0.00%` / `2.29%` *(N=100)* | ⚠️ 当前实测为 `ts_eval_librispeech` N=100 抽样；全量 `test-clean` 待测 |
-| **AliMeeting-Near**（中文近场头戴） | FRR / Non-empty CER | `0.38%` / `6.57%` | 待测 | 待测 | 服务器已解压 `Eval_Ali` & `Test_Ali`，可直接测 |
+| **LibriSpeech** (`test-clean`) | FRR / Non-empty WER | `0.36%` / `1.73%` | **`0.37%` / `1.54%`** *(TS-WER `1.76%`, RTF `0.0968`)* | `1.49%` / `1.98%` *(TS-WER `3.39%`, RTF **`0.0090`**)* | ✅ 全量 `test-clean` **N=2,417**（小米实测 FRR `0.37%` 与论文 `0.36%` 严丝合缝） |
+| **AliMeeting-Near**（中文近场头戴） | FRR / Non-empty CER | `0.38%` / `6.57%` | 待测 | 待测 | 待修复 `Eval_Ali` / `Test_Ali` 文件名匹配后重跑 |
 | **AMI-IHM**（英文近场头戴） | FRR / Non-empty WER | `0.01%` / `8.89%` | 待测 | 待测 | 需下载 HF `edinburghcstr/ami (ihm/test)` |
 | **WenetSpeech (meeting)** | FRR / Non-empty CER | `0%` / `5.81%` | 待测 | 待测 | 需下载 `wenet-e2e/WenetSpeech (TEST_MEETING)` |
 | **CommonVoice (zh)** | FRR / Non-empty CER | `0.73%` / `4.95%` | 待测 | 待测 | 需下载 CommonVoice 中文测试集 |
 
 ### 1.4 负样本拒识基准（论文 Table 4，指标：RR % ↑）
 
-| 论文评测集 | 指标 | Xiaomi（论文） | Xiaomi（实测） | 我们 Stage 2 (`final`) | 口径与状态 |
+| 论文评测集 | 指标 | Xiaomi（论文） | Xiaomi（实测 Std） | 我们 Stage 2 (`final`) | 口径与状态 |
 | :--- | :---: | :---: | :---: | :---: | :--- |
-| **LibriSpeech Neg** | RR ↑ | `79.59%` | `77.00%` *(Std, N=100)*<br>`79.00%` *(CoT, N=100)* | **`99.00%`** *(N=100)* | 当前实测为 N=100 抽样；全量 `neg_full` 待测 |
-| **Aishell Neg** | RR ↑ | `75.35%` | `75.00%` *(Std, N=100)*<br>`76.00%` *(CoT, N=100)* | **`98.00%`** *(N=100)* | 当前实测为 N=100 抽样；全量 `aishell_neg_full` 待测 |
+| **LibriSpeech Neg** | RR ↑ | `79.59%` | `79.60%` *(1,924/2,417, RTF `0.0412`)* | **`96.48%`** *(2,332/2,417, RTF **`0.0055`**)* | ✅ 全量 `test-clean` **N=2,417**（小米实测与论文仅差 `0.01%`！） |
+| **Aishell Neg** | RR ↑ | `75.35%` | `75.20%` *(752/1,000, RTF `0.0269`)* | **`97.60%`** *(976/1,000, RTF **`0.0049`**)* | ✅ `AISHELL-1 test` **N=1,000**（小米实测与论文仅差 `0.15%`！） |
 | **Chinese in-house Neg** | RR ↑ | `68.54%` | 不可测（未开源） | 不可测（未开源） | 小米内部私有集；开源真实替代见下表 `AISHELL-4 real_negative` |
 
 ---
@@ -104,4 +104,5 @@
 
 ## 三、 更新日志
 
-- **2026-12-24**：初始化总表，录入论文全部 14 项官方数字与已实测的 `ts_eval_aishell`、`ts_eval_librispeech`、`AISHELL-4 real`、`VoxPopuli EN OOD` 结果。
+- **2026-12-24（第 2 次更新）**：回填论文 Table 3 / Table 4 全量实测结果：`LibriSpeech`（N=2,417）、`LibriSpeech Neg`（N=2,417）、`Aishell Neg`（N=1,000），小米实测值与论文误差均在 `0.01%~0.19%` 内；`AliMeeting` 因目录/文件名未匹配导致生成 0 条，待修复重跑。
+- **2026-12-24（初始版本）**：初始化总表，录入论文全部 14 项官方数字与已实测的 `ts_eval_aishell`、`ts_eval_librispeech`、`AISHELL-4 real`、`VoxPopuli EN OOD` 结果。

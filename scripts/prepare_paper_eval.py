@@ -97,6 +97,14 @@ def _pick_leakage_free_ref(
     return ref_u.audio_path, round(r_start, 3), round(r_end, 3), 0
 
 
+def _extract_meeting_base_key(stem: str) -> str:
+    """Extract canonical meeting key ``Rxxxx_Mxxxx`` (stripping optional ``_MSxxx`` array suffix)."""
+    import re
+
+    m = re.search(r"(R\d+_M\d+)", stem, flags=re.IGNORECASE)
+    return m.group(1).upper() if m else _extract_alimeeting_session_key(stem)
+
+
 def build_alimeeting_eval_manifests(
     alimeeting_root: Path,
     split_name: str,
@@ -119,17 +127,22 @@ def build_alimeeting_eval_manifests(
         raise FileNotFoundError(f"No '*far*' directory found under {split_root}")
     logger.info("AliMeeting %s: far=%s, near=%s", split_name, far_dir, near_dir)
 
+    # Index far-field WAVs by both exact key (Rxxxx_Mxxxx_MSxxx) and base meeting key (Rxxxx_Mxxxx)
     far_wavs: Dict[str, Path] = {}
     for wp in sorted(far_dir.rglob("*.wav")):
-        far_wavs.setdefault(_extract_alimeeting_session_key(wp.stem), wp)
+        exact_k = _extract_alimeeting_session_key(wp.stem).upper()
+        base_k = _extract_meeting_base_key(wp.stem)
+        far_wavs.setdefault(exact_k, wp)
+        far_wavs.setdefault(base_k, wp)
 
+    # Index near-field per-speaker headset WAVs by (base_meeting_key, spk_key)
     near_wavs: Dict[Tuple[str, str], Path] = {}
     if near_dir is not None:
         for wp in sorted(near_dir.rglob("*.wav")):
-            s_key = _extract_alimeeting_session_key(wp.stem)
+            base_k = _extract_meeting_base_key(wp.stem)
             spk_key = _extract_alimeeting_spk_key(wp.stem)
             if spk_key:
-                near_wavs[(s_key, spk_key)] = wp
+                near_wavs[(base_k, spk_key)] = wp
 
     tg_files = sorted(far_dir.rglob("*.TextGrid"))
     using_near_tg = False
@@ -141,8 +154,9 @@ def build_alimeeting_eval_manifests(
 
     sessions: Dict[str, List[SessionUtterance]] = defaultdict(list)
     for tg_path in tg_files:
-        s_key = _extract_alimeeting_session_key(tg_path.stem)
-        far_wp = far_wavs.get(s_key)
+        exact_k = _extract_alimeeting_session_key(tg_path.stem).upper()
+        base_k = _extract_meeting_base_key(tg_path.stem)
+        far_wp = far_wavs.get(exact_k) or far_wavs.get(base_k)
         if far_wp is None:
             continue
         file_spk = _extract_alimeeting_spk_key(tg_path.stem) if using_near_tg else None
@@ -153,11 +167,11 @@ def build_alimeeting_eval_manifests(
             if not text:
                 continue
             spk_key = _extract_alimeeting_spk_key(tier_name) or file_spk or tier_name
-            near_wp = near_wavs.get((s_key, spk_key))
-            sessions[s_key].append(
+            near_wp = near_wavs.get((base_k, spk_key))
+            sessions[base_k].append(
                 SessionUtterance(
-                    session_id=s_key,
-                    speaker_id=f"{s_key}:{spk_key}",
+                    session_id=base_k,
+                    speaker_id=f"{base_k}:{spk_key}",
                     audio_path=str(far_wp),
                     start=xmin,
                     end=xmax,
