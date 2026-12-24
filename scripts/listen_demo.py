@@ -433,6 +433,135 @@ def _extract_segment_wav(
             return buf.getvalue(), "audio/wav", fname
 
 
+def _extract_segment_preview_fast(
+    audio_path: Path,
+    start: float,
+    end: float,
+    channel: Optional[int] = None,
+) -> Tuple[bytes, str, str, Optional[str], Optional[float]]:
+    """Ultra-fast single-pass segment extraction for web preview (<200ms on 30-min 8ch FLAC).
+
+    1. Primary path: single-pass `ffmpeg` with input-side `-ss` before `-i` (C-level demuxer seek)
+       directly to 16kHz mono 48kbps MP3 (~6 KB/s -> 15s clip is only ~90 KB over SSH).
+    2. Fallback path: single-pass `soundfile` seek -> `_encode_mono_preview_and_peaks` (zero WAV round-trip).
+    """
+    dur = max(0.05, float(end) - float(start))
+    dur_rounded = round(dur, 3)
+
+    if _FFMPEG_BIN:
+        base_cmd = [
+            _FFMPEG_BIN,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-nostdin",
+            "-ss",
+            f"{max(0.0, float(start)):.3f}",
+            "-t",
+            f"{dur:.3f}",
+            "-i",
+            str(audio_path),
+            "-vn",
+            "-sn",
+            "-dn",
+            "-threads",
+            "2",
+        ]
+        out_args = ["-ar", "16000", "-ac", "1", "-b:a", "48k", "-f", "mp3", "pipe:1"]
+        attempts: List[List[str]] = []
+        if channel is not None and int(channel) >= 0:
+            attempts.append(base_cmd + ["-af", f"pan=mono|c0=c{int(channel)}"] + out_args)
+        attempts.append(base_cmd + out_args)
+        for cmd in attempts:
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    timeout=15,
+                    check=False,
+                )
+                if proc.returncode == 0 and proc.stdout and len(proc.stdout) > 128:
+                    fname = f"{audio_path.stem}_{start:.2f}_{end:.2f}.mp3"
+                    return proc.stdout, "audio/mpeg", fname, None, dur_rounded
+            except Exception:
+                continue
+
+    # Fallback: single-pass soundfile seek -> mono float32 -> compact preview + peaks
+    try:
+        import soundfile as sf
+
+        with sf.SoundFile(str(audio_path)) as f:
+            sr = int(f.samplerate)
+            total_frames = len(f)
+            start_frame = max(0, min(total_frames, int(round(start * sr))))
+            end_frame = max(start_frame, min(total_frames, int(round(end * sr))))
+            n_frames = max(1, end_frame - start_frame)
+            f.seek(start_frame)
+            audio = f.read(frames=n_frames, dtype="float32", always_2d=True)
+            ch_idx = 0 if channel is None else max(0, min(audio.shape[1] - 1, int(channel)))
+            mono = audio[:, ch_idx]
+        out_bytes, out_mime, peaks_b64, actual_dur = _encode_mono_preview_and_peaks(
+            mono, sr, prefer_compress=True
+        )
+        ext = ".mp3" if out_mime == "audio/mpeg" else (".flac" if out_mime == "audio/flac" else ".wav")
+        fname = f"{audio_path.stem}_{start:.2f}_{end:.2f}{ext}"
+        return out_bytes, out_mime, fname, peaks_b64, actual_dur
+    except Exception:
+        wav_bytes, wav_mime, wav_fname = _extract_segment_wav(audio_path, start, end, channel)
+        return wav_bytes, wav_mime, wav_fname, None, dur_rounded
+
+
+def _transcode_local_preview_fast(
+    audio_path: Path,
+) -> Optional[Tuple[bytes, str, str, Optional[str], Optional[float]]]:
+    """Single-pass ffmpeg transcode of a short local WAV/FLAC to compact 16kHz 48kbps MP3."""
+    if not _FFMPEG_BIN:
+        return None
+    suffix = audio_path.suffix.lower()
+    if suffix not in {".wav", ".flac", ".ogg", ".opus", ".m4a", ".aac"}:
+        return None
+    try:
+        fsize = audio_path.stat().st_size
+        if fsize <= 96 * 1024 or fsize > _STREAM_FILE_THRESHOLD_BYTES:
+            return None
+        cmd = [
+            _FFMPEG_BIN,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-nostdin",
+            "-i",
+            str(audio_path),
+            "-vn",
+            "-sn",
+            "-dn",
+            "-threads",
+            "2",
+            "-ar",
+            "16000",
+            "-ac",
+            "1",
+            "-b:a",
+            "48k",
+            "-f",
+            "mp3",
+            "pipe:1",
+        ]
+        proc = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout and len(proc.stdout) > 128:
+            return proc.stdout, "audio/mpeg", f"{audio_path.stem}.mp3", None, None
+    except Exception:
+        return None
+    return None
+
+
 def _encode_mono_preview_and_peaks(
     mono: Any,
     sr: int,
@@ -1213,6 +1342,17 @@ class EvalRunManager:
 
         # run_id -> {"id", "name", "results_path", "summary_path", "summary", "mtime"}
         self._runs: Dict[str, Dict[str, Any]] = {}
+        # Fast in-memory preview cache keyed by (run_id, sample_id, mode) -> returns in <1ms
+        self._fast_preview_lock = threading.Lock()
+        self._fast_preview_cache: "OrderedDict[Tuple[Optional[str], str, str], Tuple[bytes, str, str, Optional[str], Optional[float]]]" = OrderedDict()
+        self._fast_preview_max = 256
+
+        # Lightweight daemon background prefetcher (never blocks Ctrl+C)
+        self._prefetch_lock = threading.Lock()
+        self._prefetch_cond = threading.Condition(self._prefetch_lock)
+        self._prefetch_queue: List[Tuple[Optional[str], str, str]] = []
+        self._prefetch_pending: set = set()
+        self._prefetch_started = False
         # run_id -> (mtime, records_list, records_by_id)
         self._cache: Dict[str, Tuple[float, List[Dict[str, Any]], Dict[str, Dict[str, Any]]]] = {}
         # (run_id, mtime, sort_by) -> pre-sorted records_list
@@ -1415,6 +1555,18 @@ class EvalRunManager:
         start = (page - 1) * page_size
         items = filtered[start : start + page_size]
 
+        # Warm top 3 items on the current page in background daemon threads
+        for it in items[:3]:
+            it_id = str(it.get("id") or "")
+            if not it_id:
+                continue
+            it_meta = it.get("metadata") or {}
+            if it_meta.get("ref_audio_path") or it.get("ref_audio_path") or it.get("ref_audio"):
+                self._enqueue_prefetch(meta["id"], it_id, "ref")
+                self._enqueue_prefetch(meta["id"], it_id, "mix")
+            else:
+                self._enqueue_prefetch(meta["id"], it_id, "auto")
+
         return {
             "run_id": meta["id"],
             "run_name": meta["name"],
@@ -1606,14 +1758,107 @@ class EvalRunManager:
             allow_lazy_hf=True,
         )
 
+    def _ensure_prefetch_workers(self) -> None:
+        if self._prefetch_started:
+            return
+        with self._prefetch_lock:
+            if self._prefetch_started:
+                return
+            self._prefetch_started = True
+            for i in range(2):
+                t = threading.Thread(
+                    target=self._prefetch_worker_loop,
+                    name=f"eval-audio-prefetch-{i}",
+                    daemon=True,
+                )
+                t.start()
+
+    def _enqueue_prefetch(self, run_id: Optional[str], sample_id: str, audio_mode: str) -> None:
+        key = (run_id, sample_id, str(audio_mode or "auto").lower())
+        with self._fast_preview_lock:
+            if key in self._fast_preview_cache:
+                return
+        self._ensure_prefetch_workers()
+        with self._prefetch_cond:
+            if key in self._prefetch_pending:
+                return
+            # Bound queue to 16 so stale pages never starve interactive clicks
+            if len(self._prefetch_queue) >= 16:
+                dropped = self._prefetch_queue.pop(0)
+                self._prefetch_pending.discard(dropped)
+            self._prefetch_queue.append(key)
+            self._prefetch_pending.add(key)
+            self._prefetch_cond.notify()
+
+    def _prefetch_worker_loop(self) -> None:
+        while True:
+            with self._prefetch_cond:
+                while not self._prefetch_queue:
+                    self._prefetch_cond.wait()
+                key = self._prefetch_queue.pop(0)
+            run_id, sample_id, mode = key
+            try:
+                self.get_preview_audio(sample_id, run_id=run_id, audio_mode=mode, _from_prefetch=True)
+            except Exception:
+                pass
+            finally:
+                with self._prefetch_cond:
+                    self._prefetch_pending.discard(key)
+
+    def _fast_preview_get(
+        self, key: Tuple[Optional[str], str, str]
+    ) -> Optional[Tuple[bytes, str, str, Optional[str], Optional[float]]]:
+        with self._fast_preview_lock:
+            hit = self._fast_preview_cache.get(key)
+            if hit is not None:
+                self._fast_preview_cache.move_to_end(key)
+            return hit
+
+    def _fast_preview_put(
+        self,
+        key: Tuple[Optional[str], str, str],
+        val: Tuple[bytes, str, str, Optional[str], Optional[float]],
+    ) -> None:
+        with self._fast_preview_lock:
+            self._fast_preview_cache[key] = val
+            self._fast_preview_cache.move_to_end(key)
+            while len(self._fast_preview_cache) > self._fast_preview_max:
+                self._fast_preview_cache.popitem(last=False)
+
+    def _resolve_local_eval_file(
+        self,
+        sample_id: str,
+        audio_path_hint: Optional[str],
+    ) -> Optional[Path]:
+        if not audio_path_hint:
+            return None
+        local_file = self.audio_resolver._resolve_local_file(str(audio_path_hint))
+        if local_file is None:
+            hint_p = Path(str(audio_path_hint))
+            for cand_key in (hint_p.name, hint_p.stem, sample_id):
+                hit = self.audio_resolver._local_index.get(cand_key)
+                if hit is not None and hit.is_file():
+                    local_file = hit
+                    break
+        return local_file
+
     def get_preview_audio(
         self,
         sample_id: str,
         *,
         run_id: Optional[str] = None,
         audio_mode: str = "auto",
+        _from_prefetch: bool = False,
     ) -> Tuple[bytes, str, str, Optional[str], Optional[float]]:
         """Fast single-pass preview path for `/api/audio`."""
+        mode = str(audio_mode or "auto").lower()
+        fast_key = (run_id, sample_id, mode)
+        cached_fast = self._fast_preview_get(fast_key)
+        if cached_fast is not None:
+            if not _from_prefetch and mode in {"ref", "mix"}:
+                self._enqueue_prefetch(run_id, sample_id, "mix" if mode == "ref" else "ref")
+            return cached_fast
+
         rec: Optional[Mapping[str, Any]] = None
         audio_path_hint: Optional[str] = None
         ref_path_hint: Optional[str] = None
@@ -1626,8 +1871,32 @@ class EvalRunManager:
                 ref_path_hint = meta.get("ref_audio_path") or rec.get("ref_audio_path") or rec.get("ref_audio")
 
         mix_seg, ref_seg = self._extract_eval_seg_specs(rec)
-        mode = str(audio_mode or "auto").lower()
         cache_id = f"eval:{run_id}:{sample_id}:{mode}"
+
+        # Interactive click on ref <-> mix: immediately warm the companion clip in background
+        if not _from_prefetch and ref_path_hint and mode in {"ref", "mix"}:
+            self._enqueue_prefetch(run_id, sample_id, "mix" if mode == "ref" else "ref")
+
+        # Ultra-fast single-pass local path (avoids WAV round-trip & 8-ch FLAC decode overhead)
+        if mode != "concat":
+            target_hint = str(ref_path_hint) if (mode == "ref" and ref_path_hint) else audio_path_hint
+            target_seg = ref_seg if (mode == "ref" and ref_path_hint) else mix_seg
+            target_id = f"{sample_id}__ref" if (mode == "ref" and ref_path_hint) else sample_id
+            local_file = self._resolve_local_eval_file(target_id, target_hint)
+            if local_file is not None:
+                if target_seg is not None:
+                    res = _extract_segment_preview_fast(
+                        local_file,
+                        target_seg["start"],
+                        target_seg["end"],
+                        target_seg.get("channel"),
+                    )
+                    self._fast_preview_put(fast_key, res)
+                    return res
+                fast_local = _transcode_local_preview_fast(local_file)
+                if fast_local is not None:
+                    self._fast_preview_put(fast_key, fast_local)
+                    return fast_local
 
         if ref_path_hint and mode == "concat":
             try:
@@ -1649,13 +1918,17 @@ class EvalRunManager:
                     cache_id, ref_bytes, mix_bytes, silence_sec=1.0
                 )
                 ext = ".mp3" if out_mime == "audio/mpeg" else (".flac" if out_mime == "audio/flac" else ".wav")
-                return out_bytes, out_mime, f"{Path(sample_id).stem}_ref_1s_mix{ext}", peaks_b64, dur_sec
+                res = (out_bytes, out_mime, f"{Path(sample_id).stem}_ref_1s_mix{ext}", peaks_b64, dur_sec)
+                self._fast_preview_put(fast_key, res)
+                return res
             except Exception as exc:
                 print(f"[AudioDemo] fast preview concat failed for {sample_id}, falling back to mix: {exc}")
 
         data, mime, fname = self.get_audio_bytes(sample_id, run_id=run_id, audio_mode=mode)
         out_bytes, out_mime, peaks_b64, dur_sec = _prepare_preview_audio(cache_id, data, mime)
-        return out_bytes, out_mime, fname, peaks_b64, dur_sec
+        res = (out_bytes, out_mime, fname, peaks_b64, dur_sec)
+        self._fast_preview_put(fast_key, res)
+        return res
 
 
 class DatasetExplorerManager:
