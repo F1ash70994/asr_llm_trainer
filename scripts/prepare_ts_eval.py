@@ -115,7 +115,13 @@ def load_utterances_from_hf(
         row = ds[idx]
         audio_obj = row["audio"]
         raw_audio_path = audio_obj.get("path", "") if isinstance(audio_obj, dict) else ""
-        utt_id = str(row.get("id") or row.get("WavPath") or raw_audio_path or f"hf_{idx:06d}")
+        utt_id = str(
+            row.get("id")
+            or row.get("audio_id")
+            or row.get("WavPath")
+            or raw_audio_path
+            or f"hf_{idx:06d}"
+        )
         safe_stem = Path(utt_id).stem.replace("/", "_")
         wav_path = cache_wav_dir / f"{safe_stem}.wav"
         if not wav_path.is_file():
@@ -125,7 +131,17 @@ def load_utterances_from_hf(
             info = sf.info(str(wav_path))
             dur = float(info.duration)
         spk = infer_speaker_id(row=row, utt_id=utt_id, audio_path=str(raw_audio_path or wav_path))
-        text = str(row.get("text") or row.get("sentence") or "").strip()
+        if spk.strip().lower() in {"", "none", "null", "unknown", "spk_unknown"}:
+            continue
+        text = str(
+            row.get("raw_text")
+            or row.get("text")
+            or row.get("normalized_text")
+            or row.get("sentence")
+            or ""
+        ).strip()
+        if not text or dur > 24.0:
+            continue
         items.append(UtteranceItem(id=safe_stem, speaker_id=spk, audio_path=str(wav_path), text=text, duration=dur))
     return items
 
