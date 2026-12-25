@@ -26,3 +26,5 @@ data:
 evaluation:
   metric: "ts_wer"
   text_normalizer: "whisper_en"
+  repetition_penalty: 1.1        # Blocks autoregressive repetition loops (matching Xiaomi inference config)
+  no_repeat_ngram_size: 6

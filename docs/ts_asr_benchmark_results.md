@@ -21,17 +21,17 @@
 
 ### 1.2 真实场景多说话人会议基准（论文 Table 2，指标：TS-WER / TS-CER % ↓）
 
-| 论文评测集 | 指标 | Xiaomi（论文） | Xiaomi（实测） | 我们 Stage 2 (`final`) | 口径与状态 |
+| 论文评测集 | 指标 | Xiaomi（论文） | Xiaomi（实测 Std） | 我们 Stage 2 (`final`) | 口径与状态 |
 | :--- | :---: | :---: | :---: | :---: | :--- |
 | **AMI-SDM**（英文远场单麦会议） | TS-WER ↓ | `21.81%` | 待测 | 待测 | 需下载 HF `edinburghcstr/ami (sdm/test)` |
-| **AliMeeting-Far**（中文远场 8 麦，Ch 0） | TS-CER ↓ | `20.63%` | 待测 | 待测 | 服务器已解压 `Eval_Ali` & `Test_Ali`，可直接测 |
+| **AliMeeting-Far**（中文远场 8 麦，Ch 0） | TS-CER ↓ | `20.63%` | **Test**: **`19.86%`** *(FRR `0.01%`, RTF `0.0808`)*<br>**Eval**: **`14.86%`** *(FRR `0.00%`, RTF `0.0759`)* | **Test**: `61.79%` *(Non-empty `46.67%`, FRR `33.12%`, RTF `0.0167`)*<br>**Eval**: `49.41%` *(Non-empty `31.99%`, FRR `34.87%`, RTF `0.0106`)* | ✅ 全量 `Test_Ali` (N=16,356) & `Eval_Ali` (N=6,456)；小米 Test 实测 `19.86%` 高度对齐论文 `20.63%`；我方暴露近场 Ref→远场 Mix 严重误拒与复读短板 |
 
 ### 1.3 单说话人基准（论文 Table 3，指标：FRR % ↓ / Non-empty WER·CER % ↓）
 
 | 论文评测集 | 指标 | Xiaomi（论文） | Xiaomi（实测 Std） | 我们 Stage 2 (`final`) | 口径与状态 |
 | :--- | :---: | :---: | :---: | :---: | :--- |
 | **LibriSpeech** (`test-clean`) | FRR / Non-empty WER | `0.36%` / `1.73%` | **`0.37%` / `1.54%`** *(TS-WER `1.76%`, RTF `0.0968`)* | `1.49%` / `1.98%` *(TS-WER `3.39%`, RTF **`0.0090`**)* | ✅ 全量 `test-clean` **N=2,417**（小米实测 FRR `0.37%` 与论文 `0.36%` 严丝合缝） |
-| **AliMeeting-Near**（中文近场头戴） | FRR / Non-empty CER | `0.38%` / `6.57%` | 待测 | 待测 | 待修复 `Eval_Ali` / `Test_Ali` 文件名匹配后重跑 |
+| **AliMeeting-Near**（中文近场头戴） | FRR / Non-empty CER | `0.38%` / `6.57%` | **Test**: **`0.00%` / `6.10%`** *(RTF `0.0610`)*<br>**Eval**: **`0.00%` / `5.06%`** *(RTF `0.0781`)* | **Test**: `1.42%` / `47.30%` *(TS-CER `47.38%`, RTF `0.0291`)*<br>**Eval**: `1.75%` / `12.59%` *(TS-CER `12.78%`, RTF `0.0117`)* | ✅ 全量 `Test_Ali` (N=16,356) & `Eval_Ali` (N=6,456)；小米 Test `6.10%` 高度对齐论文 `6.57%`；我方 Test Near 疑似触发复读循环待查 badcases |
 | **AMI-IHM**（英文近场头戴） | FRR / Non-empty WER | `0.01%` / `8.89%` | 待测 | 待测 | 需下载 HF `edinburghcstr/ami (ihm/test)` |
 | **WenetSpeech (meeting)** | FRR / Non-empty CER | `0%` / `5.81%` | 待测 | 待测 | 需下载 `wenet-e2e/WenetSpeech (TEST_MEETING)` |
 | **CommonVoice (zh)** | FRR / Non-empty CER | `0.73%` / `4.95%` | 待测 | 待测 | 需下载 CommonVoice 中文测试集 |
@@ -100,9 +100,19 @@
 | `mix_3spk_neg5db` / `neg10db` | 24.03% / 45.98% | **18.06% / 34.05%** | **10.05% / 19.94%** | 14.23% / 24.68% |
 | `negative` (RR ↑) | 75.00% | **98.00%** | 77.00% | **99.00%** |
 
+#### D. `AliMeeting-Far`（Ch 0）细分场景对比（`Eval_Ali` N=6,456 & `Test_Ali` N=16,356）
+
+| Split & Scenario | N | Xiaomi (`std`) TS-CER ↓ | Xiaomi (`std`) FRR ↓ | 自研 `stage2_final` TS-CER ↓ | 自研 `stage2_final` Non-empty ↓ | 自研 `stage2_final` FRR ↓ |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `Eval_Ali` · `overlap` | 4,675 | **17.84%** | **0.00%** | 56.78% | 38.70% | 42.52% |
+| `Eval_Ali` · `single` | 1,781 | **5.58%** | **0.00%** | 26.46% | 14.98% | 14.77% |
+| `Test_Ali` · `overlap` | 11,224 | **26.47%** | **0.00%** | 76.50% | 64.96% | 41.05% |
+| `Test_Ali` · `single` | 5,132 | **4.53%** | **0.02%** | 27.63% | 12.07% | 15.78% |
+
 ---
 
 ## 三、 更新日志
 
+- **2026-12-25（第 3 次更新）**：回填 `AliMeeting-Far (Ch 0)` 与 `AliMeeting-Near` 全量 `Eval_Ali` (N=6,456) / `Test_Ali` (N=16,356) 实测结果。小米实测 `Test_Ali Far = 19.86%`（论文 `20.63%`）、`Test_Ali Near = 6.10%`（论文 `6.57%`），再次完美复现论文；同时暴露我方 Stage 2 两大致命根因待核验：（1）`prepare_real_ts_data.py` 疑似因同一 `Rxxxx_Mxxxx_MSxxx` 命名不匹配导致训练期漏掉 AliMeeting 或漏配近场 Ref；（2）`Test_Ali Near` 疑似因 `repetition_penalty=1.0` 出现长复读循环拉爆 CER 至 `47.38%`。
 - **2026-12-24（第 2 次更新）**：回填论文 Table 3 / Table 4 全量实测结果：`LibriSpeech`（N=2,417）、`LibriSpeech Neg`（N=2,417）、`Aishell Neg`（N=1,000），小米实测值与论文误差均在 `0.01%~0.19%` 内；`AliMeeting` 因目录/文件名未匹配导致生成 0 条，待修复重跑。
 - **2026-12-24（初始版本）**：初始化总表，录入论文全部 14 项官方数字与已实测的 `ts_eval_aishell`、`ts_eval_librispeech`、`AISHELL-4 real`、`VoxPopuli EN OOD` 结果。

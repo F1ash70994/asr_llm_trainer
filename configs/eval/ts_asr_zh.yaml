@@ -18,3 +18,5 @@ data:
 evaluation:
   metric: "ts_cer"
   text_normalizer: "whisper_zh"
+  repetition_penalty: 1.1        # Blocks autoregressive "Uh, uh, uh..." loops on 1-char fillers
+  no_repeat_ngram_size: 6

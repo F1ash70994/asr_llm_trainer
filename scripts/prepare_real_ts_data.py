@@ -201,12 +201,18 @@ def load_jsonl_sessions(
 
 
 def _extract_alimeeting_session_key(stem: str) -> str:
-    """Extract canonical meeting key ``Rxxxx_Mxxxx_MSxxx`` from AliMeeting file stems."""
-    m = re.search(r"(R\d+_M\d+_MS\d+)", stem)
+    """Extract canonical meeting key ``Rxxxx_Mxxxx_MSxxx`` (or ``Rxxxx_Mxxxx``) from AliMeeting file stems."""
+    m = re.search(r"(R\d+_M\d+_MS\d+)", stem, flags=re.IGNORECASE)
     if m:
-        return m.group(1)
-    m2 = re.search(r"(R\d+_M\d+)", stem)
-    return m2.group(1) if m2 else stem
+        return m.group(1).upper()
+    m2 = re.search(r"(R\d+_M\d+)", stem, flags=re.IGNORECASE)
+    return m2.group(1).upper() if m2 else stem
+
+
+def _extract_alimeeting_base_key(stem: str) -> str:
+    """Extract room+meeting base key ``Rxxxx_Mxxxx`` (stripping optional ``_MSxxx`` array suffix)."""
+    m = re.search(r"(R\d+_M\d+)", stem, flags=re.IGNORECASE)
+    return m.group(1).upper() if m else _extract_alimeeting_session_key(stem)
 
 
 def _extract_alimeeting_spk_key(text: str) -> Optional[str]:
@@ -229,20 +235,22 @@ def load_alimeeting_sessions(
     if not far_dir.is_dir():
         raise FileNotFoundError(f"AliMeeting far-field directory not found: {far_dir}")
 
-    # Index far-field WAVs by session key
+    # Index far-field WAVs by both exact key (Rxxxx_Mxxxx_MSxxx) and base meeting key (Rxxxx_Mxxxx)
     far_wavs: Dict[str, Path] = {}
     for wp in sorted(far_dir.rglob("*.wav")):
-        key = _extract_alimeeting_session_key(wp.stem)
-        far_wavs.setdefault(key, wp)
+        exact_k = _extract_alimeeting_session_key(wp.stem)
+        base_k = _extract_alimeeting_base_key(wp.stem)
+        far_wavs.setdefault(exact_k, wp)
+        far_wavs.setdefault(base_k, wp)
 
-    # Index near-field per-speaker headset WAVs by (session_key, spk_key)
+    # Index near-field per-speaker headset WAVs by (base_meeting_key, spk_key)
     near_wavs: Dict[Tuple[str, str], Path] = {}
     if near_dir.is_dir():
         for wp in sorted(near_dir.rglob("*.wav")):
-            s_key = _extract_alimeeting_session_key(wp.stem)
+            base_k = _extract_alimeeting_base_key(wp.stem)
             spk_key = _extract_alimeeting_spk_key(wp.stem)
             if spk_key:
-                near_wavs[(s_key, spk_key)] = wp
+                near_wavs[(base_k, spk_key)] = wp
 
     # Prefer far-field TextGrids; if absent, fall back to near-field TextGrids
     tg_files = sorted(far_dir.rglob("*.TextGrid"))
@@ -256,8 +264,9 @@ def load_alimeeting_sessions(
     total_utts = 0
 
     for tg_path in tg_files:
-        s_key = _extract_alimeeting_session_key(tg_path.stem)
-        far_wp = far_wavs.get(s_key)
+        exact_k = _extract_alimeeting_session_key(tg_path.stem)
+        base_k = _extract_alimeeting_base_key(tg_path.stem)
+        far_wp = far_wavs.get(exact_k) or far_wavs.get(base_k)
         if far_wp is None:
             continue
 
@@ -270,13 +279,13 @@ def load_alimeeting_sessions(
             if not text:
                 continue
             spk_key = _extract_alimeeting_spk_key(tier_name) or file_spk_key or tier_name
-            near_wp = near_wavs.get((s_key, spk_key))
+            near_wp = near_wavs.get((base_k, spk_key))
             if near_wp is not None:
                 matched_near_refs += 1
-            sessions[f"{dataset_tag}:{s_key}"].append(
+            sessions[f"{dataset_tag}:{base_k}"].append(
                 SessionUtterance(
-                    session_id=f"{dataset_tag}:{s_key}",
-                    speaker_id=f"{dataset_tag}:{s_key}:{spk_key}",
+                    session_id=f"{dataset_tag}:{base_k}",
+                    speaker_id=f"{dataset_tag}:{base_k}:{spk_key}",
                     audio_path=str(far_wp),
                     start=xmin,
                     end=xmax,
