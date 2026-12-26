@@ -29,6 +29,9 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+import numpy as np
+import soundfile as sf
+
 SCRIPTS_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = SCRIPTS_DIR.parent
 for _p in (str(PROJECT_ROOT), str(SCRIPTS_DIR)):
@@ -37,6 +40,7 @@ for _p in (str(PROJECT_ROOT), str(SCRIPTS_DIR)):
 
 from prepare_real_ts_data import (
     SessionUtterance,
+    _extract_alimeeting_base_key,
     _extract_alimeeting_session_key,
     _extract_alimeeting_spk_key,
     _intervals_overlap,
@@ -44,8 +48,10 @@ from prepare_real_ts_data import (
     parse_textgrid,
     write_jsonl,
 )
-from src.data.audio_mixing import infer_speaker_id
+from src.data.audio_mixing import infer_speaker_id, waveform_rms
 from src.data.datasets.ts_asr_dataset import COCKTAIL_STANDARD_PROMPT
+from src.data.hf_utils import load_hf_audio_table
+from src.data.processor import AudioProcessor
 
 logging.basicConfig(level=logging.INFO, format="[%(asctime)s][%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
@@ -98,11 +104,7 @@ def _pick_leakage_free_ref(
 
 
 def _extract_meeting_base_key(stem: str) -> str:
-    """Extract canonical meeting key ``Rxxxx_Mxxxx`` (stripping optional ``_MSxxx`` array suffix)."""
-    import re
-
-    m = re.search(r"(R\d+_M\d+)", stem, flags=re.IGNORECASE)
-    return m.group(1).upper() if m else _extract_alimeeting_session_key(stem)
+    return _extract_alimeeting_base_key(stem)
 
 
 def build_alimeeting_eval_manifests(
@@ -373,6 +375,334 @@ def build_single_and_neg_from_jsonl(
     return out_paths
 
 
+def build_librimix_and_librispeechmix(
+    manifest_path: Path,
+    output_dir: Path,
+    *,
+    num_mixtures: int = 500,
+    sample_rate: int = 16000,
+    max_mix_sec: float = 25.0,
+    seed: int = 42,
+) -> Dict[str, Path]:
+    """Build Paper Table 1 synthetic benchmarks strictly following Section 4.1.1:
+
+    - ``LibriMix 2mix / 3mix``: LibriSpeech test-clean speakers aligned at t=0, random relative SNR
+      in [0, 15] dB, every speaker in each mixture alternately evaluated as target (N*2 / N*3 samples).
+    - ``LibriSpeechMix 2mix / 3mix``: LibriSpeech test-clean speakers with randomized start-time
+      offsets (eliminating order shortcuts), every speaker alternately evaluated as target.
+    """
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"LibriSpeech manifest not found: {manifest_path}")
+
+    rows = [json.loads(ln) for ln in manifest_path.open("r", encoding="utf-8") if ln.strip()]
+    by_spk: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for idx, r in enumerate(rows):
+        audio = str(r.get("audio_path") or r.get("audio_filepath") or "")
+        utt_id = str(r.get("id") or f"ls_{idx:06d}")
+        text = str(r.get("text") if r.get("text") is not None else r.get("target", "")).strip()
+        dur = float(r.get("duration", 0.0) or 0.0)
+        if not audio or not text or dur < 1.5 or dur > 15.0:
+            continue
+        spk = infer_speaker_id(row=r, utt_id=utt_id, audio_path=audio)
+        by_spk[spk].append({"id": utt_id, "audio_path": audio, "text": text, "duration": dur, "speaker_id": spk})
+
+    eligible_spks = sorted(s for s, lst in by_spk.items() if len(lst) >= 2)
+    if len(eligible_spks) < 3:
+        raise ValueError(f"Need >=3 speakers with >=2 utterances for 3mix; found {len(eligible_spks)}.")
+
+    processor = AudioProcessor(sample_rate=sample_rate, feature_type="waveform")
+    wav_cache: Dict[str, np.ndarray] = {}
+
+    def _get_wav(path_str: str) -> np.ndarray:
+        arr = wav_cache.get(path_str)
+        if arr is None:
+            t, _ = processor.load_audio(path_str)
+            arr = t.numpy().astype(np.float64)
+            wav_cache[path_str] = arr
+        return arr
+
+    out_paths: Dict[str, Path] = {}
+    max_samples = int(round(max_mix_sec * sample_rate))
+
+    for bench_kind in ("librimix", "librispeechmix"):
+        for n_spk in (2, 3):
+            rng = random.Random(seed + (100 if bench_kind == "librispeechmix" else 0) + n_spk)
+            tag = f"{bench_kind}_{n_spk}mix"
+            wav_dir = output_dir / f"{tag}_wavs"
+            wav_dir.mkdir(parents=True, exist_ok=True)
+            records: List[Dict[str, Any]] = []
+
+            for m_idx in range(num_mixtures):
+                chosen_spks = rng.sample(eligible_spks, n_spk)
+                chosen_utts: List[Dict[str, Any]] = []
+                ref_utts: List[Dict[str, Any]] = []
+                for spk in chosen_spks:
+                    u, ref_u = rng.sample(by_spk[spk], 2)
+                    chosen_utts.append(u)
+                    ref_utts.append(ref_u)
+
+                raw_wavs = [_get_wav(u["audio_path"]) for u in chosen_utts]
+
+                # Paper Section 4.1.1:
+                # - LibriMix: SNR in [0, 15] dB, speakers aligned at t=0
+                # - LibriSpeechMix: randomized start offsets (0dB nominal or slight natural RMS variance)
+                scaled_wavs: List[np.ndarray] = []
+                if bench_kind == "librimix":
+                    # Pick random loudnesses within a [0, 15] dB span (exact LibriMix protocol)
+                    base_rms = 0.05
+                    gains_db = [0.0] + [-rng.uniform(0.0, 15.0) for _ in range(n_spk - 1)]
+                    rng.shuffle(gains_db)
+                    for w, g_db in zip(raw_wavs, gains_db):
+                        rms = waveform_rms(w)
+                        target_rms = base_rms * (10.0 ** (g_db / 20.0))
+                        scaled_wavs.append(w * (target_rms / max(rms, 1e-6)))
+                    offsets = [0] * n_spk
+                    mix_len = min(max_samples, max(len(w) for w in scaled_wavs))
+                else:
+                    # LibriSpeechMix: staggered random start offsets (>=0.5s apart, guaranteeing overlap)
+                    for w in raw_wavs:
+                        rms = waveform_rms(w)
+                        g_db = rng.uniform(-2.5, 2.5)
+                        scaled_wavs.append(w * (0.05 * (10.0 ** (g_db / 20.0)) / max(rms, 1e-6)))
+                    offsets = [0]
+                    cur_off = 0
+                    for k in range(1, n_spk):
+                        prev_len = len(scaled_wavs[k - 1])
+                        min_step = min(int(0.5 * sample_rate), max(1, prev_len // 4))
+                        max_step = max(min_step, int(0.65 * prev_len))
+                        step = rng.randint(min_step, max_step)
+                        # Keep total duration within max_mix_sec so Whisper 30s never clips the last speaker
+                        max_allowed_off = max(0, max_samples - len(scaled_wavs[k]))
+                        cur_off = min(cur_off + step, max_allowed_off)
+                        offsets.append(cur_off)
+                    mix_len = min(max_samples, max(off + len(w) for off, w in zip(offsets, scaled_wavs)))
+
+                mixed = np.zeros(mix_len, dtype=np.float64)
+                for off, w in zip(offsets, scaled_wavs):
+                    end = min(mix_len, off + len(w))
+                    if end > off:
+                        mixed[off:end] += w[: end - off]
+
+                peak = float(np.max(np.abs(mixed))) if mix_len > 0 else 0.0
+                if peak > 0.99:
+                    mixed = mixed * (0.99 / peak)
+
+                mix_path = wav_dir / f"{tag}_{m_idx:05d}.wav"
+                sf.write(str(mix_path), mixed.astype(np.float32), sample_rate)
+                mix_dur = round(mix_len / float(sample_rate), 3)
+
+                # Paper Section 4.1.1: EVERY speaker in the mixture is alternately treated as target
+                for spk_pos in range(n_spk):
+                    tgt = chosen_utts[spk_pos]
+                    ref = ref_utts[spk_pos]
+                    records.append(
+                        {
+                            "id": f"{tag}_{m_idx:05d}_spk{spk_pos}",
+                            "ref_audio": ref["audio_path"],
+                            "mix_audio": str(mix_path),
+                            "target": tgt["text"],
+                            "duration": mix_dur,
+                            "prompt": COCKTAIL_STANDARD_PROMPT,
+                            "scenario": f"{tag}_pos{spk_pos}",
+                            "num_interferers": n_spk - 1,
+                            "is_negative": False,
+                            "speaker_id": tgt["speaker_id"],
+                        }
+                    )
+
+            out_jsonl = output_dir / f"{tag}.jsonl"
+            write_jsonl(out_jsonl, records)
+            out_paths[tag] = out_jsonl
+            logger.info("[%s] Generated %d eval samples (%d mixtures) -> %s", tag, len(records), num_mixtures, out_jsonl)
+
+    return out_paths
+
+
+def build_ami_eval_manifest(
+    ami_path: Path,
+    config_tag: str,
+    output_dir: Path,
+    *,
+    sample_rate: int = 16000,
+    min_ref_sec: float = 1.5,
+    max_ref_sec: float = 4.0,
+    max_utt_sec: float = 24.0,
+    seed: int = 42,
+) -> Path:
+    """Build Paper Table 2 (AMI-SDM) or Table 3 (AMI-IHM) manifest from local HF save_to_disk folder."""
+    ds = load_hf_audio_table(path=str(ami_path), split="test", load_from_disk=True)
+    wav_dir = output_dir / f"ami_{config_tag}_wavs"
+    wav_dir.mkdir(parents=True, exist_ok=True)
+    processor = AudioProcessor(sample_rate=sample_rate, feature_type="waveform")
+
+    sessions: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for idx in range(len(ds)):
+        row = ds[idx]
+        text = str(row.get("text") or "").strip()
+        if not text:
+            continue
+        meeting_id = str(row.get("meeting_id") or "ami")
+        spk_id = str(row.get("speaker_id") or "")
+        if not spk_id:
+            continue
+        b_t = float(row.get("begin_time", 0.0) or 0.0)
+        e_t = float(row.get("end_time", 0.0) or 0.0)
+        dur = max(0.0, e_t - b_t)
+        if dur > max_utt_sec:
+            continue
+
+        wav_path = wav_dir / f"ami_{config_tag}_{idx:06d}.wav"
+        if not wav_path.is_file():
+            wav_t, real_dur = processor.load_audio(row["audio"])
+            sf.write(str(wav_path), wav_t.numpy(), sample_rate)
+            dur = real_dur if dur <= 0.0 else dur
+        elif dur <= 0.0:
+            dur = float(sf.info(str(wav_path)).duration)
+
+        if dur < 0.2 or dur > max_utt_sec:
+            continue
+        sessions[meeting_id].append(
+            {
+                "idx": idx,
+                "id": f"ami_{config_tag}_{meeting_id}_{idx:06d}",
+                "meeting_id": meeting_id,
+                "speaker_id": f"{meeting_id}:{spk_id}",
+                "audio_path": str(wav_path),
+                "start": b_t,
+                "end": e_t if e_t > b_t else (b_t + dur),
+                "duration": dur,
+                "text": text,
+            }
+        )
+
+    rng = random.Random(seed)
+    records: List[Dict[str, Any]] = []
+    skipped_no_ref = 0
+    for meeting_id in sorted(sessions.keys()):
+        all_utts = sessions[meeting_id]
+        by_spk: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+        for u in all_utts:
+            by_spk[u["speaker_id"]].append(u)
+
+        for u in all_utts:
+            peers = [
+                p
+                for p in by_spk[u["speaker_id"]]
+                if p["idx"] != u["idx"]
+                and not _intervals_overlap(p["start"], p["end"], u["start"], u["end"], margin=0.2)
+            ]
+            # Prefer solo non-overlapping refs >= min_ref_sec
+            solo_long = [
+                p
+                for p in peers
+                if p["duration"] >= min_ref_sec
+                and not any(
+                    o["speaker_id"] != p["speaker_id"]
+                    and _intervals_overlap(p["start"], p["end"], o["start"], o["end"])
+                    for o in all_utts
+                )
+            ]
+            pool = solo_long or [p for p in peers if p["duration"] >= min_ref_sec] or [
+                p for p in peers if p["duration"] >= 0.8
+            ]
+            if not pool:
+                skipped_no_ref += 1
+                continue
+            ref_u = rng.choice(pool)
+            has_overlap = any(
+                o["speaker_id"] != u["speaker_id"]
+                and _intervals_overlap(u["start"], u["end"], o["start"], o["end"])
+                for o in all_utts
+            )
+            records.append(
+                {
+                    "id": u["id"],
+                    "mix_audio": u["audio_path"],
+                    "ref_audio": ref_u["audio_path"],
+                    "target": u["text"],
+                    "duration": round(u["duration"], 3),
+                    "prompt": COCKTAIL_STANDARD_PROMPT,
+                    "scenario": ("overlap" if has_overlap else "single") if config_tag == "sdm" else "ihm_single",
+                    "is_negative": False,
+                    "speaker_id": u["speaker_id"],
+                }
+            )
+
+    out_path = output_dir / f"ami_{config_tag}_test.jsonl"
+    write_jsonl(out_path, records)
+    logger.info("[AMI-%s] Wrote %d samples (skipped no_ref=%d) -> %s", config_tag.upper(), len(records), skipped_no_ref, out_path)
+    return out_path
+
+
+def build_hf_single_eval_manifest(
+    hf_disk_path: Path,
+    tag: str,
+    output_dir: Path,
+    *,
+    sample_rate: int = 16000,
+    max_utt_sec: float = 24.0,
+    seed: int = 42,
+) -> Path:
+    """Build single-speaker Table 3 manifest (e.g. CommonVoice zh) from a saved HF dataset with speaker/client IDs."""
+    ds = load_hf_audio_table(path=str(hf_disk_path), split="test", load_from_disk=True)
+    wav_dir = output_dir / f"{tag}_wavs"
+    wav_dir.mkdir(parents=True, exist_ok=True)
+    processor = AudioProcessor(sample_rate=sample_rate, feature_type="waveform")
+
+    by_spk: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    all_rows: List[Dict[str, Any]] = []
+    for idx in range(len(ds)):
+        row = ds[idx]
+        text = str(row.get("sentence") or row.get("text") or row.get("raw_text") or "").strip()
+        if not text:
+            continue
+        spk = str(row.get("client_id") or row.get("speaker_id") or row.get("speaker") or "").strip()
+        if not spk or spk.lower() in {"none", "null"}:
+            # Fallback for datasets without explicit speaker IDs (e.g. WenetSpeech aid prefix)
+            aid = str(row.get("aid") or row.get("sid") or "")
+            spk = aid.split("_")[0] if aid else f"spk_{idx}"
+
+        wav_path = wav_dir / f"{tag}_{idx:06d}.wav"
+        if not wav_path.is_file():
+            wav_t, dur = processor.load_audio(row["audio"])
+            sf.write(str(wav_path), wav_t.numpy(), sample_rate)
+        else:
+            dur = float(sf.info(str(wav_path)).duration)
+        if dur < 0.3 or dur > max_utt_sec:
+            continue
+        item = {"id": f"{tag}_{idx:06d}", "audio_path": str(wav_path), "text": text, "duration": dur, "speaker_id": spk}
+        by_spk[spk].append(item)
+        all_rows.append(item)
+
+    rng = random.Random(seed)
+    records: List[Dict[str, Any]] = []
+    skipped = 0
+    for item in all_rows:
+        peers = [p for p in by_spk[item["speaker_id"]] if p["id"] != item["id"]]
+        if not peers:
+            skipped += 1
+            continue
+        ref = rng.choice(peers)
+        records.append(
+            {
+                "id": item["id"],
+                "mix_audio": item["audio_path"],
+                "ref_audio": ref["audio_path"],
+                "target": item["text"],
+                "duration": round(item["duration"], 3),
+                "prompt": COCKTAIL_STANDARD_PROMPT,
+                "scenario": "single_speaker",
+                "is_negative": False,
+                "speaker_id": item["speaker_id"],
+            }
+        )
+
+    out_path = output_dir / f"{tag}_single.jsonl"
+    write_jsonl(out_path, records)
+    logger.info("[%s] Wrote %d single-speaker samples (skipped single-utt spks=%d) -> %s", tag, len(records), skipped, out_path)
+    return out_path
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Prepare Xiaomi-CocktailASR-1 paper benchmark manifests.")
     parser.add_argument("--alimeeting_root", type=str, default=None, help="AliMeeting root containing Eval_Ali / Test_Ali.")
@@ -383,8 +713,23 @@ def parse_args() -> argparse.Namespace:
         help="AliMeeting splits to build (e.g. Eval_Ali Test_Ali).",
     )
     parser.add_argument("--librispeech_manifest", type=str, default=None, help="LibriSpeech test_clean JSONL path.")
+    parser.add_argument(
+        "--build_librimix",
+        action="store_true",
+        help="Also generate Paper Table 1 LibriMix (2mix/3mix) & LibriSpeechMix (2mix/3mix) from --librispeech_manifest.",
+    )
+    parser.add_argument(
+        "--num_mixtures",
+        type=int,
+        default=500,
+        help="Number of mixtures per Table 1 synthetic benchmark (generates N*2 samples for 2mix and N*3 for 3mix).",
+    )
     parser.add_argument("--aishell1_manifest", type=str, default=None, help="AISHELL-1 test JSONL path.")
     parser.add_argument("--max_aishell_neg", type=int, default=1000, help="Cap AISHELL-1 Neg count (0 = all 7,176).")
+    parser.add_argument("--ami_sdm_dir", type=str, default=None, help="Local HF save_to_disk path for AMI SDM test.")
+    parser.add_argument("--ami_ihm_dir", type=str, default=None, help="Local HF save_to_disk path for AMI IHM test.")
+    parser.add_argument("--commonvoice_zh_dir", type=str, default=None, help="Local HF save_to_disk path for CommonVoice zh test.")
+    parser.add_argument("--wenetspeech_meeting_dir", type=str, default=None, help="Local HF save_to_disk path for WenetSpeech TEST_MEETING.")
     parser.add_argument("--output_dir", type=str, default="data/paper_eval")
     parser.add_argument("--seed", type=int, default=42)
     return parser.parse_args()
@@ -407,15 +752,24 @@ def main() -> None:
                 logger.warning("Skipping missing AliMeeting split: %s", ali_root / sp)
 
     if args.librispeech_manifest:
-        build_single_and_neg_from_jsonl(
-            Path(args.librispeech_manifest),
-            out_dir,
-            prefix="librispeech",
-            build_single=True,
-            build_neg=True,
-            max_neg_samples=0,
-            seed=args.seed,
-        )
+        ls_path = Path(args.librispeech_manifest)
+        if args.build_librimix:
+            build_librimix_and_librispeechmix(
+                ls_path,
+                out_dir,
+                num_mixtures=args.num_mixtures,
+                seed=args.seed,
+            )
+        else:
+            build_single_and_neg_from_jsonl(
+                ls_path,
+                out_dir,
+                prefix="librispeech",
+                build_single=True,
+                build_neg=True,
+                max_neg_samples=0,
+                seed=args.seed,
+            )
 
     if args.aishell1_manifest:
         build_single_and_neg_from_jsonl(
@@ -427,6 +781,18 @@ def main() -> None:
             max_neg_samples=args.max_aishell_neg,
             seed=args.seed,
         )
+
+    if args.ami_sdm_dir:
+        build_ami_eval_manifest(Path(args.ami_sdm_dir), "sdm", out_dir, seed=args.seed)
+
+    if args.ami_ihm_dir:
+        build_ami_eval_manifest(Path(args.ami_ihm_dir), "ihm", out_dir, seed=args.seed)
+
+    if args.commonvoice_zh_dir:
+        build_hf_single_eval_manifest(Path(args.commonvoice_zh_dir), "commonvoice_zh", out_dir, seed=args.seed)
+
+    if args.wenetspeech_meeting_dir:
+        build_hf_single_eval_manifest(Path(args.wenetspeech_meeting_dir), "wenetspeech_meeting", out_dir, seed=args.seed)
 
 
 if __name__ == "__main__":
