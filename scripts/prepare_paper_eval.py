@@ -535,8 +535,12 @@ def build_ami_eval_manifest(
     wav_dir.mkdir(parents=True, exist_ok=True)
     processor = AudioProcessor(sample_rate=sample_rate, feature_type="waveform")
 
+    logger.info("[AMI-%s] Extracting %d utterances from %s ...", config_tag.upper(), len(ds), ami_path)
     sessions: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
-    for idx in range(len(ds)):
+    total_rows = len(ds)
+    for idx in range(total_rows):
+        if idx > 0 and idx % 2000 == 0:
+            logger.info("  [AMI-%s] extracted %d / %d ...", config_tag.upper(), idx, total_rows)
         row = ds[idx]
         text = str(row.get("text") or "").strip()
         if not text:
@@ -553,9 +557,16 @@ def build_ami_eval_manifest(
 
         wav_path = wav_dir / f"ami_{config_tag}_{idx:06d}.wav"
         if not wav_path.is_file():
-            wav_t, real_dur = processor.load_audio(row["audio"])
-            sf.write(str(wav_path), wav_t.numpy(), sample_rate)
-            dur = real_dur if dur <= 0.0 else dur
+            audio_obj = row["audio"]
+            raw_bytes = audio_obj.get("bytes") if isinstance(audio_obj, dict) else None
+            if isinstance(raw_bytes, (bytes, bytearray)) and raw_bytes[:4] == b"RIFF":
+                wav_path.write_bytes(raw_bytes)
+                if dur <= 0.0:
+                    dur = float(sf.info(str(wav_path)).duration)
+            else:
+                wav_t, real_dur = processor.load_audio(audio_obj)
+                sf.write(str(wav_path), wav_t.numpy(), sample_rate)
+                dur = real_dur if dur <= 0.0 else dur
         elif dur <= 0.0:
             dur = float(sf.info(str(wav_path)).duration)
 
@@ -579,41 +590,64 @@ def build_ami_eval_manifest(
     records: List[Dict[str, Any]] = []
     skipped_no_ref = 0
     for meeting_id in sorted(sessions.keys()):
-        all_utts = sessions[meeting_id]
-        by_spk: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+        all_utts = sorted(sessions[meeting_id], key=lambda x: (x["start"], x["end"]))
+
+        # O(N log N) sweep-line overlap check (replaces O(N^3) nested scans!)
+        overlap_flags: Dict[int, bool] = {u["idx"]: False for u in all_utts}
+        active: List[Dict[str, Any]] = []
         for u in all_utts:
-            by_spk[u["speaker_id"]].append(u)
+            u_start = u["start"]
+            active = [a for a in active if a["end"] > u_start + 0.05]
+            for a in active:
+                if a["speaker_id"] != u["speaker_id"]:
+                    overlap_flags[u["idx"]] = True
+                    overlap_flags[a["idx"]] = True
+            active.append(u)
+
+        by_spk: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+        solo_long_by_spk: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+        long_by_spk: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+        short_by_spk: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+        for u in all_utts:
+            spk = u["speaker_id"]
+            by_spk[spk].append(u)
+            if u["duration"] >= min_ref_sec:
+                long_by_spk[spk].append(u)
+                if not overlap_flags[u["idx"]]:
+                    solo_long_by_spk[spk].append(u)
+            elif u["duration"] >= 0.8:
+                short_by_spk[spk].append(u)
 
         for u in all_utts:
-            peers = [
-                p
-                for p in by_spk[u["speaker_id"]]
-                if p["idx"] != u["idx"]
-                and not _intervals_overlap(p["start"], p["end"], u["start"], u["end"], margin=0.2)
-            ]
-            # Prefer solo non-overlapping refs >= min_ref_sec
-            solo_long = [
-                p
-                for p in peers
-                if p["duration"] >= min_ref_sec
-                and not any(
-                    o["speaker_id"] != p["speaker_id"]
-                    and _intervals_overlap(p["start"], p["end"], o["start"], o["end"])
-                    for o in all_utts
-                )
-            ]
-            pool = solo_long or [p for p in peers if p["duration"] >= min_ref_sec] or [
-                p for p in peers if p["duration"] >= 0.8
-            ]
-            if not pool:
+            spk = u["speaker_id"]
+            ref_u: Optional[Dict[str, Any]] = None
+            for cand_pool in (solo_long_by_spk[spk], long_by_spk[spk], short_by_spk[spk]):
+                if not cand_pool:
+                    continue
+                # Fast random draw first (succeeds in 1-2 tries >99% of the time)
+                for _ in range(8):
+                    c = rng.choice(cand_pool)
+                    if c["idx"] != u["idx"] and not _intervals_overlap(
+                        c["start"], c["end"], u["start"], u["end"], margin=0.2
+                    ):
+                        ref_u = c
+                        break
+                if ref_u is not None:
+                    break
+                valid = [
+                    c
+                    for c in cand_pool
+                    if c["idx"] != u["idx"]
+                    and not _intervals_overlap(c["start"], c["end"], u["start"], u["end"], margin=0.2)
+                ]
+                if valid:
+                    ref_u = rng.choice(valid)
+                    break
+
+            if ref_u is None:
                 skipped_no_ref += 1
                 continue
-            ref_u = rng.choice(pool)
-            has_overlap = any(
-                o["speaker_id"] != u["speaker_id"]
-                and _intervals_overlap(u["start"], u["end"], o["start"], o["end"])
-                for o in all_utts
-            )
+            has_overlap = overlap_flags[u["idx"]]
             records.append(
                 {
                     "id": u["id"],

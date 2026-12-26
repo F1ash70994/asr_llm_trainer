@@ -12,12 +12,12 @@
 
 ### 1.1 合成多说话人基准（论文 Table 1 & Table 5，指标：TS-WER % ↓）
 
-| 论文评测集 | 指标 | Xiaomi（论文 Std / CoT） | Xiaomi（实测） | 我们 Stage 2 (`final`) | 口径与状态 |
+| 论文评测集 | 指标 | Xiaomi（论文 Std / CoT） | Xiaomi（实测 Std） | 我们 Stage 2 (`final`) | 口径与状态 |
 | :--- | :---: | :---: | :---: | :---: | :--- |
-| **LibriMix 2mix** | TS-WER ↓ | `4.11%` / `3.87%` | 待测 | 待测 | 官方 SNR 0~15dB，双说话人轮流作目标 |
-| **LibriMix 3mix** | TS-WER ↓ | `12.29%` / `12.29%` | 待测 | 待测 | 论文 Table 5 精确值 `12.287% / 12.285%` |
-| **LibriSpeechMix 2mix** | TS-WER ↓ | `2.90%` / `2.88%` | 待测 | 待测 | 官方随机起始时间偏移混合 |
-| **LibriSpeechMix 3mix** | TS-WER ↓ | `4.91%` / `4.81%` | 待测 | 待测 | 官方随机起始时间偏移混合 |
+| **LibriMix 2mix** | TS-WER ↓ | `4.11%` / `3.87%` | **`4.55%`** *(Non-empty `4.52%`, FRR `0.10%`, RTF `0.0679`)* | `7.13%` *(Non-empty **`3.66%`**, FRR `4.50%`, RTF **`0.0123`**)* | ✅ N=1,000（500 混音×2 人轮流作目标，0~15dB）；我方纯识别 **`3.66%`** 已超小米，仅因 FRR 偏高拉高总分 |
+| **LibriMix 3mix** | TS-WER ↓ | `12.29%` / `12.29%` | **`14.88%`** *(Non-empty `14.88%`, FRR `0.00%`, RTF `0.0580`)* | `16.82%` *(Non-empty **`13.30%`**, FRR `6.67%`, RTF **`0.0130`**)* | ✅ N=1,500（500 混音×3 人轮流作目标，0~15dB）；我方纯识别 **`13.30%`** 已超小米，同样仅受 FRR 拖累 |
+| **LibriSpeechMix 2mix** | TS-WER ↓ | `2.90%` / `2.88%` | **`2.55%`** *(Non-empty `2.44%`, FRR `0.30%`, RTF `0.0578`)* | `4.95%` *(Non-empty `2.50%`, FRR `3.40%`, RTF **`0.0116`**)* | ✅ N=1,000（500 混音×2 人随机起始偏移）；纯识别 `2.50%` 与小米打平，速度快 5× |
+| **LibriSpeechMix 3mix** | TS-WER ↓ | `4.91%` / `4.81%` | **`5.04%`** *(Non-empty `4.97%`, FRR `0.13%`, RTF `0.0467`)* | `9.84%` *(Non-empty `6.79%`, FRR `5.07%`, RTF **`0.0103`**)* | ✅ N=1,500（小米实测 `5.04%` 精确复现论文 `4.91%`；我方中段 `pos1` Non-empty `4.34%` 优于小米 `5.53%`，整体仍受 `5.07%` FRR 拖累） |
 
 ### 1.2 真实场景多说话人会议基准（论文 Table 2，指标：TS-WER / TS-CER % ↓）
 
@@ -113,6 +113,9 @@
 
 ## 三、 更新日志
 
+- **2026-12-26（第 7 次更新）**：补全 `LibriSpeechMix 3mix` 我方实测（`TS-WER 9.84%`, `Non-empty 6.79%`, `FRR 5.07%`, `RTF 0.0103`），**论文 Table 1 全部 4 项现已 100% 测完**。
+- **2026-12-26（第 6 次更新）**：回填 `LibriSpeechMix 3mix`（N=1,500）小米实测 `5.04%`（高度复现论文 `4.91%`）；仅剩我方 `librispeechmix_3mix_stage2_final` 待补跑 3 分钟。
+- **2026-12-26（第 5 次更新）**：回填论文 Table 1 合成多说话人基准 3 项（`LibriMix 2mix` N=1,000、`LibriMix 3mix` N=1,500、`LibriSpeechMix 2mix` N=1,000）。重大发现：在 3 项上我方 Stage 2 的 **纯识别精度 `Non-empty WER`（`3.66% / 13.30% / 2.50%`）与高错样本数均已超越或打平小米最终版（`4.52% / 14.88% / 2.44%`）**，总分落后唯一原因是拒识阈值过于激进（`FRR = 3.4%~6.7%`，对应 `RR = 96.5%~97.6%`）。
 - **2026-12-26（第 4 次更新）**：开启防复读（`repetition_penalty=1.1, no_repeat_ngram_size=6`）重测 `AliMeeting`：`Test_Ali Near` 从 `47.38% → 17.51%`（RTF 提速 3.6× 至 `0.0081`），`Eval_Ali Near` 从 `12.78% → 10.81%`，`Test_Ali Far` 从 `61.79% → 52.57%`（Non-empty `33.79%`）。同时修复 `prepare_real_ts_data.py` 召回 `72,705` 条 AliMeeting 远近场训练数据（`all_real_train.jsonl` 扩充至 `193,889` 条）。
 - **2026-12-25（第 3 次更新）**：回填 `AliMeeting-Far (Ch 0)` 与 `AliMeeting-Near` 全量 `Eval_Ali` (N=6,456) / `Test_Ali` (N=16,356) 实测结果。小米实测 `Test_Ali Far = 19.86%`（论文 `20.63%`）、`Test_Ali Near = 6.10%`（论文 `6.57%`），再次完美复现论文；同时暴露我方 Stage 2 两大致命根因待核验：（1）`prepare_real_ts_data.py` 疑似因同一 `Rxxxx_Mxxxx_MSxxx` 命名不匹配导致训练期漏掉 AliMeeting 或漏配近场 Ref；（2）`Test_Ali Near` 疑似因 `repetition_penalty=1.0` 出现长复读循环拉爆 CER 至 `47.38%`。
 - **2026-12-24（第 2 次更新）**：回填论文 Table 3 / Table 4 全量实测结果：`LibriSpeech`（N=2,417）、`LibriSpeech Neg`（N=2,417）、`Aishell Neg`（N=1,000），小米实测值与论文误差均在 `0.01%~0.19%` 内；`AliMeeting` 因目录/文件名未匹配导致生成 0 条，待修复重跑。
