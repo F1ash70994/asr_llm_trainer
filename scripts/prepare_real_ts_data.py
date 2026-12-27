@@ -34,11 +34,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+import soundfile as sf
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.data.datasets.ts_asr_dataset import COCKTAIL_STANDARD_PROMPT
+from src.data.hf_utils import load_hf_audio_table
+from src.data.processor import AudioProcessor
 
 logging.basicConfig(level=logging.INFO, format="[%(asctime)s][%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
@@ -578,6 +582,272 @@ def build_real_ts_records(
     return records, dict(stats)
 
 
+def _normalize_ami_text(text: str) -> str:
+    """Convert Kaldi-style ALL-CAPS AMI transcripts into clean sentence case matching LibriSpeech-PC/Emilia."""
+    cleaned = clean_transcript(text)
+    if not cleaned:
+        return ""
+    if cleaned.isupper():
+        cleaned = cleaned.lower()
+        # Restore standard English pronoun "I" and contractions
+        cleaned = re.sub(r"\bi('m|'ve|'ll|'d)?\b", lambda m: "I" + (m.group(1) or ""), cleaned)
+        cleaned = re.sub(r"\bokay\b", "okay", cleaned)
+        cleaned = cleaned[0].upper() + cleaned[1:]
+    if cleaned[-1] not in ".?!":
+        cleaned = cleaned + "."
+    return cleaned
+
+
+def build_alimeeting_near_records(
+    sessions: Dict[str, List[SessionUtterance]],
+    *,
+    min_ref_sec: float = 1.5,
+    max_ref_sec: float = 4.0,
+    max_utt_sec: float = 24.0,
+    max_samples: int = 25000,
+    seed: int = 42,
+) -> List[Dict[str, Any]]:
+    """Build clean near-field headset single-speaker pairs from AliMeeting Train_Ali_near."""
+    rng = random.Random(seed)
+    candidates: List[Dict[str, Any]] = []
+    for session_id in sorted(sessions.keys()):
+        utts = [u for u in sessions[session_id] if u.ref_audio_path and 0.4 <= u.duration <= max_utt_sec]
+        by_spk: Dict[str, List[SessionUtterance]] = defaultdict(list)
+        for u in utts:
+            by_spk[u.speaker_id].append(u)
+        for idx, u in enumerate(utts):
+            peers = [
+                p
+                for p in by_spk[u.speaker_id]
+                if not _intervals_overlap(p.start, p.end, u.start, u.end, margin=0.2)
+                and p.duration >= min_ref_sec
+            ]
+            if not peers:
+                continue
+            ref_u = rng.choice(peers)
+            r_end = min(ref_u.end, ref_u.start + max_ref_sec)
+            candidates.append(
+                {
+                    "id": f"alimeeting_near_{session_id}_{idx:05d}",
+                    "mix_audio": u.ref_audio_path,
+                    "start": round(u.start, 3),
+                    "end": round(u.end, 3),
+                    "channel": 0,
+                    "ref_audio": ref_u.ref_audio_path,
+                    "ref_start": round(ref_u.start, 3),
+                    "ref_end": round(r_end, 3),
+                    "ref_channel": 0,
+                    "target": u.text,
+                    "duration": round(u.duration + (r_end - ref_u.start), 3),
+                    "prompt": COCKTAIL_STANDARD_PROMPT,
+                    "scenario": "real_single_near",
+                    "num_interferers": 0,
+                    "is_negative": False,
+                    "speaker_id": u.speaker_id,
+                    "source": "alimeeting_near",
+                }
+            )
+    if max_samples > 0 and len(candidates) > max_samples:
+        rng.shuffle(candidates)
+        candidates = candidates[:max_samples]
+    return candidates
+
+
+def build_ami_train_records(
+    *,
+    ami_sdm_dir: Optional[Path],
+    ami_ihm_dir: Optional[Path],
+    wav_out_dir: Path,
+    min_ref_sec: float = 1.5,
+    max_ref_sec: float = 4.0,
+    max_utt_sec: float = 24.0,
+    neg_ratio: float = 0.03,
+    ihm_keep_ratio: float = 0.50,
+    sample_rate: int = 16000,
+    seed: int = 42,
+) -> List[Dict[str, Any]]:
+    """Build English real far-field SDM + near-field IHM training records from saved HF AMI train splits.
+
+    For SDM utterances, pairs 50% with cross-channel clean IHM refs (if available) and 50% with
+    same-channel solo SDM refs so the model masters both cross-channel and same-channel far-field TS-ASR.
+    """
+    processor = AudioProcessor(sample_rate=sample_rate, feature_type="waveform")
+
+    def _extract_split(split_dir: Path, tag: str) -> Dict[str, List[Dict[str, Any]]]:
+        ds = load_hf_audio_table(path=str(split_dir), split="train", load_from_disk=True)
+        wdir = wav_out_dir / tag
+        wdir.mkdir(parents=True, exist_ok=True)
+        by_meeting: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+        for idx in range(len(ds)):
+            row = ds[idx]
+            text = _normalize_ami_text(str(row.get("text") or ""))
+            if not text:
+                continue
+            mid = str(row.get("meeting_id") or "ami")
+            spk = str(row.get("speaker_id") or "").strip()
+            if not spk:
+                continue
+            b_t = float(row.get("begin_time", 0.0) or 0.0)
+            e_t = float(row.get("end_time", 0.0) or 0.0)
+            dur = max(0.0, e_t - b_t)
+            if dur > max_utt_sec:
+                continue
+            wp = wdir / f"ami_{tag}_{idx:06d}.wav"
+            if not wp.is_file():
+                wav_t, real_dur = processor.load_audio(row["audio"])
+                sf.write(str(wp), wav_t.numpy(), sample_rate)
+                dur = real_dur if dur <= 0.0 else dur
+            elif dur <= 0.0:
+                dur = float(sf.info(str(wp)).duration)
+            if dur < 0.3 or dur > max_utt_sec:
+                continue
+            by_meeting[mid].append(
+                {
+                    "idx": idx,
+                    "meeting_id": mid,
+                    "speaker_id": f"ami:{mid}:{spk}",
+                    "audio_path": str(wp),
+                    "start": b_t,
+                    "end": e_t if e_t > b_t else (b_t + dur),
+                    "duration": dur,
+                    "text": text,
+                }
+            )
+        return by_meeting
+
+    sdm_sessions = _extract_split(ami_sdm_dir, "sdm") if ami_sdm_dir is not None else {}
+    ihm_sessions = _extract_split(ami_ihm_dir, "ihm") if ami_ihm_dir is not None else {}
+
+    # Index clean IHM refs by speaker for cross-channel SDM training
+    ihm_by_spk: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for utts in ihm_sessions.values():
+        for u in utts:
+            if u["duration"] >= min_ref_sec:
+                ihm_by_spk[u["speaker_id"]].append(u)
+
+    rng = random.Random(seed)
+    records: List[Dict[str, Any]] = []
+    stats: Dict[str, int] = defaultdict(int)
+
+    # 1. AMI-SDM far-field multi-speaker records
+    for mid in sorted(sdm_sessions.keys()):
+        all_utts = sdm_sessions[mid]
+        by_spk: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+        for u in all_utts:
+            by_spk[u["speaker_id"]].append(u)
+        meeting_spks = sorted(by_spk.keys())
+
+        for u in all_utts:
+            sdm_peers = [
+                p
+                for p in by_spk[u["speaker_id"]]
+                if p["idx"] != u["idx"]
+                and not _intervals_overlap(p["start"], p["end"], u["start"], u["end"], margin=0.2)
+                and p["duration"] >= min_ref_sec
+            ]
+            ihm_peers = [
+                p
+                for p in ihm_by_spk.get(u["speaker_id"], [])
+                if not _intervals_overlap(p["start"], p["end"], u["start"], u["end"], margin=0.2)
+            ]
+            # 50% cross-channel clean IHM ref -> far-field SDM mix, 50% same-channel SDM ref
+            if ihm_peers and sdm_peers:
+                ref_u = rng.choice(ihm_peers) if rng.random() < 0.5 else rng.choice(sdm_peers)
+            elif ihm_peers:
+                ref_u = rng.choice(ihm_peers)
+            elif sdm_peers:
+                ref_u = rng.choice(sdm_peers)
+            else:
+                continue
+
+            has_overlap = any(
+                o["speaker_id"] != u["speaker_id"]
+                and _intervals_overlap(u["start"], u["end"], o["start"], o["end"])
+                for o in all_utts
+            )
+            scen = "ami_sdm_overlap" if has_overlap else "ami_sdm_single"
+            records.append(
+                {
+                    "id": f"ami_sdm_{mid}_{u['idx']:06d}",
+                    "mix_audio": u["audio_path"],
+                    "ref_audio": ref_u["audio_path"],
+                    "target": u["text"],
+                    "duration": round(u["duration"] + min(ref_u["duration"], max_ref_sec), 3),
+                    "prompt": COCKTAIL_STANDARD_PROMPT,
+                    "scenario": scen,
+                    "is_negative": False,
+                    "speaker_id": u["speaker_id"],
+                    "source": "ami_sdm",
+                }
+            )
+            stats[scen] += 1
+
+            # Same-meeting hard negatives (at controlled low neg_ratio)
+            if neg_ratio > 0 and rng.random() < neg_ratio:
+                active_spks = {u["speaker_id"]} | {
+                    o["speaker_id"]
+                    for o in all_utts
+                    if _intervals_overlap(u["start"], u["end"], o["start"], o["end"])
+                }
+                silent_spks = [s for s in meeting_spks if s not in active_spks]
+                if silent_spks:
+                    neg_spk = rng.choice(silent_spks)
+                    neg_pool = ihm_by_spk.get(neg_spk) or [p for p in by_spk[neg_spk] if p["duration"] >= min_ref_sec]
+                    if neg_pool:
+                        neg_ref = rng.choice(neg_pool)
+                        records.append(
+                            {
+                                "id": f"ami_sdm_neg_{mid}_{u['idx']:06d}",
+                                "mix_audio": u["audio_path"],
+                                "ref_audio": neg_ref["audio_path"],
+                                "target": "",
+                                "duration": round(u["duration"] + min(neg_ref["duration"], max_ref_sec), 3),
+                                "prompt": COCKTAIL_STANDARD_PROMPT,
+                                "scenario": "ami_sdm_negative",
+                                "is_negative": True,
+                                "speaker_id": neg_spk,
+                                "source": "ami_sdm",
+                            }
+                        )
+                        stats["ami_sdm_negative"] += 1
+
+    # 2. AMI-IHM near-field single-speaker positives (subsampled by ihm_keep_ratio)
+    for mid in sorted(ihm_sessions.keys()):
+        all_utts = ihm_sessions[mid]
+        by_spk = defaultdict(list)
+        for u in all_utts:
+            by_spk[u["speaker_id"]].append(u)
+        for u in all_utts:
+            if ihm_keep_ratio < 1.0 and rng.random() > ihm_keep_ratio:
+                continue
+            peers = [
+                p
+                for p in by_spk[u["speaker_id"]]
+                if p["idx"] != u["idx"] and p["duration"] >= min_ref_sec
+            ]
+            if not peers:
+                continue
+            ref_u = rng.choice(peers)
+            records.append(
+                {
+                    "id": f"ami_ihm_{mid}_{u['idx']:06d}",
+                    "mix_audio": u["audio_path"],
+                    "ref_audio": ref_u["audio_path"],
+                    "target": u["text"],
+                    "duration": round(u["duration"] + min(ref_u["duration"], max_ref_sec), 3),
+                    "prompt": COCKTAIL_STANDARD_PROMPT,
+                    "scenario": "ami_ihm_single",
+                    "is_negative": False,
+                    "speaker_id": u["speaker_id"],
+                    "source": "ami_ihm",
+                }
+            )
+            stats["ami_ihm_single"] += 1
+
+    logger.info("[ami_train] Breakdown: %s", dict(stats))
+    return records
+
+
 def write_jsonl(path: Path, records: Sequence[Dict[str, Any]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8") as f:
@@ -595,6 +865,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--aishell4_test_manifest", type=str, default=None, help="Optional AISHELL-4 test.jsonl path.")
     parser.add_argument("--ramc_manifest", type=str, default=None, help="MagicData-RAMC train.jsonl path.")
     parser.add_argument("--alimeeting_root", type=str, default=None, help="AliMeeting root directory.")
+    parser.add_argument(
+        "--include_alimeeting_near",
+        action="store_true",
+        help="Also generate clean near-field headset single-speaker pairs from AliMeeting Train_Ali_near.",
+    )
+    parser.add_argument("--max_alimeeting_near", type=int, default=25000, help="Max AliMeeting-Near single pairs.")
+    parser.add_argument("--ami_sdm_dir", type=str, default=None, help="Local HF save_to_disk path for AMI SDM train.")
+    parser.add_argument("--ami_ihm_dir", type=str, default=None, help="Local HF save_to_disk path for AMI IHM train.")
+    parser.add_argument("--ami_ihm_keep_ratio", type=float, default=0.50, help="Subsample ratio for AMI-IHM singles.")
     parser.add_argument("--output_dir", type=str, default="data/real_ts_train", help="Output directory for JSONL manifests.")
     parser.add_argument("--min_ref_sec", type=float, default=1.5)
     parser.add_argument("--max_ref_sec", type=float, default=4.0)
@@ -668,8 +947,32 @@ def main() -> None:
         write_jsonl(out_dir / "alimeeting_train.jsonl", recs)
         combined_train.extend(recs)
 
+        if args.include_alimeeting_near:
+            near_recs = build_alimeeting_near_records(
+                sess,
+                min_ref_sec=args.min_ref_sec,
+                max_ref_sec=args.max_ref_sec,
+                max_samples=args.max_alimeeting_near,
+                seed=args.seed + 3,
+            )
+            write_jsonl(out_dir / "alimeeting_near_train.jsonl", near_recs)
+            combined_train.extend(near_recs)
+
     if combined_train:
         write_jsonl(out_dir / "all_real_train.jsonl", combined_train)
+
+    if args.ami_sdm_dir or args.ami_ihm_dir:
+        ami_recs = build_ami_train_records(
+            ami_sdm_dir=Path(args.ami_sdm_dir) if args.ami_sdm_dir else None,
+            ami_ihm_dir=Path(args.ami_ihm_dir) if args.ami_ihm_dir else None,
+            wav_out_dir=out_dir / "ami_train_wavs",
+            min_ref_sec=args.min_ref_sec,
+            max_ref_sec=args.max_ref_sec,
+            neg_ratio=min(args.neg_ratio, 0.05),
+            ihm_keep_ratio=args.ami_ihm_keep_ratio,
+            seed=args.seed + 4,
+        )
+        write_jsonl(out_dir / "ami_train.jsonl", ami_recs)
 
     if args.aishell4_test_manifest:
         sess = load_jsonl_sessions(Path(args.aishell4_test_manifest), dataset_tag="aishell4_test", num_channels=8)

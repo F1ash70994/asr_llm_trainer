@@ -1,0 +1,183 @@
+# Stage 2.5 Data Config: Lean Surgical Cross-Channel & FRR/RR Refinement (~1,265h sampler audio, ~3,160 steps, ~2.5h on 2x H200)
+# Exact 1:1 Bilingual Balance (~639h ZH : ~626h EN) with 43% gradient share dedicated to NEW cross-channel meetings:
+#   1. Track A1+A2 (~338h ZH, 100% NEW): AliMeeting Far (72.7k near-ref->far-mix) + AliMeeting Near (25k)
+#   2. Track A3 (~50h ZH, light replay): AISHELL-4 + RAMC capped at 50h to prevent forgetting without wasting steps
+#   3. Track A4 (~210h EN, 100% NEW): AMI train SDM (50% cross-channel IHM-ref + 50% SDM-ref) + IHM singles (weight 2.0)
+#   4. Track B (~667h sampler audio, compact 1:1 replay): Fresh seed=1025 with neg_prob=0.03 (down from 0.10)
+#      + single_prob=0.40 + two_spk_ratio=0.65 (35% 3-spk) to calibrate FRR down while preserving RR > 90%.
+
+prompt:
+  default_user_prompt: "Based on the reference speech at the start, only transcribe the target speaker's speech into text."
+
+data:
+  max_text_length: 512                    # Caps outlier transcripts so batch padding never spikes Qwen3 activations
+  train:
+    name: "mixture"
+    seed: 1025                            # Fresh seed vs Stage 2 (42) for brand-new Emilia sub-samples & pairings
+    default_prompt: "Based on the reference speech at the start, only transcribe the target speaker's speech into text."
+    datasets:
+      # ========================================================================
+      # Track A1 (~300h ZH, 100% NEW): AliMeeting Far-Field (Near-ref -> 8-ch Far-mix)
+      # ========================================================================
+      - name: "ts_asr"
+        weight: 1.0
+        manifest_path: "data/real_ts_train/alimeeting_train_punc.jsonl"
+        concat_mode: "segment"
+        ref_min_sec: 1.0
+        ref_max_sec: 4.0
+        max_total_duration: 29.5
+        default_prompt: "Based on the reference speech at the start, only transcribe the target speaker's speech into text."
+
+      # ========================================================================
+      # Track A2 (~38h ZH, 100% NEW): AliMeeting Near-Field Single-Speaker Meetings
+      # ========================================================================
+      - name: "ts_asr"
+        weight: 1.0
+        manifest_path: "data/real_ts_train/alimeeting_near_train_punc.jsonl"
+        concat_mode: "segment"
+        ref_min_sec: 1.0
+        ref_max_sec: 4.0
+        max_total_duration: 29.5
+        default_prompt: "Based on the reference speech at the start, only transcribe the target speaker's speech into text."
+
+      # ========================================================================
+      # Track A3 (50h ZH, light anti-forgetting replay): Existing AISHELL-4 + RAMC
+      # Already trained 2 full epochs in Stage 2; cap to 50h so new meetings dominate
+      # ========================================================================
+      - name: "ts_asr"
+        max_hours: 50.0
+        manifest_path: "data/real_ts_train/all_real_train_punc.jsonl"
+        concat_mode: "segment"
+        ref_min_sec: 1.0
+        ref_max_sec: 4.0
+        max_total_duration: 29.5
+        default_prompt: "Based on the reference speech at the start, only transcribe the target speaker's speech into text."
+
+      # ========================================================================
+      # Track A4 (~210h EN, 100% NEW): REAL English Multi-Speaker Meetings (AMI)
+      # AMI-SDM far-field (50% cross-channel IHM ref + 50% SDM ref) + AMI-IHM singles
+      # ========================================================================
+      - name: "ts_asr"
+        weight: 2.0
+        manifest_path: "data/real_ts_train/ami_train.jsonl"
+        concat_mode: "segment"
+        ref_min_sec: 1.0
+        ref_max_sec: 4.0
+        max_total_duration: 29.5
+        default_prompt: "Based on the reference speech at the start, only transcribe the target speaker's speech into text."
+
+      # ========================================================================
+      # Track B (~667h sampler audio, ~53% steps): Compact 1:1 Dynamic-Mix Replay
+      # Raw utterance hours: 150h ZH + 300h EN -> incl. ref ~251h ZH + ~416h EN
+      # Combined ZH:EN = ~639h (50.5%) : ~626h (49.5%)
+      # ========================================================================
+      - name: "ts_asr_dynamic"
+        weight: 1.0
+        concat_mode: "segment"            # Separate Conv1/Conv2 + BERT seg_id=0 (ref) / seg_id=1 (mix)
+        ref_min_sec: 1.0
+        ref_max_sec: 4.0
+        single_prob: 0.40                 # Raised 0.35 -> 0.40 to drive single-speaker FRR < 0.5%
+        multi_prob: 0.57                  # Multi-speaker mixtures (2-spk & 3-spk)
+        neg_prob: 0.03                    # Calibrated 0.10 -> 0.03 to eliminate over-rejection while keeping RR > 90%
+        two_spk_ratio: 0.65               # 65% 2-speaker, 35% 3-speaker (boosts 3mix & 3spk_-10dB)
+        sir_min_db: -10.0                 # Covers extreme negative SIR (-5 / -10 dB)
+        sir_max_db: 10.0
+        noise_dir:                        # Real environmental noise + BGM (excludes musan/speech!)
+          - "${DATA_ROOT}/musan/musan/noise"
+          - "${DATA_ROOT}/musan/musan/music"
+        noise_prob: 0.25
+        noise_snr_min_db: 0.0
+        noise_snr_max_db: 20.0
+        concat_short_utts_prob: 0.0
+        max_total_duration: 29.5
+        max_duration: 25.0
+        seed: 1025
+        default_prompt: "Based on the reference speech at the start, only transcribe the target speaker's speech into text."
+        sources:
+          # 1. MagicData ZH replay (50h raw -> ~90h incl. ref)
+          - format: "jsonl"
+            alias: "magicdata_zh"
+            manifest_path: "${DATA_ROOT}/MagicData/manifests/train_punc.jsonl"
+            max_hours: 50.0
+            field_map:
+              id: "id"
+              audio: "audio_path"
+              target: "text"
+              speaker_id: "speaker_id"
+              duration: "duration"
+
+          # 2. AISHELL-1 ZH replay (20h raw -> ~36h incl. ref)
+          - format: "jsonl"
+            alias: "aishell1_zh"
+            manifest_path: "${DATA_ROOT}/AISHELL-1_full/manifests/train_punc.jsonl"
+            max_hours: 20.0
+            field_map:
+              id: "id"
+              audio: "audio_path"
+              target: "text"
+              speaker_id: "speaker_id"
+              duration: "duration"
+
+          # 3. Emilia ZH fresh wild slice (80h raw -> ~125h incl. ref, new seed=1025)
+          - format: "jsonl"
+            alias: "emilia_zh"
+            manifest_path: "data/emilia_index/emilia_zh.jsonl"
+            max_hours: 80.0
+            field_map:
+              id: "id"
+              target: "text"
+              speaker_id: "speaker_id"
+              duration: "duration"
+
+          # 4. LibriSpeech-PC EN clean-100 replay (40h raw -> ~53h incl. ref)
+          - format: "jsonl"
+            alias: "librispeech_clean_100"
+            manifest_path: "${DATA_ROOT}/librispeech_pc/manifests/train_clean_100.jsonl"
+            max_hours: 40.0
+            field_map:
+              id: "id"
+              audio: "audio_path"
+              target: "text"
+              duration: "duration"
+
+          # 5. LibriSpeech-PC EN clean-360 replay (100h raw -> ~133h incl. ref)
+          - format: "jsonl"
+            alias: "librispeech_clean_360"
+            manifest_path: "${DATA_ROOT}/librispeech_pc/manifests/train_clean_360.jsonl"
+            max_hours: 100.0
+            field_map:
+              id: "id"
+              audio: "audio_path"
+              target: "text"
+              duration: "duration"
+
+          # 6. Emilia EN fresh wild slice (160h raw -> ~230h incl. ref, new seed=1025)
+          - format: "jsonl"
+            alias: "emilia_en"
+            manifest_path: "data/emilia_index/emilia_en.jsonl"
+            max_hours: 160.0
+            field_map:
+              id: "id"
+              target: "text"
+              speaker_id: "speaker_id"
+              duration: "duration"
+
+  val:
+    name: "ts_asr"
+    manifest_path: "data/ts_eval_aishell/all_eval.jsonl"
+    concat_mode: "segment"
+    ref_max_sec: 4.0
+    default_prompt: "Based on the reference speech at the start, only transcribe the target speaker's speech into text."
+
+  sampler:
+    max_audio_seconds_per_batch: 180.0    # Proven safe on 141GB H200 (~75-100GB peak)
+    max_batch_size: 18
+    min_batch_size: 1
+    mega_batch_mult: 50
+    drop_last: true
+
+dataloader:
+  num_workers: 8
+  pin_memory: true
+  persistent_workers: false
+  prefetch_factor: 4
