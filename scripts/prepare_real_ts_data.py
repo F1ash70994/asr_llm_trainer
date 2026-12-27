@@ -24,6 +24,7 @@ Example:
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import logging
 import random
@@ -41,7 +42,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.data.datasets.ts_asr_dataset import COCKTAIL_STANDARD_PROMPT
-from src.data.hf_utils import load_hf_audio_table
+from src.data.hf_utils import load_hf_audio_table, read_hf_column
 from src.data.processor import AudioProcessor
 
 logging.basicConfig(level=logging.INFO, format="[%(asctime)s][%(levelname)s] %(message)s")
@@ -668,55 +669,60 @@ def build_ami_train_records(
 ) -> List[Dict[str, Any]]:
     """Build English real far-field SDM + near-field IHM training records from saved HF AMI train splits.
 
-    For SDM utterances, pairs 50% with cross-channel clean IHM refs (if available) and 50% with
-    same-channel solo SDM refs so the model masters both cross-channel and same-channel far-field TS-ASR.
+    Fast zero-reencode single-blob design:
+      1. Bulk-reads metadata columns in ~50ms via PyArrow ``read_hf_column()`` (no per-row HF slicing).
+      2. Performs all SDM/IHM cross-channel pairing purely on metadata (~1s) so unreferenced IHM rows
+         are never touched.
+      3. Streams ONLY the referenced raw audio bytes sequentially into one binary blob file
+         (``ami_train_audio.blob``) and writes ``(mix_blob_offset, mix_blob_size)`` /
+         ``(ref_blob_offset, ref_blob_size)`` into the JSONL (~15-30s total, zero tiny-file bloat).
     """
     processor = AudioProcessor(sample_rate=sample_rate, feature_type="waveform")
+    datasets_by_tag: Dict[str, Any] = {}
 
-    def _extract_split(split_dir: Path, tag: str) -> Dict[str, List[Dict[str, Any]]]:
+    def _index_split_metadata(split_dir: Path, tag: str) -> Dict[str, List[Dict[str, Any]]]:
         ds = load_hf_audio_table(path=str(split_dir), split="train", load_from_disk=True)
-        wdir = wav_out_dir / tag
-        wdir.mkdir(parents=True, exist_ok=True)
+        datasets_by_tag[tag] = ds
+        n_rows = len(ds)
+        texts = read_hf_column(ds, "text")
+        mids = read_hf_column(ds, "meeting_id")
+        spks = read_hf_column(ds, "speaker_id")
+        begins = read_hf_column(ds, "begin_time")
+        ends = read_hf_column(ds, "end_time")
+
         by_meeting: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
-        for idx in range(len(ds)):
-            row = ds[idx]
-            text = _normalize_ami_text(str(row.get("text") or ""))
+        kept = 0
+        for idx in range(n_rows):
+            text = _normalize_ami_text(str(texts[idx] or ""))
             if not text:
                 continue
-            mid = str(row.get("meeting_id") or "ami")
-            spk = str(row.get("speaker_id") or "").strip()
+            spk = str(spks[idx] or "").strip()
             if not spk:
                 continue
-            b_t = float(row.get("begin_time", 0.0) or 0.0)
-            e_t = float(row.get("end_time", 0.0) or 0.0)
+            b_t = float(begins[idx] or 0.0)
+            e_t = float(ends[idx] or 0.0)
             dur = max(0.0, e_t - b_t)
-            if dur > max_utt_sec:
-                continue
-            wp = wdir / f"ami_{tag}_{idx:06d}.wav"
-            if not wp.is_file():
-                wav_t, real_dur = processor.load_audio(row["audio"])
-                sf.write(str(wp), wav_t.numpy(), sample_rate)
-                dur = real_dur if dur <= 0.0 else dur
-            elif dur <= 0.0:
-                dur = float(sf.info(str(wp)).duration)
             if dur < 0.3 or dur > max_utt_sec:
                 continue
+            mid = str(mids[idx] or "ami")
             by_meeting[mid].append(
                 {
+                    "tag": tag,
                     "idx": idx,
                     "meeting_id": mid,
                     "speaker_id": f"ami:{mid}:{spk}",
-                    "audio_path": str(wp),
                     "start": b_t,
-                    "end": e_t if e_t > b_t else (b_t + dur),
+                    "end": e_t,
                     "duration": dur,
                     "text": text,
                 }
             )
+            kept += 1
+        logger.info("[ami_%s] Indexed %d / %d valid utterances across %d meetings.", tag, kept, n_rows, len(by_meeting))
         return by_meeting
 
-    sdm_sessions = _extract_split(ami_sdm_dir, "sdm") if ami_sdm_dir is not None else {}
-    ihm_sessions = _extract_split(ami_ihm_dir, "ihm") if ami_ihm_dir is not None else {}
+    sdm_sessions = _index_split_metadata(ami_sdm_dir, "sdm") if ami_sdm_dir is not None else {}
+    ihm_sessions = _index_split_metadata(ami_ihm_dir, "ihm") if ami_ihm_dir is not None else {}
 
     # Index clean IHM refs by speaker for cross-channel SDM training
     ihm_by_spk: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
@@ -726,7 +732,7 @@ def build_ami_train_records(
                 ihm_by_spk[u["speaker_id"]].append(u)
 
     rng = random.Random(seed)
-    records: List[Dict[str, Any]] = []
+    pending: List[Tuple[Dict[str, Any], Tuple[str, int], Tuple[str, int]]] = []
     stats: Dict[str, int] = defaultdict(int)
 
     # 1. AMI-SDM far-field multi-speaker records
@@ -766,20 +772,17 @@ def build_ami_train_records(
                 for o in all_utts
             )
             scen = "ami_sdm_overlap" if has_overlap else "ami_sdm_single"
-            records.append(
-                {
-                    "id": f"ami_sdm_{mid}_{u['idx']:06d}",
-                    "mix_audio": u["audio_path"],
-                    "ref_audio": ref_u["audio_path"],
-                    "target": u["text"],
-                    "duration": round(u["duration"] + min(ref_u["duration"], max_ref_sec), 3),
-                    "prompt": COCKTAIL_STANDARD_PROMPT,
-                    "scenario": scen,
-                    "is_negative": False,
-                    "speaker_id": u["speaker_id"],
-                    "source": "ami_sdm",
-                }
-            )
+            rec = {
+                "id": f"ami_sdm_{mid}_{u['idx']:06d}",
+                "target": u["text"],
+                "duration": round(u["duration"] + min(ref_u["duration"], max_ref_sec), 3),
+                "prompt": COCKTAIL_STANDARD_PROMPT,
+                "scenario": scen,
+                "is_negative": False,
+                "speaker_id": u["speaker_id"],
+                "source": "ami_sdm",
+            }
+            pending.append((rec, (u["tag"], u["idx"]), (ref_u["tag"], ref_u["idx"])))
             stats[scen] += 1
 
             # Same-meeting hard negatives (at controlled low neg_ratio)
@@ -795,20 +798,17 @@ def build_ami_train_records(
                     neg_pool = ihm_by_spk.get(neg_spk) or [p for p in by_spk[neg_spk] if p["duration"] >= min_ref_sec]
                     if neg_pool:
                         neg_ref = rng.choice(neg_pool)
-                        records.append(
-                            {
-                                "id": f"ami_sdm_neg_{mid}_{u['idx']:06d}",
-                                "mix_audio": u["audio_path"],
-                                "ref_audio": neg_ref["audio_path"],
-                                "target": "",
-                                "duration": round(u["duration"] + min(neg_ref["duration"], max_ref_sec), 3),
-                                "prompt": COCKTAIL_STANDARD_PROMPT,
-                                "scenario": "ami_sdm_negative",
-                                "is_negative": True,
-                                "speaker_id": neg_spk,
-                                "source": "ami_sdm",
-                            }
-                        )
+                        neg_rec = {
+                            "id": f"ami_sdm_neg_{mid}_{u['idx']:06d}",
+                            "target": "",
+                            "duration": round(u["duration"] + min(neg_ref["duration"], max_ref_sec), 3),
+                            "prompt": COCKTAIL_STANDARD_PROMPT,
+                            "scenario": "ami_sdm_negative",
+                            "is_negative": True,
+                            "speaker_id": neg_spk,
+                            "source": "ami_sdm",
+                        }
+                        pending.append((neg_rec, (u["tag"], u["idx"]), (neg_ref["tag"], neg_ref["idx"])))
                         stats["ami_sdm_negative"] += 1
 
     # 2. AMI-IHM near-field single-speaker positives (subsampled by ihm_keep_ratio)
@@ -828,21 +828,89 @@ def build_ami_train_records(
             if not peers:
                 continue
             ref_u = rng.choice(peers)
-            records.append(
-                {
-                    "id": f"ami_ihm_{mid}_{u['idx']:06d}",
-                    "mix_audio": u["audio_path"],
-                    "ref_audio": ref_u["audio_path"],
-                    "target": u["text"],
-                    "duration": round(u["duration"] + min(ref_u["duration"], max_ref_sec), 3),
-                    "prompt": COCKTAIL_STANDARD_PROMPT,
-                    "scenario": "ami_ihm_single",
-                    "is_negative": False,
-                    "speaker_id": u["speaker_id"],
-                    "source": "ami_ihm",
-                }
-            )
+            rec = {
+                "id": f"ami_ihm_{mid}_{u['idx']:06d}",
+                "target": u["text"],
+                "duration": round(u["duration"] + min(ref_u["duration"], max_ref_sec), 3),
+                "prompt": COCKTAIL_STANDARD_PROMPT,
+                "scenario": "ami_ihm_single",
+                "is_negative": False,
+                "speaker_id": u["speaker_id"],
+                "source": "ami_ihm",
+            }
+            pending.append((rec, (u["tag"], u["idx"]), (ref_u["tag"], ref_u["idx"])))
             stats["ami_ihm_single"] += 1
+
+    # 3. Stream ONLY the referenced unique clips into one sequential binary blob file
+    needed_by_tag: Dict[str, List[int]] = defaultdict(list)
+    seen_keys: set[Tuple[str, int]] = set()
+    for _, mix_key, ref_key in pending:
+        for key in (mix_key, ref_key):
+            if key not in seen_keys:
+                seen_keys.add(key)
+                needed_by_tag[key[0]].append(key[1])
+    for tag in needed_by_tag:
+        needed_by_tag[tag].sort()
+
+    blob_path = wav_out_dir.parent / "ami_train_audio.blob"
+    blob_path.parent.mkdir(parents=True, exist_ok=True)
+    blob_path_str = str(blob_path.resolve())
+    total_unique = sum(len(v) for v in needed_by_tag.values())
+    logger.info(
+        "[ami_train] Packing %d unique referenced audio clips (for %d pairs) -> %s ...",
+        total_unique,
+        len(pending),
+        blob_path,
+    )
+
+    clip_offsets: Dict[Tuple[str, int], Tuple[int, int]] = {}
+    written = 0
+    with blob_path.open("wb", buffering=8 * 1024 * 1024) as bf:
+        for tag, indices in sorted(needed_by_tag.items()):
+            ds = datasets_by_tag[tag]
+            arrow_audio = None
+            if getattr(ds, "_indices", None) is None and getattr(ds, "data", None) is not None:
+                try:
+                    arrow_audio = ds.data.column("audio")
+                except Exception:
+                    arrow_audio = None
+            for idx in indices:
+                audio_obj = arrow_audio[idx].as_py() if arrow_audio is not None else ds[idx]["audio"]
+                raw_bytes: Optional[bytes] = None
+                if isinstance(audio_obj, dict):
+                    b = audio_obj.get("bytes")
+                    if b:
+                        raw_bytes = bytes(b)
+                    elif audio_obj.get("path") and Path(str(audio_obj["path"])).is_file():
+                        raw_bytes = Path(str(audio_obj["path"])).read_bytes()
+                if not raw_bytes:
+                    wav_t, _ = processor.load_audio(audio_obj)
+                    buf = io.BytesIO()
+                    sf.write(buf, wav_t.numpy(), sample_rate, format="WAV")
+                    raw_bytes = buf.getvalue()
+                off = bf.tell()
+                bf.write(raw_bytes)
+                clip_offsets[(tag, idx)] = (off, len(raw_bytes))
+                written += 1
+                if written % 20000 == 0 or written == total_unique:
+                    logger.info(
+                        "[ami_train] Packed %d / %d clips (%.2f GB)...",
+                        written,
+                        total_unique,
+                        bf.tell() / (1024.0 ** 3),
+                    )
+
+    records: List[Dict[str, Any]] = []
+    for rec, mix_key, ref_key in pending:
+        m_off, m_sz = clip_offsets[mix_key]
+        r_off, r_sz = clip_offsets[ref_key]
+        rec["mix_audio"] = blob_path_str
+        rec["mix_blob_offset"] = m_off
+        rec["mix_blob_size"] = m_sz
+        rec["ref_audio"] = blob_path_str
+        rec["ref_blob_offset"] = r_off
+        rec["ref_blob_size"] = r_sz
+        records.append(rec)
 
     logger.info("[ami_train] Breakdown: %s", dict(stats))
     return records

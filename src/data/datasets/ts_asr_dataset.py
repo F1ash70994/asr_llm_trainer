@@ -290,6 +290,36 @@ class CocktailTSASRDataset(RecordAudioDataset):
                 )
         return records
 
+    def _load_audio_entry(
+        self,
+        path: Any,
+        *,
+        sample_rate: Optional[int] = None,
+        start_sec: Optional[float] = None,
+        end_sec: Optional[float] = None,
+        channel: Optional[int] = None,
+        blob_offset: Optional[int] = None,
+        blob_size: Optional[int] = None,
+    ) -> Tuple[torch.Tensor, float]:
+        if blob_offset is not None and blob_size is not None:
+            with open(str(path), "rb") as bf:
+                bf.seek(int(blob_offset))
+                raw_bytes = bf.read(int(blob_size))
+            return self.processor.load_audio(
+                {"bytes": raw_bytes},
+                sample_rate=sample_rate,
+                start_sec=start_sec,
+                end_sec=end_sec,
+                channel=channel,
+            )
+        return self.processor.load_audio(
+            path,
+            sample_rate=sample_rate,
+            start_sec=start_sec,
+            end_sec=end_sec,
+            channel=channel,
+        )
+
     def record_to_sample(self, record: AudioRecord) -> AudioSample:
         prompt = record.prompt if record.prompt else self.default_prompt
         sys_prompt = (
@@ -318,23 +348,27 @@ class CocktailTSASRDataset(RecordAudioDataset):
         if record.audio is None:
             raise ValueError(f"TS-ASR record '{record.id}' is missing mix_audio.")
 
-        mix_wav, mix_dur = self.processor.load_audio(
+        mix_wav, mix_dur = self._load_audio_entry(
             record.audio,
             sample_rate=record.sample_rate,
             start_sec=meta.get("start"),
             end_sec=meta.get("end"),
             channel=meta.get("channel"),
+            blob_offset=meta.get("mix_blob_offset"),
+            blob_size=meta.get("mix_blob_size"),
         )
 
         ref_path = meta.get("ref_audio_path")
         audio_segment_ids: Optional[torch.Tensor] = None
 
         if self.concat_mode == "segment" and ref_path:
-            ref_wav, _ = self.processor.load_audio(
+            ref_wav, _ = self._load_audio_entry(
                 ref_path,
                 start_sec=meta.get("ref_start"),
                 end_sec=meta.get("ref_end"),
                 channel=meta.get("ref_channel"),
+                blob_offset=meta.get("ref_blob_offset"),
+                blob_size=meta.get("ref_blob_size"),
             )
             ref_seg, ref_used_sec = crop_reference_waveform(
                 ref_wav,
@@ -360,11 +394,13 @@ class CocktailTSASRDataset(RecordAudioDataset):
             )
             duration = float(record.duration) if record.duration > 0.0 else mix_dur
         elif self.concat_mode == "concat" and ref_path:
-            ref_wav, _ = self.processor.load_audio(
+            ref_wav, _ = self._load_audio_entry(
                 ref_path,
                 start_sec=meta.get("ref_start"),
                 end_sec=meta.get("ref_end"),
                 channel=meta.get("ref_channel"),
+                blob_offset=meta.get("ref_blob_offset"),
+                blob_size=meta.get("ref_blob_size"),
             )
             combined_wav, ref_used_sec = concat_reference_and_mixture(
                 ref_wav,
