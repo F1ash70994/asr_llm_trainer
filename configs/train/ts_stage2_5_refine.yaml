@@ -1,5 +1,5 @@
 # Stage 2.5 (Lean Surgical Cross-Channel & FRR/RR Refinement)
-# Hot-starts from Stage 2 `final` (NOT `best`!) with half-scale differential LRs over ~1,265h (~3,160 steps, ~2.5h on 2x H200).
+# Hot-starts from Stage 2 `final` (NOT `best`!) with half-scale differential LRs over 2 epochs (~1,380h/epoch, ~6,800 steps, ~5-5.5h on 2x H200).
 # Saves into isolated `checkpoints/ts_stage2_5_refine/` without overwriting Stage 2 weights.
 
 freeze:
@@ -19,7 +19,7 @@ lora:
 train:
   output_dir: "checkpoints/ts_stage2_5_refine"
   init_from_checkpoint: "checkpoints/ts_stage2_ts_asr/final"
-  max_epochs: 1                           # ~1,265h sampler audio -> ~3,000-3,300 steps (~2.5h on 2x H200)
+  max_epochs: 2                           # 2 epochs * ~1,380h -> ~6,800 steps (~5-5.5h on 2x H200)
   max_steps: -1
   grad_accum_steps: 4                     # 180s * 4 * 2 GPUs = 1,440s global effective batch/step
   precision: "bf16"
@@ -32,14 +32,14 @@ train:
   lr_adaptor: 5.0e-5                      # Half of Stage 2 (1e-4)
   lr_llm: 2.5e-5                          # Half of Stage 2 (5e-5)
   scheduler: "cosine"
-  warmup_ratio: 0.08                      # ~250 warmup steps to gently align new AliMeeting/AMI cross-channel gradients
+  warmup_ratio: 0.05                      # ~340 warmup steps to gently align new AliMeeting/AMI cross-channel gradients
   min_lr_ratio: 0.1
   gradient_checkpointing: false
   encoder_gradient_checkpointing: true    # Saves ~60GB Whisper activation VRAM at <3% FLOP cost
   max_tokens_per_micro_batch: 6144        # Hard VRAM guard against outlier long-text batches
-  eval_interval_steps: 500                # ~6 validation checkpoints across the ~2.5h run
-  save_interval_steps: 1000               # Saves step_0001000, step_0002000, step_0003000 + final
-  save_total_limit: 4
+  eval_interval_steps: 1000               # ~6-7 validation points across the 2 epochs
+  save_interval_steps: 1500               # Keeps step_0001500, step_0003000 (~ep1), step_0004500, step_0006000 + final
+  save_total_limit: 5
   save_optimizer_state: true
 
 logging:
