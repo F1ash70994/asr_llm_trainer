@@ -4,7 +4,7 @@
 >
 > - **当前自研主力模型**：`stage2_final`（`checkpoints/ts_stage2_ts_asr/final`，Whisper-Large-v3 Separate Conv + BERT `seg_id=0/1` + FrameStackMLP 4x + Qwen3-8B LoRA r=64，推理模式 `concat_mode=segment`）
 > - **小米基线模型**：`Xiaomi-CocktailASR-1`（`/mnt/yanshuchang/lizhou/models/Xiaomi-CocktailASR-1`，推理模式 `concat_mode=concat`）
-> - **最后更新**：2026-12-26
+> - **最后更新**：2026-12-27
 
 ---
 
@@ -23,7 +23,7 @@
 
 | 论文评测集 | 指标 | Xiaomi（论文） | Xiaomi（实测 Std） | 我们 Stage 2 (`final`) | 口径与状态 |
 | :--- | :---: | :---: | :---: | :---: | :--- |
-| **AMI-SDM**（英文远场单麦会议） | TS-WER ↓ | `21.81%` | 待测 | 待测 | 需下载 HF `edinburghcstr/ami (sdm/test)` |
+| **AMI-SDM**（英文远场单麦会议） | TS-WER ↓ | `21.81%` | **`18.73%`** *(Non-empty `18.06%`, FRR `4.42%`, RTF `0.1035`)* | `31.92%` *(Non-empty `28.55%`, FRR `19.05%`, RTF **`0.0128`**)* | ✅ 全量 `test` **N=12,334**（`overlap=8,234` + `single=4,100`）；小米训过 AMI，我方 1 秒未训且受 `19.05%` FRR 拖累，速度比小米快 **8.1×** |
 | **AliMeeting-Far**（中文远场 8 麦，Ch 0） | TS-CER ↓ | `20.63%` | **Test**: **`19.86%`** *(FRR `0.01%`, RTF `0.0808`)*<br>**Eval**: **`14.86%`** *(FRR `0.00%`, RTF `0.0759`)* | **Test**: `52.57%` *(Non-empty `33.79%`, FRR `33.12%`, RTF **`0.0101`**)*<br>**Eval**: `48.25%` *(Non-empty `30.44%`, FRR `34.87%`, RTF **`0.0091`**)* | ✅ 全量 `Test_Ali` (N=16,356) & `Eval_Ali` (N=6,456)（已开 `rep_pen=1.1, ngram=6`）；根因已查明：Stage 2 训练时 `alimeeting_train.jsonl` 为 0 条（现已修复生成 72,705 条），缺近场 Ref→远场 Mix 跨信道训练 |
 
 ### 1.3 单说话人基准（论文 Table 3，指标：FRR % ↓ / Non-empty WER·CER % ↓）
@@ -32,7 +32,7 @@
 | :--- | :---: | :---: | :---: | :---: | :--- |
 | **LibriSpeech** (`test-clean`) | FRR / Non-empty WER | `0.36%` / `1.73%` | **`0.37%` / `1.54%`** *(TS-WER `1.76%`, RTF `0.0968`)* | `1.49%` / `1.98%` *(TS-WER `3.39%`, RTF **`0.0090`**)* | ✅ 全量 `test-clean` **N=2,417**（小米实测 FRR `0.37%` 与论文 `0.36%` 严丝合缝） |
 | **AliMeeting-Near**（中文近场头戴） | FRR / Non-empty CER | `0.38%` / `6.57%` | **Test**: **`0.00%` / `6.10%`** *(RTF `0.0610`)*<br>**Eval**: **`0.00%` / `5.06%`** *(RTF `0.0781`)* | **Test**: `1.42%` / `17.38%` *(TS-CER `17.51%`, RTF **`0.0081`**)*<br>**Eval**: `1.75%` / `10.61%` *(TS-CER `10.81%`, RTF **`0.0086`**)* | ✅ 全量 `Test_Ali` (N=16,356) & `Eval_Ali` (N=6,456)；开防复读后 `Test Near` 从 `47.38%` 骤降到 `17.51%`，RTF 快 7.5~9.1 倍 |
-| **AMI-IHM**（英文近场头戴） | FRR / Non-empty WER | `0.01%` / `8.89%` | 待测 | 待测 | 需下载 HF `edinburghcstr/ami (ihm/test)` |
+| **AMI-IHM**（英文近场头戴） | FRR / Non-empty WER | `0.01%` / `8.89%` | **`0.68%` / `7.60%`** *(TS-WER `7.72%`, RTF `0.1131`)* | `5.76%` / `14.34%` *(TS-WER `15.17%`, RTF **`0.0190`**)* | ✅ 全量 `test` **N=12,334**；我方未训 AMI 会议短口语，速度比小米快 **6.0×** |
 | **WenetSpeech (meeting)** | FRR / Non-empty CER | `0%` / `5.81%` | 待测 | 待测 | 需下载 `wenet-e2e/WenetSpeech (TEST_MEETING)` |
 | **CommonVoice (zh)** | FRR / Non-empty CER | `0.73%` / `4.95%` | 待测 | 待测 | 需下载 CommonVoice 中文测试集 |
 
@@ -109,10 +109,18 @@
 | `Test_Ali` · `overlap` | 11,224 | **26.47%** | **0.00%** | 63.28% | 45.23% | 41.05% |
 | `Test_Ali` · `single` | 5,132 | **4.53%** | **0.02%** | 27.70% | 12.15% | 15.78% |
 
+#### E. `AMI-SDM`（英文真实远场单麦会议）细分场景对比（N=12,334）
+
+| Scenario | N | Xiaomi (`std`) TS-WER ↓ | Xiaomi (`std`) Non-empty ↓ | Xiaomi (`std`) FRR ↓ | 自研 `stage2_final` TS-WER ↓ | 自研 `stage2_final` Non-empty ↓ | 自研 `stage2_final` FRR ↓ |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `overlap` | 8,234 | **23.74%** | **22.90%** | **5.52%** | 39.16% | 34.95% | 24.27% |
+| `single` | 4,100 | **10.94%** | **10.59%** | **2.25%** | 20.67% | 19.07% | 8.85% |
+
 ---
 
 ## 三、 更新日志
 
+- **2026-12-27（第 8 次更新）**：回填论文 Table 2 `AMI-SDM`（N=12,334）与 Table 3 `AMI-IHM`（N=12,334）全量实测结果（小米实测 `AMI-SDM 18.73% / IHM 7.60%` 均略优于论文 `21.81% / 8.89%`；我方未训过 AMI，实测 `SDM 31.92% / IHM 15.17%`，速度比小米快 6~8×）。至此论文 13 项公开基准已完成 **11 项**（仅剩第 3 批 `WenetSpeech meeting` 与 `CommonVoice zh` 尚未跑）。
 - **2026-12-26（第 7 次更新）**：补全 `LibriSpeechMix 3mix` 我方实测（`TS-WER 9.84%`, `Non-empty 6.79%`, `FRR 5.07%`, `RTF 0.0103`），**论文 Table 1 全部 4 项现已 100% 测完**。
 - **2026-12-26（第 6 次更新）**：回填 `LibriSpeechMix 3mix`（N=1,500）小米实测 `5.04%`（高度复现论文 `4.91%`）；仅剩我方 `librispeechmix_3mix_stage2_final` 待补跑 3 分钟。
 - **2026-12-26（第 5 次更新）**：回填论文 Table 1 合成多说话人基准 3 项（`LibriMix 2mix` N=1,000、`LibriMix 3mix` N=1,500、`LibriSpeechMix 2mix` N=1,000）。重大发现：在 3 项上我方 Stage 2 的 **纯识别精度 `Non-empty WER`（`3.66% / 13.30% / 2.50%`）与高错样本数均已超越或打平小米最终版（`4.52% / 14.88% / 2.44%`）**，总分落后唯一原因是拒识阈值过于激进（`FRR = 3.4%~6.7%`，对应 `RR = 96.5%~97.6%`）。

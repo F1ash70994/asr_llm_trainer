@@ -675,48 +675,100 @@ def build_hf_single_eval_manifest(
     *,
     sample_rate: int = 16000,
     max_utt_sec: float = 24.0,
+    workers: int = 16,
     seed: int = 42,
 ) -> Path:
-    """Build single-speaker Table 3 manifest (e.g. CommonVoice zh) from a saved HF dataset with speaker/client IDs."""
+    """Build single-speaker Table 3 manifest (e.g. CommonVoice zh / WenetSpeech) from a saved HF dataset."""
+    from concurrent.futures import ThreadPoolExecutor
+
     ds = load_hf_audio_table(path=str(hf_disk_path), split="test", load_from_disk=True)
     wav_dir = output_dir / f"{tag}_wavs"
     wav_dir.mkdir(parents=True, exist_ok=True)
-    processor = AudioProcessor(sample_rate=sample_rate, feature_type="waveform")
+    total_rows = len(ds)
+    logger.info("[%s] Extracting %d utterances from %s (workers=%d) ...", tag, total_rows, hf_disk_path, workers)
+
+    # Read lightweight metadata columns in bulk (O(1) Arrow read; avoids datasets>=4.0 lazy Column trap)
+    from src.data.hf_utils import read_hf_column
+
+    cols = set(getattr(ds, "column_names", []) or [])
+    text_col = next((c for c in ("sentence", "text", "raw_text", "transcription") if c in cols), None)
+    spk_col = next((c for c in ("client_id", "speaker_id", "speaker") if c in cols), None)
+    aid_col = next((c for c in ("aid", "sid", "id") if c in cols), None)
+    if text_col is None:
+        raise KeyError(f"[{tag}] No text column found in {sorted(cols)}")
+
+    texts = read_hf_column(ds, text_col)
+    spks = read_hf_column(ds, spk_col) if spk_col else None
+    aids = read_hf_column(ds, aid_col) if aid_col else None
+
+    def _extract_one(idx: int) -> Optional[Dict[str, Any]]:
+        text = str(texts[idx] or "").strip()
+        if not text:
+            return None
+        spk = str(spks[idx] or "").strip() if spks is not None else ""
+        if not spk or spk.lower() in {"none", "null"}:
+            aid = str(aids[idx] or "") if aids is not None else ""
+            spk = aid.split("_")[0] if aid else f"spk_{idx}"
+
+        # Check existing cached wav/flac first
+        wav_path = wav_dir / f"{tag}_{idx:06d}.wav"
+        flac_path = wav_dir / f"{tag}_{idx:06d}.flac"
+        if wav_path.is_file():
+            out_file = wav_path
+            dur = float(sf.info(str(out_file)).duration)
+        elif flac_path.is_file():
+            out_file = flac_path
+            dur = float(sf.info(str(out_file)).duration)
+        else:
+            audio_obj = ds[idx]["audio"]
+            raw_bytes = audio_obj.get("bytes") if isinstance(audio_obj, dict) else None
+            if isinstance(raw_bytes, (bytes, bytearray)) and raw_bytes[:4] == b"RIFF":
+                out_file = wav_path
+                out_file.write_bytes(raw_bytes)
+                dur = float(sf.info(str(out_file)).duration)
+            elif isinstance(raw_bytes, (bytes, bytearray)) and raw_bytes[:4] == b"fLaC":
+                out_file = flac_path
+                out_file.write_bytes(raw_bytes)
+                dur = float(sf.info(str(out_file)).duration)
+            else:
+                local_proc = AudioProcessor(sample_rate=sample_rate, feature_type="waveform")
+                wav_t, dur = local_proc.load_audio(audio_obj)
+                out_file = wav_path
+                sf.write(str(out_file), wav_t.numpy(), sample_rate)
+
+        if dur < 0.3 or dur > max_utt_sec:
+            return None
+        return {
+            "id": f"{tag}_{idx:06d}",
+            "audio_path": str(out_file),
+            "text": text,
+            "duration": dur,
+            "speaker_id": spk,
+        }
 
     by_spk: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     all_rows: List[Dict[str, Any]] = []
-    for idx in range(len(ds)):
-        row = ds[idx]
-        text = str(row.get("sentence") or row.get("text") or row.get("raw_text") or "").strip()
-        if not text:
-            continue
-        spk = str(row.get("client_id") or row.get("speaker_id") or row.get("speaker") or "").strip()
-        if not spk or spk.lower() in {"none", "null"}:
-            # Fallback for datasets without explicit speaker IDs (e.g. WenetSpeech aid prefix)
-            aid = str(row.get("aid") or row.get("sid") or "")
-            spk = aid.split("_")[0] if aid else f"spk_{idx}"
-
-        wav_path = wav_dir / f"{tag}_{idx:06d}.wav"
-        if not wav_path.is_file():
-            wav_t, dur = processor.load_audio(row["audio"])
-            sf.write(str(wav_path), wav_t.numpy(), sample_rate)
-        else:
-            dur = float(sf.info(str(wav_path)).duration)
-        if dur < 0.3 or dur > max_utt_sec:
-            continue
-        item = {"id": f"{tag}_{idx:06d}", "audio_path": str(wav_path), "text": text, "duration": dur, "speaker_id": spk}
-        by_spk[spk].append(item)
-        all_rows.append(item)
+    done = 0
+    with ThreadPoolExecutor(max_workers=max(1, int(workers))) as ex:
+        for item in ex.map(_extract_one, range(total_rows), chunksize=32):
+            done += 1
+            if done % 1000 == 0 or done == total_rows:
+                logger.info("  [%s] extracted %d / %d (kept=%d) ...", tag, done, total_rows, len(all_rows))
+            if item is not None:
+                by_spk[item["speaker_id"]].append(item)
+                all_rows.append(item)
 
     rng = random.Random(seed)
     records: List[Dict[str, Any]] = []
     skipped = 0
     for item in all_rows:
-        peers = [p for p in by_spk[item["speaker_id"]] if p["id"] != item["id"]]
-        if not peers:
+        pool = by_spk[item["speaker_id"]]
+        if len(pool) < 2:
             skipped += 1
             continue
-        ref = rng.choice(peers)
+        ref = rng.choice(pool)
+        while ref["id"] == item["id"]:
+            ref = rng.choice(pool)
         records.append(
             {
                 "id": item["id"],
