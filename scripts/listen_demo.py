@@ -5185,7 +5185,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         ["non_empty_error", `Non-Empty 错误 (${c.non_empty_error ?? 0})`],
         ["high_error", `└ 严重错误 high_error (${c.high_error ?? 0})`],
         ["minor_error", `└ 轻微错误 minor_error (${c.minor_error ?? 0})`],
-        ["false_rejection", `漏拒 false_rejection / FRR (${c.false_rejection ?? 0})`],
+        ["false_rejection", `误拒 false_rejection / FRR (${c.false_rejection ?? 0})`],
         ["false_alarm", `误报 false_alarm / FAR (${c.false_alarm ?? 0})`],
         ["non_empty", `全部 Non-Empty 正样本 (${c.non_empty ?? 0})`],
         ["ok", `完全正确 ok (${c.ok ?? 0})`],
@@ -5245,10 +5245,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
         }
         if (m.frr !== undefined) {
           cards.push({
-            k: "FRR 漏拒",
+            k: "FRR 误拒",
             v: (Number(m.frr) * 100).toFixed(2) + "%",
             filter: "false_rejection",
-            title: "点击筛选漏拒 (false_rejection) 样本",
+            title: "点击筛选误拒 (false_rejection) 样本",
           });
         }
         if (m.rr !== undefined) {
