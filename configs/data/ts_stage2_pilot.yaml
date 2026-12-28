@@ -36,6 +36,7 @@ data:
       - name: "ts_asr"
         weight: 2.0
         manifest_path: "data/real_ts_train/all_real_train_punc.jsonl"
+        duration_includes_ref: true
         concat_mode: "segment"
         ref_min_sec: 1.0
         ref_max_sec: 4.0

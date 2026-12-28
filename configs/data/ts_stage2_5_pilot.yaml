@@ -22,6 +22,7 @@ data:
       - name: "ts_asr"
         weight: 1.0
         manifest_path: "data/real_ts_train/alimeeting_train_punc.jsonl"
+        duration_includes_ref: true
         concat_mode: "segment"
         ref_min_sec: 1.0
         ref_max_sec: 4.0
@@ -34,6 +35,7 @@ data:
       - name: "ts_asr"
         weight: 1.0
         manifest_path: "data/real_ts_train/alimeeting_near_train_punc.jsonl"
+        duration_includes_ref: true
         concat_mode: "segment"
         ref_min_sec: 1.0
         ref_max_sec: 4.0
@@ -47,6 +49,7 @@ data:
       - name: "ts_asr"
         max_hours: 50.0
         manifest_path: "data/real_ts_train/all_real_train_punc.jsonl"
+        duration_includes_ref: true
         concat_mode: "segment"
         ref_min_sec: 1.0
         ref_max_sec: 4.0
@@ -60,6 +63,7 @@ data:
       - name: "ts_asr"
         weight: 2.0
         manifest_path: "data/real_ts_train/ami_train.jsonl"
+        duration_includes_ref: true
         concat_mode: "segment"
         ref_min_sec: 1.0
         ref_max_sec: 4.0
@@ -171,7 +175,7 @@ data:
 
   sampler:
     max_audio_seconds_per_batch: 180.0    # Proven safe on 141GB H200 (~75-100GB peak)
-    max_batch_size: 18
+    max_batch_size: 24                    # Allows short meeting utts (AMI/AliMeeting-Near) to fill the 180s budget
     min_batch_size: 1
     mega_batch_mult: 50
     drop_last: true

@@ -298,6 +298,7 @@ def build_cot_dataset(
                 "target": target,
                 "plain_target": raw_text,
                 "duration": round(ref_dur + mix_dur, 3),
+                "duration_includes_ref": True,
                 "prompt": prompt,
                 "use_cot": use_cot,
                 "sample_type": stype,

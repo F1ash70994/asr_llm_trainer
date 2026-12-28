@@ -885,3 +885,67 @@ def test_sampler_exact_resume_skip_batches() -> None:
     sampler.set_epoch(1)
     assert list(sampler) == epoch1_first
     assert len(epoch1_first) == len(full_epoch0)
+
+
+def test_ts_asr_get_durations_no_ref_double_count(tmp_path: Path) -> None:
+    """Verify CocktailTSASRDataset.get_durations avoids double-adding ref_max_sec on combined manifests."""
+    manifest = tmp_path / "mixed_durations.jsonl"
+    rows = [
+        # 1. Exact slice bounds (AliMeeting / AISHELL-4): mix=10.0s, ref=2.5s -> 12.5s
+        {
+            "id": "slice_bounds",
+            "mix_audio": "/tmp/a.wav",
+            "ref_audio": "/tmp/r.wav",
+            "start": 10.0,
+            "end": 20.0,
+            "ref_start": 1.0,
+            "ref_end": 3.5,
+            "duration": 12.5,
+            "target": "hi",
+        },
+        # 2. Combined-duration AMI blob (already includes ref): 5.5s -> 5.5s (NOT 9.5s!)
+        {
+            "id": "ami_blob",
+            "mix_audio": "/tmp/ami.blob",
+            "ref_audio": "/tmp/ami.blob",
+            "mix_blob_offset": 0,
+            "mix_blob_size": 100,
+            "ref_blob_offset": 100,
+            "ref_blob_size": 100,
+            "source": "ami_sdm",
+            "duration": 5.5,
+            "target": "yeah",
+        },
+        # 3. Explicit duration_includes_ref=True: 8.0s -> 8.0s
+        {
+            "id": "explicit_combined",
+            "mix_audio": "/tmp/b.wav",
+            "ref_audio": "/tmp/r2.wav",
+            "duration": 8.0,
+            "duration_includes_ref": True,
+            "target": "ok",
+        },
+        # 4. Eval mix-only manifest (no ref included in duration): 6.0s + 4.0s ref_max_sec -> 10.0s
+        {
+            "id": "eval_mix_only",
+            "mix_audio": "/tmp/c.wav",
+            "ref_audio": "/tmp/r3.wav",
+            "duration": 6.0,
+            "target": "hello",
+        },
+    ]
+    manifest.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    processor = AudioProcessor(sample_rate=16000, feature_type="whisper_mel", n_mels=16)
+    ds = build_dataset(
+        {
+            "name": "ts_asr",
+            "manifest_path": str(manifest),
+            "concat_mode": "segment",
+            "ref_max_sec": 4.0,
+            "max_total_duration": 29.5,
+        },
+        processor=processor,
+        is_training=True,
+    )
+    assert ds.get_durations() == [12.5, 5.5, 8.0, 10.0]

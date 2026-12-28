@@ -169,6 +169,7 @@ class CocktailTSASRDataset(RecordAudioDataset):
         ref_min_sec: float = 1.0,
         ref_max_sec: Optional[float] = 4.0,
         skip_feature_extraction: bool = False,
+        duration_includes_ref: Optional[bool] = None,
         min_duration: float = 0.0,
         max_duration: Optional[float] = None,
         max_total_duration: Optional[float] = None,
@@ -192,6 +193,9 @@ class CocktailTSASRDataset(RecordAudioDataset):
         self.ref_min_sec = float(ref_min_sec)
         self.ref_max_sec = float(ref_max_sec) if ref_max_sec is not None else None
         self.skip_feature_extraction = bool(skip_feature_extraction)
+        self.duration_includes_ref: Optional[bool] = (
+            bool(duration_includes_ref) if duration_includes_ref is not None else None
+        )
         effective_max_total = max_total_duration or max_duration or 30.0
         self.max_total_frames = int(round(float(effective_max_total) * 100.0))
         self.audio_root = Path(audio_root) if audio_root else None
@@ -208,19 +212,63 @@ class CocktailTSASRDataset(RecordAudioDataset):
             len(self.records),
         )
 
+    _COMBINED_DURATION_SOURCES = frozenset(
+        {"ami_sdm", "ami_ihm", "alimeeting", "alimeeting_near", "aishell4", "aishell4_test", "ramc"}
+    )
+
     def get_durations(self) -> List[float]:
-        """Return effective combined audio durations (mix + ref [+ silence]) for accurate batch budgeting."""
+        """Return effective combined audio durations (mix + ref [+ silence]) without double-counting ref.
+
+        Handles both manifest conventions seamlessly:
+          1. Slice metadata (``start``/``end`` and optional ``ref_start``/``ref_end``): computes exact
+             ``mix_dur + ref_dur`` directly.
+          2. Combined-duration manifests (``duration_includes_ref=True`` in config or record, Stage-3
+             CoT manifests with ``use_cot``, or real-meeting sources from ``prepare_real_ts_data.py``):
+             uses ``rec.duration`` directly without adding ``ref_max_sec`` a second time.
+          3. Mix-only manifests (e.g. evaluation suites from ``prepare_ts_eval.py``): adds
+             ``ref_max_sec`` (+ ``silence_sec`` in ``concat`` mode).
+        """
         max_total_sec = float(self.max_total_frames) / 100.0
         ref_extra = float(self.ref_max_sec or 0.0)
         sil_extra = self.silence_sec if self.concat_mode == "concat" else 0.0
         durations: List[float] = []
         for rec in self.records:
+            meta = rec.metadata or {}
             base_dur = float(rec.duration) if float(rec.duration) > 0.0 else 10.0
-            has_ref = bool((rec.metadata or {}).get("ref_audio_path"))
-            if self.concat_mode in {"segment", "concat"} and has_ref:
-                est = min(max_total_sec, base_dur + ref_extra + sil_extra)
+            has_ref = bool(meta.get("ref_audio_path"))
+            if self.concat_mode not in {"segment", "concat"} or not has_ref:
+                durations.append(min(max_total_sec, base_dur))
+                continue
+
+            # 1. Exact slice bounds present (e.g. AliMeeting, AISHELL-4, MagicData-RAMC)
+            if meta.get("start") is not None and meta.get("end") is not None:
+                mix_dur = max(0.0, float(meta["end"]) - float(meta["start"]))
+                if meta.get("ref_start") is not None and meta.get("ref_end") is not None:
+                    raw_ref = max(0.0, float(meta["ref_end"]) - float(meta["ref_start"]))
+                    ref_dur = min(ref_extra, raw_ref) if ref_extra > 0.0 else raw_ref
+                else:
+                    ref_dur = ref_extra
+                if mix_dur > 0.0:
+                    durations.append(min(max_total_sec, mix_dur + ref_dur + sil_extra))
+                    continue
+
+            # 2. Explicit or auto-detected combined-duration manifest (already includes ref_dur)
+            if self.duration_includes_ref is not None:
+                already_combined = self.duration_includes_ref
+            elif meta.get("duration_includes_ref") is not None:
+                already_combined = bool(meta["duration_includes_ref"])
             else:
-                est = min(max_total_sec, base_dur)
+                src_tag = str(meta.get("source") or "").lower()
+                already_combined = (
+                    src_tag in self._COMBINED_DURATION_SOURCES
+                    or "use_cot" in meta
+                    or meta.get("mix_blob_offset") is not None
+                )
+
+            if already_combined:
+                est = min(max_total_sec, base_dur + sil_extra)
+            else:
+                est = min(max_total_sec, base_dur + ref_extra + sil_extra)
             durations.append(est)
         return durations
 
