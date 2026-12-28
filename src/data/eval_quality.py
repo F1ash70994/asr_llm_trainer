@@ -9,8 +9,10 @@ strings, or silent/near-silent audio slices).
 from __future__ import annotations
 
 import re
+import threading
+from collections import OrderedDict
 from pathlib import Path
-from typing import Optional, Tuple, Union
+from typing import Any, Optional, Tuple, Union
 
 import numpy as np
 
@@ -18,6 +20,30 @@ try:
     import soundfile as sf
 except ImportError:  # pragma: no cover
     sf = None  # type: ignore[assignment]
+
+_THREAD_LOCAL = threading.local()
+_MAX_CACHED_SF_HANDLES = 8
+
+
+def _get_cached_soundfile(path_str: str) -> Any:
+    """Per-thread LRU cache of open ``sf.SoundFile`` handles (avoids thousands of NFS open/close calls)."""
+    cache: Optional["OrderedDict[str, Any]"] = getattr(_THREAD_LOCAL, "sf_cache", None)
+    if cache is None:
+        cache = OrderedDict()
+        _THREAD_LOCAL.sf_cache = cache
+    fh = cache.get(path_str)
+    if fh is not None and not getattr(fh, "closed", False):
+        cache.move_to_end(path_str)
+        return fh
+    fh = sf.SoundFile(path_str)
+    cache[path_str] = fh
+    while len(cache) > _MAX_CACHED_SF_HANDLES:
+        _, old_fh = cache.popitem(last=False)
+        try:
+            old_fh.close()
+        except Exception:
+            pass
+    return fh
 
 _MARKUP_RE = re.compile(
     r"(<[^>]+>|\[[^\]]+\]|\([^)]*\)|\*+|\$+|SIL|NOISE|LAUGHTER|MUSIC|APPLAUSE)",
@@ -205,20 +231,20 @@ def check_audio_slice_audible(
 
     try:
         if start_sec is not None or end_sec is not None:
-            with sf.SoundFile(str(p)) as f:
-                sr = int(f.samplerate)
-                total_frames = len(f)
-                s_frame = max(0, min(total_frames, int(round((start_sec or 0.0) * sr))))
-                e_frame = (
-                    max(s_frame, min(total_frames, int(round(end_sec * sr))))
-                    if end_sec is not None
-                    else total_frames
-                )
-                n_frames = e_frame - s_frame
-                if n_frames <= 0:
-                    return False
-                f.seek(s_frame)
-                data = f.read(frames=n_frames, dtype="float32", always_2d=True)
+            f = _get_cached_soundfile(str(p))
+            sr = int(f.samplerate)
+            total_frames = len(f)
+            s_frame = max(0, min(total_frames, int(round((start_sec or 0.0) * sr))))
+            e_frame = (
+                max(s_frame, min(total_frames, int(round(end_sec * sr))))
+                if end_sec is not None
+                else total_frames
+            )
+            n_frames = e_frame - s_frame
+            if n_frames <= 0:
+                return False
+            f.seek(s_frame)
+            data = f.read(frames=n_frames, dtype="float32", always_2d=True)
         else:
             data, sr = sf.read(str(p), dtype="float32", always_2d=True)
     except Exception:

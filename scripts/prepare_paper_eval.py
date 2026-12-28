@@ -217,6 +217,8 @@ def build_alimeeting_eval_manifests(
     skipped_silent_mix = 0
     ref_audible_cache: Dict[Tuple[str, float, float, int], bool] = {}
 
+    processed_utts = 0
+    total_utts = sum(len(v) for v in sessions.values())
     for s_key in sorted(sessions.keys()):
         all_utts = sorted(sessions[s_key], key=lambda u: (u.start, u.end))
         by_spk: Dict[str, List[SessionUtterance]] = defaultdict(list)
@@ -224,6 +226,16 @@ def build_alimeeting_eval_manifests(
             by_spk[u.speaker_id].append(u)
 
         for idx, u in enumerate(all_utts):
+            processed_utts += 1
+            if processed_utts % 2000 == 0:
+                logger.info(
+                    "  [AliMeeting %s] checked %d / %d utts (kept far=%d, skipped bad_text=%d) ...",
+                    split_name,
+                    processed_utts,
+                    total_utts,
+                    len(far_records),
+                    skipped_bad_text,
+                )
             if u.duration > max_utt_sec:
                 skipped_too_long += 1
                 continue
