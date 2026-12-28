@@ -48,6 +48,11 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from src.data.audio_mixing import infer_speaker_id, mix_waveforms_at_sir
 from src.data.datasets.ts_asr_dataset import COCKTAIL_STANDARD_PROMPT
+from src.data.eval_quality import (
+    check_audio_slice_audible,
+    is_recognizable_ref,
+    is_recognizable_target,
+)
 from src.data.hf_utils import load_hf_audio_table
 from src.data.processor import AudioProcessor
 
@@ -163,16 +168,30 @@ def build_ts_eval_suite(
     mix_wav_dir.mkdir(parents=True, exist_ok=True)
 
     by_spk: Dict[str, List[UtteranceItem]] = defaultdict(list)
+    ref_by_spk: Dict[str, List[UtteranceItem]] = defaultdict(list)
     for u in utterances:
-        if u.text and u.duration >= 1.0:
-            by_spk[u.speaker_id].append(u)
+        if u.duration < 1.0 or not is_recognizable_target(u.text):
+            continue
+        if not check_audio_slice_audible(u.audio_path, is_ref=False):
+            continue
+        by_spk[u.speaker_id].append(u)
+        if is_recognizable_ref(u.text) and check_audio_slice_audible(u.audio_path, is_ref=True):
+            ref_by_spk[u.speaker_id].append(u)
 
-    eligible_spks = sorted(s for s, utts in by_spk.items() if len(utts) >= 2)
+    eligible_spks = sorted(
+        s for s, utts in by_spk.items() if len(utts) >= 2 and len(ref_by_spk.get(s, [])) >= 1
+    )
     if len(eligible_spks) < max(num_speakers_list, default=2):
         raise ValueError(
-            f"Need at least {max(num_speakers_list, default=2)} speakers with >=2 utterances each; "
-            f"found {len(eligible_spks)}."
+            f"Need at least {max(num_speakers_list, default=2)} speakers with >=2 recognizable utterances "
+            f"(>=1 ref-eligible); found {len(eligible_spks)}."
         )
+
+    def _draw_ref_and_target(spk: str) -> Tuple[UtteranceItem, UtteranceItem]:
+        ref_u = rng.choice(ref_by_spk[spk])
+        tgt_pool = [u for u in by_spk[spk] if u.id != ref_u.id]
+        tgt_u = rng.choice(tgt_pool)
+        return ref_u, tgt_u
 
     wav_cache: Dict[str, np.ndarray] = {}
 
@@ -197,10 +216,11 @@ def build_ts_eval_suite(
     single_entries: List[Dict[str, Any]] = []
     for i in range(num_samples_per_scenario):
         spk = eligible_spks[i % len(eligible_spks)]
-        ref_utt, tgt_utt = rng.sample(by_spk[spk], 2)
+        ref_utt, tgt_utt = _draw_ref_and_target(spk)
         entry = {
             "id": f"single_{i:05d}",
             "ref_audio": ref_utt.audio_path,
+            "ref_text": ref_utt.text,
             "mix_audio": tgt_utt.audio_path,
             "target": tgt_utt.text,
             "duration": round(tgt_utt.duration, 3),
@@ -219,11 +239,12 @@ def build_ts_eval_suite(
     neg_entries: List[Dict[str, Any]] = []
     for i in range(num_samples_per_scenario):
         ref_spk, other_spk = rng.sample(eligible_spks, 2)
-        ref_utt = rng.choice(by_spk[ref_spk])
+        ref_utt = rng.choice(ref_by_spk[ref_spk])
         other_utt = rng.choice(by_spk[other_spk])
         entry = {
             "id": f"neg_{i:05d}",
             "ref_audio": ref_utt.audio_path,
+            "ref_text": ref_utt.text,
             "mix_audio": other_utt.audio_path,
             "target": "",
             "duration": round(other_utt.duration, 3),
@@ -250,7 +271,7 @@ def build_ts_eval_suite(
                 tgt_spk = chosen_spks[0]
                 interf_spks = chosen_spks[1:]
 
-                ref_utt, tgt_utt = rng.sample(by_spk[tgt_spk], 2)
+                ref_utt, tgt_utt = _draw_ref_and_target(tgt_spk)
                 interf_utts = [rng.choice(by_spk[s]) for s in interf_spks]
 
                 mixed_wav = mix_at_sir(
@@ -266,6 +287,7 @@ def build_ts_eval_suite(
                 entry = {
                     "id": f"{scenario_name}_{i:05d}",
                     "ref_audio": ref_utt.audio_path,
+                    "ref_text": ref_utt.text,
                     "mix_audio": str(out_wav),
                     "target": tgt_utt.text,
                     "duration": round(len(mixed_wav) / float(processor.sample_rate), 3),

@@ -42,6 +42,11 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.data.datasets.ts_asr_dataset import COCKTAIL_STANDARD_PROMPT
+from src.data.eval_quality import (
+    check_audio_slice_audible,
+    is_recognizable_ref,
+    is_recognizable_target,
+)
 from src.data.hf_utils import load_hf_audio_table, read_hf_column
 from src.data.processor import AudioProcessor
 
@@ -322,10 +327,12 @@ def _find_clean_refs_per_speaker(
     *,
     min_ref_sec: float = 1.5,
 ) -> Dict[str, List[SessionUtterance]]:
-    """Return clean non-overlapping enrollment utterances for each speaker in a session."""
+    """Return clean non-overlapping enrollment utterances with recognizable speech text for each speaker."""
     by_spk: Dict[str, List[SessionUtterance]] = defaultdict(list)
     for idx, u in enumerate(utts):
         if u.duration < min_ref_sec:
+            continue
+        if not is_recognizable_ref(u.text):
             continue
         # Dedicated near-field headset track is already clean single-speaker speech
         if u.ref_audio_path is not None:
@@ -410,12 +417,31 @@ def build_real_ts_records(
     max_window_sec: float = 23.0,
     neg_ratio: float = 0.15,
     keep_single_ratio: float = 0.35,
+    strict_audio_check: bool = False,
     seed: int = 42,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
     """Generate zero-copy real multi-speaker positive & hard-negative TS-ASR JSONL records."""
     rng = random.Random(seed)
     records: List[Dict[str, Any]] = []
     stats: Dict[str, int] = defaultdict(int)
+    audible_cache: Dict[Tuple[str, float, float, Optional[int], bool], bool] = {}
+
+    def _is_audible(
+        path: str,
+        s_sec: float,
+        e_sec: float,
+        ch: Optional[int],
+        *,
+        is_ref: bool,
+    ) -> bool:
+        if not strict_audio_check:
+            return True
+        key = (path, round(s_sec, 3), round(e_sec, 3), ch, is_ref)
+        ok = audible_cache.get(key)
+        if ok is None:
+            ok = check_audio_slice_audible(path, start_sec=s_sec, end_sec=e_sec, channel=ch, is_ref=is_ref)
+            audible_cache[key] = ok
+        return ok
 
     # First compute clean refs for every session so cross-session fallback negatives are available
     all_session_refs: Dict[str, Dict[str, List[SessionUtterance]]] = {}
@@ -492,22 +518,37 @@ def build_real_ts_records(
                     stats["skipped_no_clean_ref"] += 1
                     continue
 
-                ref_u = rng.choice(ref_candidates)
-                ref_dur = min(max_ref_sec, ref_u.duration)
-                ref_start = ref_u.start
-                ref_end = min(ref_u.end, ref_u.start + max_ref_sec)
-
                 target_text = _join_utterance_texts([u.text for u in by_active_spk[spk]])
-                if not target_text:
+                if not is_recognizable_target(target_text):
+                    stats["skipped_unrecognizable_target"] += 1
                     continue
 
                 mix_ch = rng.randrange(num_ch) if num_ch > 1 else None
-                ref_audio = ref_u.ref_audio_path or ref_u.audio_path
-                ref_ch = (
-                    (rng.randrange(ref_u.ref_num_channels) if ref_u.ref_num_channels > 1 else None)
-                    if ref_u.ref_audio_path
-                    else mix_ch
-                )
+                if not _is_audible(mix_audio, win_start, win_end, mix_ch, is_ref=False):
+                    stats["skipped_silent_mix"] += 1
+                    continue
+
+                # Pick an audible ref candidate
+                chosen_ref = None
+                shuffled_refs = list(ref_candidates)
+                rng.shuffle(shuffled_refs)
+                for cand in shuffled_refs:
+                    c_audio = cand.ref_audio_path or cand.audio_path
+                    c_ch = (
+                        (rng.randrange(cand.ref_num_channels) if cand.ref_num_channels > 1 else None)
+                        if cand.ref_audio_path
+                        else mix_ch
+                    )
+                    c_end = min(cand.end, cand.start + max_ref_sec)
+                    if _is_audible(c_audio, cand.start, c_end, c_ch, is_ref=True):
+                        chosen_ref = (cand, c_audio, c_ch, c_end)
+                        break
+                if chosen_ref is None:
+                    stats["skipped_silent_ref"] += 1
+                    continue
+                ref_u, ref_audio, ref_ch, ref_end = chosen_ref
+                ref_dur = min(max_ref_sec, ref_u.duration)
+                ref_start = ref_u.start
 
                 rec: Dict[str, Any] = {
                     "id": f"{dataset_tag}_{Path(mix_audio).stem}_w{w_idx:04d}_{spk.split(':')[-1]}",
@@ -517,6 +558,7 @@ def build_real_ts_records(
                     "ref_audio": ref_audio,
                     "ref_start": round(ref_start, 3),
                     "ref_end": round(ref_end, 3),
+                    "ref_text": ref_u.text,
                     "target": target_text,
                     "duration": round(win_dur + ref_dur, 3),
                     "duration_includes_ref": True,
@@ -557,6 +599,12 @@ def build_real_ts_records(
                         if neg_ref_u.ref_audio_path
                         else (rng.randrange(neg_ref_u.num_channels) if neg_ref_u.num_channels > 1 else None)
                     )
+                    neg_ref_end = min(neg_ref_u.end, neg_ref_u.start + max_ref_sec)
+                    if not _is_audible(mix_audio, win_start, win_end, mix_ch, is_ref=False) or not _is_audible(
+                        ref_audio, neg_ref_u.start, neg_ref_end, ref_ch, is_ref=True
+                    ):
+                        stats["skipped_silent_neg"] += 1
+                        continue
                     neg_rec: Dict[str, Any] = {
                         "id": f"{dataset_tag}_{Path(mix_audio).stem}_w{w_idx:04d}_neg_{neg_spk.split(':')[-1]}",
                         "mix_audio": mix_audio,
@@ -564,7 +612,8 @@ def build_real_ts_records(
                         "end": round(win_end, 3),
                         "ref_audio": ref_audio,
                         "ref_start": round(neg_ref_u.start, 3),
-                        "ref_end": round(min(neg_ref_u.end, neg_ref_u.start + max_ref_sec), 3),
+                        "ref_end": round(neg_ref_end, 3),
+                        "ref_text": neg_ref_u.text,
                         "target": "",
                         "duration": round(win_dur + ref_dur, 3),
                         "duration_includes_ref": True,
@@ -619,11 +668,14 @@ def build_alimeeting_near_records(
         for u in utts:
             by_spk[u.speaker_id].append(u)
         for idx, u in enumerate(utts):
+            if not is_recognizable_target(u.text):
+                continue
             peers = [
                 p
                 for p in by_spk[u.speaker_id]
                 if not _intervals_overlap(p.start, p.end, u.start, u.end, margin=0.2)
                 and p.duration >= min_ref_sec
+                and is_recognizable_ref(p.text)
             ]
             if not peers:
                 continue
@@ -640,6 +692,7 @@ def build_alimeeting_near_records(
                     "ref_start": round(ref_u.start, 3),
                     "ref_end": round(r_end, 3),
                     "ref_channel": 0,
+                    "ref_text": ref_u.text,
                     "target": u.text,
                     "duration": round(u.duration + (r_end - ref_u.start), 3),
                     "duration_includes_ref": True,
@@ -727,11 +780,11 @@ def build_ami_train_records(
     sdm_sessions = _index_split_metadata(ami_sdm_dir, "sdm") if ami_sdm_dir is not None else {}
     ihm_sessions = _index_split_metadata(ami_ihm_dir, "ihm") if ami_ihm_dir is not None else {}
 
-    # Index clean IHM refs by speaker for cross-channel SDM training
+    # Index clean IHM refs by speaker for cross-channel SDM training (recognizable text required)
     ihm_by_spk: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     for utts in ihm_sessions.values():
         for u in utts:
-            if u["duration"] >= min_ref_sec:
+            if u["duration"] >= min_ref_sec and is_recognizable_ref(u["text"]):
                 ihm_by_spk[u["speaker_id"]].append(u)
 
     rng = random.Random(seed)
@@ -753,6 +806,7 @@ def build_ami_train_records(
                 if p["idx"] != u["idx"]
                 and not _intervals_overlap(p["start"], p["end"], u["start"], u["end"], margin=0.2)
                 and p["duration"] >= min_ref_sec
+                and is_recognizable_ref(p["text"])
             ]
             ihm_peers = [
                 p
@@ -799,7 +853,11 @@ def build_ami_train_records(
                 silent_spks = [s for s in meeting_spks if s not in active_spks]
                 if silent_spks:
                     neg_spk = rng.choice(silent_spks)
-                    neg_pool = ihm_by_spk.get(neg_spk) or [p for p in by_spk[neg_spk] if p["duration"] >= min_ref_sec]
+                    neg_pool = ihm_by_spk.get(neg_spk) or [
+                        p
+                        for p in by_spk[neg_spk]
+                        if p["duration"] >= min_ref_sec and is_recognizable_ref(p["text"])
+                    ]
                     if neg_pool:
                         neg_ref = rng.choice(neg_pool)
                         neg_rec = {
@@ -828,7 +886,7 @@ def build_ami_train_records(
             peers = [
                 p
                 for p in by_spk[u["speaker_id"]]
-                if p["idx"] != u["idx"] and p["duration"] >= min_ref_sec
+                if p["idx"] != u["idx"] and p["duration"] >= min_ref_sec and is_recognizable_ref(p["text"])
             ]
             if not peers:
                 continue
@@ -1060,6 +1118,7 @@ def main() -> None:
             max_window_sec=args.max_window_sec,
             neg_ratio=0.15,
             keep_single_ratio=0.30,
+            strict_audio_check=True,
             seed=args.seed + 100,
         )
         logger.info("[aishell4_test] Breakdown: %s", stats)

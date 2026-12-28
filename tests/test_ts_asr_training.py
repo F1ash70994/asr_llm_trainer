@@ -949,3 +949,34 @@ def test_ts_asr_get_durations_no_ref_double_count(tmp_path: Path) -> None:
         is_training=True,
     )
     assert ds.get_durations() == [12.5, 5.5, 8.0, 10.0]
+
+
+def test_eval_quality_text_and_waveform_filters() -> None:
+    """Verify unrecognizable filler/1-char text and silent waveforms are rejected for TS-ASR eval."""
+    from src.data.eval_quality import (
+        check_waveform_audible,
+        is_recognizable_ref,
+        is_recognizable_target,
+    )
+
+    # Unrecognizable Chinese/English fillers, 1-char grunts, punctuation-only
+    for bad in ("", "。", "...", "<sil>", "嗯。", "啊。", "对。", "嗯嗯。", "哦哦。", "Mm-hmm.", "Yeah.", "Um uh.", "OK"):
+        assert not is_recognizable_target(bad), f"Expected target rejected: {bad!r}"
+        assert not is_recognizable_ref(bad), f"Expected ref rejected: {bad!r}"
+
+    # Valid short targets (>=2 zh chars / >=2 en words) pass target, but ref requires richer speech
+    assert is_recognizable_target("好的。")
+    assert is_recognizable_target("我觉得行。")
+    assert not is_recognizable_ref("好的。")
+    assert is_recognizable_ref("我觉得这个方案挺好的。")
+    assert is_recognizable_target("Let's start.")
+    assert not is_recognizable_ref("Let's start.")
+    assert is_recognizable_ref("Let's start the meeting right now.")
+
+    # Waveform audibility checks
+    sr = 16000
+    silence = np.zeros(sr, dtype=np.float32)
+    assert not check_waveform_audible(silence, sample_rate=sr)
+    t = np.linspace(0, 1.0, sr, endpoint=False, dtype=np.float32)
+    speech_like = 0.05 * np.sin(2 * np.pi * 440.0 * t)
+    assert check_waveform_audible(speech_like, sample_rate=sr)

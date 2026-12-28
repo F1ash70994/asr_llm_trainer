@@ -50,6 +50,11 @@ from prepare_real_ts_data import (
 )
 from src.data.audio_mixing import infer_speaker_id, waveform_rms
 from src.data.datasets.ts_asr_dataset import COCKTAIL_STANDARD_PROMPT
+from src.data.eval_quality import (
+    check_audio_slice_audible,
+    is_recognizable_ref,
+    is_recognizable_target,
+)
 from src.data.hf_utils import load_hf_audio_table
 from src.data.processor import AudioProcessor
 
@@ -65,14 +70,30 @@ def _pick_leakage_free_ref(
     rng: random.Random,
     min_ref_sec: float = 1.5,
     max_ref_sec: float = 4.0,
-) -> Optional[Tuple[str, float, float, int]]:
-    """Pick a same-speaker reference strictly outside target's [start, end]."""
+    audible_cache: Optional[Dict[Tuple[str, float, float, int], bool]] = None,
+) -> Optional[Tuple[str, float, float, int, str]]:
+    """Pick a leakage-free same-speaker reference with recognizable speech text AND audible audio."""
+    cache = audible_cache if audible_cache is not None else {}
+
+    def _is_valid_ref_audio(u: SessionUtterance) -> bool:
+        path = u.ref_audio_path or u.audio_path
+        r_start = round(u.start, 3)
+        r_end = round(min(u.end, u.start + max_ref_sec), 3)
+        key = (path, r_start, r_end, 0)
+        ok = cache.get(key)
+        if ok is None:
+            ok = check_audio_slice_audible(path, start_sec=r_start, end_sec=r_end, channel=0, is_ref=True)
+            cache[key] = ok
+        return ok
+
     candidates_clean: List[SessionUtterance] = []
     candidates_any: List[SessionUtterance] = []
     for u in spk_utts:
         if _intervals_overlap(u.start, u.end, target_utt.start, target_utt.end, margin=0.2):
             continue
         if u.duration < min_ref_sec:
+            continue
+        if not is_recognizable_ref(u.text):
             continue
         candidates_any.append(u)
         # Prefer solo utterances without overlapping interferers
@@ -83,24 +104,27 @@ def _pick_leakage_free_ref(
         if is_solo:
             candidates_clean.append(u)
 
-    pool = candidates_clean or candidates_any
-    if not pool:
-        # Fallback: relax min_ref_sec to 0.8s if speaker only has short turns
-        pool = [
-            u
-            for u in spk_utts
-            if not _intervals_overlap(u.start, u.end, target_utt.start, target_utt.end, margin=0.1)
-            and u.duration >= 0.8
-        ]
-    if not pool:
-        return None
+    fallback_short = [
+        u
+        for u in spk_utts
+        if not _intervals_overlap(u.start, u.end, target_utt.start, target_utt.end, margin=0.1)
+        and 1.0 <= u.duration < min_ref_sec
+        and is_recognizable_ref(u.text)
+    ]
 
-    ref_u = rng.choice(pool)
-    r_start = ref_u.start
-    r_end = min(ref_u.end, r_start + max_ref_sec)
-    if ref_u.ref_audio_path:
-        return ref_u.ref_audio_path, round(r_start, 3), round(r_end, 3), 0
-    return ref_u.audio_path, round(r_start, 3), round(r_end, 3), 0
+    for pool in (candidates_clean, candidates_any, fallback_short):
+        if not pool:
+            continue
+        shuffled = list(pool)
+        rng.shuffle(shuffled)
+        for ref_u in shuffled:
+            if not _is_valid_ref_audio(ref_u):
+                continue
+            r_start = round(ref_u.start, 3)
+            r_end = round(min(ref_u.end, ref_u.start + max_ref_sec), 3)
+            ref_path = ref_u.ref_audio_path or ref_u.audio_path
+            return ref_path, r_start, r_end, 0, ref_u.text
+    return None
 
 
 def _extract_meeting_base_key(stem: str) -> str:
@@ -189,6 +213,9 @@ def build_alimeeting_eval_manifests(
     near_records: List[Dict[str, Any]] = []
     skipped_no_ref = 0
     skipped_too_long = 0
+    skipped_bad_text = 0
+    skipped_silent_mix = 0
+    ref_audible_cache: Dict[Tuple[str, float, float, int], bool] = {}
 
     for s_key in sorted(sessions.keys()):
         all_utts = sorted(sessions[s_key], key=lambda u: (u.start, u.end))
@@ -200,6 +227,9 @@ def build_alimeeting_eval_manifests(
             if u.duration > max_utt_sec:
                 skipped_too_long += 1
                 continue
+            if not is_recognizable_target(u.text):
+                skipped_bad_text += 1
+                continue
             ref_info = _pick_leakage_free_ref(
                 u,
                 by_spk[u.speaker_id],
@@ -207,11 +237,12 @@ def build_alimeeting_eval_manifests(
                 rng=rng,
                 min_ref_sec=min_ref_sec,
                 max_ref_sec=max_ref_sec,
+                audible_cache=ref_audible_cache,
             )
             if ref_info is None:
                 skipped_no_ref += 1
                 continue
-            ref_path, r_start, r_end, r_ch = ref_info
+            ref_path, r_start, r_end, r_ch, ref_text = ref_info
             has_overlap = any(
                 o.speaker_id != u.speaker_id and _intervals_overlap(u.start, u.end, o.start, o.end)
                 for o in all_utts
@@ -220,28 +251,34 @@ def build_alimeeting_eval_manifests(
             utt_id = f"ali_{split_name.lower()}_{s_key}_{idx:05d}"
 
             # Paper Section 4.1.1: AliMeeting-Far uses Channel 0
-            far_records.append(
-                {
-                    "id": f"far_{utt_id}",
-                    "mix_audio": u.audio_path,
-                    "start": round(u.start, 3),
-                    "end": round(u.end, 3),
-                    "channel": 0,
-                    "ref_audio": ref_path,
-                    "ref_start": r_start,
-                    "ref_end": r_end,
-                    "ref_channel": r_ch,
-                    "target": u.text,
-                    "duration": round(u.duration, 3),
-                    "prompt": COCKTAIL_STANDARD_PROMPT,
-                    "scenario": scenario,
-                    "is_negative": False,
-                    "speaker_id": u.speaker_id,
-                }
-            )
+            if check_audio_slice_audible(u.audio_path, start_sec=u.start, end_sec=u.end, channel=0, is_ref=False):
+                far_records.append(
+                    {
+                        "id": f"far_{utt_id}",
+                        "mix_audio": u.audio_path,
+                        "start": round(u.start, 3),
+                        "end": round(u.end, 3),
+                        "channel": 0,
+                        "ref_audio": ref_path,
+                        "ref_start": r_start,
+                        "ref_end": r_end,
+                        "ref_channel": r_ch,
+                        "ref_text": ref_text,
+                        "target": u.text,
+                        "duration": round(u.duration, 3),
+                        "prompt": COCKTAIL_STANDARD_PROMPT,
+                        "scenario": scenario,
+                        "is_negative": False,
+                        "speaker_id": u.speaker_id,
+                    }
+                )
+            else:
+                skipped_silent_mix += 1
 
             # Paper Section 4.1.2: AliMeeting-Near uses near-field headset recording
-            if u.ref_audio_path:
+            if u.ref_audio_path and check_audio_slice_audible(
+                u.ref_audio_path, start_sec=u.start, end_sec=u.end, channel=0, is_ref=False
+            ):
                 near_records.append(
                     {
                         "id": f"near_{utt_id}",
@@ -253,6 +290,7 @@ def build_alimeeting_eval_manifests(
                         "ref_start": r_start,
                         "ref_end": r_end,
                         "ref_channel": r_ch,
+                        "ref_text": ref_text,
                         "target": u.text,
                         "duration": round(u.duration, 3),
                         "prompt": COCKTAIL_STANDARD_PROMPT,
@@ -268,12 +306,14 @@ def build_alimeeting_eval_manifests(
     write_jsonl(far_path, far_records)
     write_jsonl(near_path, near_records)
     logger.info(
-        "[AliMeeting %s] Wrote far=%d (%s), near=%d (%s) | skipped: no_ref=%d, >%.0fs=%d",
+        "[AliMeeting %s] Wrote far=%d (%s), near=%d (%s) | skipped: bad_text=%d, silent_mix=%d, no_ref=%d, >%.0fs=%d",
         split_name,
         len(far_records),
         far_path,
         len(near_records),
         near_path,
+        skipped_bad_text,
+        skipped_silent_mix,
         skipped_no_ref,
         max_utt_sec,
         skipped_too_long,
@@ -297,12 +337,18 @@ def build_single_and_neg_from_jsonl(
     rows = [json.loads(ln) for ln in manifest_path.open("r", encoding="utf-8") if ln.strip()]
 
     by_spk: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    ref_by_spk: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     parsed_rows: List[Tuple[str, Dict[str, Any]]] = []
+    skipped_bad = 0
     for idx, r in enumerate(rows):
         audio = str(r.get("audio_path") or r.get("audio_filepath") or "")
         utt_id = str(r.get("id") or f"{prefix}_{idx:06d}")
         text = str(r.get("text") if r.get("text") is not None else r.get("target", "")).strip()
-        if not audio or not text:
+        if not audio or not is_recognizable_target(text):
+            skipped_bad += 1
+            continue
+        if not check_audio_slice_audible(audio, is_ref=False):
+            skipped_bad += 1
             continue
         spk = infer_speaker_id(row=r, utt_id=utt_id, audio_path=audio)
         rec = {
@@ -313,16 +359,21 @@ def build_single_and_neg_from_jsonl(
             "speaker_id": spk,
         }
         by_spk[spk].append(rec)
+        if is_recognizable_ref(text) and check_audio_slice_audible(audio, is_ref=True):
+            ref_by_spk[spk].append(rec)
         parsed_rows.append((spk, rec))
 
-    spks = sorted(by_spk.keys())
+    if skipped_bad > 0:
+        logger.info("[%s] Filtered %d unrecognizable/silent source utterances.", prefix, skipped_bad)
+
+    spks = sorted(s for s, pool in ref_by_spk.items() if pool)
     rng = random.Random(seed)
     out_paths: Dict[str, Path] = {}
 
     if build_single:
         single_recs: List[Dict[str, Any]] = []
         for spk, r in parsed_rows:
-            peers = [x for x in by_spk[spk] if x["id"] != r["id"]]
+            peers = [x for x in ref_by_spk.get(spk, []) if x["id"] != r["id"]]
             if not peers:
                 continue
             ref = rng.choice(peers)
@@ -330,6 +381,7 @@ def build_single_and_neg_from_jsonl(
                 {
                     "id": r["id"],
                     "ref_audio": ref["audio_path"],
+                    "ref_text": ref["text"],
                     "mix_audio": r["audio_path"],
                     "target": r["text"],
                     "duration": round(r["duration"], 3),
@@ -354,11 +406,12 @@ def build_single_and_neg_from_jsonl(
             if not other_spks:
                 continue
             other_spk = rng.choice(other_spks)
-            neg_ref = rng.choice(by_spk[other_spk])
+            neg_ref = rng.choice(ref_by_spk[other_spk])
             neg_recs.append(
                 {
                     "id": f"neg_{r['id']}",
                     "ref_audio": neg_ref["audio_path"],
+                    "ref_text": neg_ref["text"],
                     "mix_audio": r["audio_path"],
                     "target": "",
                     "duration": round(r["duration"], 3),
@@ -401,7 +454,9 @@ def build_librimix_and_librispeechmix(
         utt_id = str(r.get("id") or f"ls_{idx:06d}")
         text = str(r.get("text") if r.get("text") is not None else r.get("target", "")).strip()
         dur = float(r.get("duration", 0.0) or 0.0)
-        if not audio or not text or dur < 1.5 or dur > 15.0:
+        if not audio or not is_recognizable_ref(text) or dur < 1.5 or dur > 15.0:
+            continue
+        if not check_audio_slice_audible(audio, is_ref=True):
             continue
         spk = infer_speaker_id(row=r, utt_id=utt_id, audio_path=audio)
         by_spk[spk].append({"id": utt_id, "audio_path": audio, "text": text, "duration": dur, "speaker_id": spk})
@@ -499,6 +554,7 @@ def build_librimix_and_librispeechmix(
                         {
                             "id": f"{tag}_{m_idx:05d}_spk{spk_pos}",
                             "ref_audio": ref["audio_path"],
+                            "ref_text": ref["text"],
                             "mix_audio": str(mix_path),
                             "target": tgt["text"],
                             "duration": mix_dur,
@@ -589,6 +645,17 @@ def build_ami_eval_manifest(
     rng = random.Random(seed)
     records: List[Dict[str, Any]] = []
     skipped_no_ref = 0
+    skipped_bad_text = 0
+    skipped_silent_mix = 0
+    ref_audible_cache: Dict[str, bool] = {}
+
+    def _is_ref_audible(wp: str) -> bool:
+        ok = ref_audible_cache.get(wp)
+        if ok is None:
+            ok = check_audio_slice_audible(wp, is_ref=True)
+            ref_audible_cache[wp] = ok
+        return ok
+
     for meeting_id in sorted(sessions.keys()):
         all_utts = sorted(sessions[meeting_id], key=lambda x: (x["start"], x["end"]))
 
@@ -604,21 +671,27 @@ def build_ami_eval_manifest(
                     overlap_flags[a["idx"]] = True
             active.append(u)
 
-        by_spk: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
         solo_long_by_spk: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
         long_by_spk: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
         short_by_spk: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
         for u in all_utts:
+            if not is_recognizable_ref(u["text"]):
+                continue
             spk = u["speaker_id"]
-            by_spk[spk].append(u)
             if u["duration"] >= min_ref_sec:
                 long_by_spk[spk].append(u)
                 if not overlap_flags[u["idx"]]:
                     solo_long_by_spk[spk].append(u)
-            elif u["duration"] >= 0.8:
+            elif u["duration"] >= 1.0:
                 short_by_spk[spk].append(u)
 
         for u in all_utts:
+            if not is_recognizable_target(u["text"]):
+                skipped_bad_text += 1
+                continue
+            if not check_audio_slice_audible(u["audio_path"], is_ref=False):
+                skipped_silent_mix += 1
+                continue
             spk = u["speaker_id"]
             ref_u: Optional[Dict[str, Any]] = None
             for cand_pool in (solo_long_by_spk[spk], long_by_spk[spk], short_by_spk[spk]):
@@ -627,8 +700,10 @@ def build_ami_eval_manifest(
                 # Fast random draw first (succeeds in 1-2 tries >99% of the time)
                 for _ in range(8):
                     c = rng.choice(cand_pool)
-                    if c["idx"] != u["idx"] and not _intervals_overlap(
-                        c["start"], c["end"], u["start"], u["end"], margin=0.2
+                    if (
+                        c["idx"] != u["idx"]
+                        and not _intervals_overlap(c["start"], c["end"], u["start"], u["end"], margin=0.2)
+                        and _is_ref_audible(c["audio_path"])
                     ):
                         ref_u = c
                         break
@@ -639,6 +714,7 @@ def build_ami_eval_manifest(
                     for c in cand_pool
                     if c["idx"] != u["idx"]
                     and not _intervals_overlap(c["start"], c["end"], u["start"], u["end"], margin=0.2)
+                    and _is_ref_audible(c["audio_path"])
                 ]
                 if valid:
                     ref_u = rng.choice(valid)
@@ -653,6 +729,7 @@ def build_ami_eval_manifest(
                     "id": u["id"],
                     "mix_audio": u["audio_path"],
                     "ref_audio": ref_u["audio_path"],
+                    "ref_text": ref_u["text"],
                     "target": u["text"],
                     "duration": round(u["duration"], 3),
                     "prompt": COCKTAIL_STANDARD_PROMPT,
@@ -664,7 +741,15 @@ def build_ami_eval_manifest(
 
     out_path = output_dir / f"ami_{config_tag}_test.jsonl"
     write_jsonl(out_path, records)
-    logger.info("[AMI-%s] Wrote %d samples (skipped no_ref=%d) -> %s", config_tag.upper(), len(records), skipped_no_ref, out_path)
+    logger.info(
+        "[AMI-%s] Wrote %d samples (skipped bad_text=%d, silent_mix=%d, no_ref=%d) -> %s",
+        config_tag.upper(),
+        len(records),
+        skipped_bad_text,
+        skipped_silent_mix,
+        skipped_no_ref,
+        out_path,
+    )
     return out_path
 
 
@@ -738,15 +823,20 @@ def build_hf_single_eval_manifest(
 
         if dur < 0.3 or dur > max_utt_sec:
             return None
+        if not is_recognizable_target(text):
+            return None
+        if not check_audio_slice_audible(out_file, is_ref=False):
+            return None
         return {
             "id": f"{tag}_{idx:06d}",
             "audio_path": str(out_file),
             "text": text,
             "duration": dur,
             "speaker_id": spk,
+            "ref_ok": is_recognizable_ref(text) and check_audio_slice_audible(out_file, is_ref=True),
         }
 
-    by_spk: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    ref_by_spk: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     all_rows: List[Dict[str, Any]] = []
     done = 0
     with ThreadPoolExecutor(max_workers=max(1, int(workers))) as ex:
@@ -755,25 +845,25 @@ def build_hf_single_eval_manifest(
             if done % 1000 == 0 or done == total_rows:
                 logger.info("  [%s] extracted %d / %d (kept=%d) ...", tag, done, total_rows, len(all_rows))
             if item is not None:
-                by_spk[item["speaker_id"]].append(item)
+                if item["ref_ok"]:
+                    ref_by_spk[item["speaker_id"]].append(item)
                 all_rows.append(item)
 
     rng = random.Random(seed)
     records: List[Dict[str, Any]] = []
     skipped = 0
     for item in all_rows:
-        pool = by_spk[item["speaker_id"]]
-        if len(pool) < 2:
+        pool = [c for c in ref_by_spk[item["speaker_id"]] if c["id"] != item["id"]]
+        if not pool:
             skipped += 1
             continue
         ref = rng.choice(pool)
-        while ref["id"] == item["id"]:
-            ref = rng.choice(pool)
         records.append(
             {
                 "id": item["id"],
                 "mix_audio": item["audio_path"],
                 "ref_audio": ref["audio_path"],
+                "ref_text": ref["text"],
                 "target": item["text"],
                 "duration": round(item["duration"], 3),
                 "prompt": COCKTAIL_STANDARD_PROMPT,
