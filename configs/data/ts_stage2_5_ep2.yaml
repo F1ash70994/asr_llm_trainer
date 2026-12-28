@@ -1,0 +1,170 @@
+# Stage 2.5 Epoch 2 Annealing Data Config (~1,416h real audio, ~3,300-3,600 steps, ~3.5h on 2x H200)
+# Designed directly from Stage 2.5 Ep1 (step_0006000) probe diagnostics:
+#   - AMI-SDM ALREADY beat Xiaomi (18.06% vs 18.73%) after 2 passes in Ep1 -> lower AMI weight 2.0 -> 1.0 (saves ~1.5h)
+#   - AliMeeting-Far dropped 48.25% -> 21.16% (FRR 34.87% -> 0.06%) on 1 pass -> keep full 2nd pass + cosine annealing
+#   - LibriMix 2mix FRR halved (4.50% -> 2.10%) but Non-empty rose 3.66% -> 5.25% due to small LibriSpeech share
+#     -> boost clean LibriSpeech-PC (140h -> 272h raw) & tune neg_prob 0.03 -> 0.02 to beat Xiaomi 4.55% while keeping RR > 83%
+#   - Includes duration_includes_ref=true fix + max_batch_size=24 (~40% faster throughput than Ep1)
+
+prompt:
+  default_user_prompt: "Based on the reference speech at the start, only transcribe the target speaker's speech into text."
+
+data:
+  max_text_length: 512
+  train:
+    name: "mixture"
+    seed: 2026                            # Fresh seed for Epoch 2 dynamic mixtures & Emilia slices
+    default_prompt: "Based on the reference speech at the start, only transcribe the target speaker's speech into text."
+    datasets:
+      # Track A1 (382.5h ZH): AliMeeting Far-Field — 2nd full pass
+      - name: "ts_asr"
+        weight: 1.0
+        manifest_path: "data/real_ts_train/alimeeting_train_punc.jsonl"
+        duration_includes_ref: true
+        concat_mode: "segment"
+        ref_min_sec: 1.0
+        ref_max_sec: 4.0
+        max_total_duration: 29.5
+        default_prompt: "Based on the reference speech at the start, only transcribe the target speaker's speech into text."
+
+      # Track A2 (42.9h ZH): AliMeeting Near-Field — 2nd full pass
+      - name: "ts_asr"
+        weight: 1.0
+        manifest_path: "data/real_ts_train/alimeeting_near_train_punc.jsonl"
+        duration_includes_ref: true
+        concat_mode: "segment"
+        ref_min_sec: 1.0
+        ref_max_sec: 4.0
+        max_total_duration: 29.5
+        default_prompt: "Based on the reference speech at the start, only transcribe the target speaker's speech into text."
+
+      # Track A3 (50.0h ZH): AISHELL-4 + RAMC light replay
+      - name: "ts_asr"
+        max_hours: 50.0
+        manifest_path: "data/real_ts_train/all_real_train_punc.jsonl"
+        duration_includes_ref: true
+        concat_mode: "segment"
+        ref_min_sec: 1.0
+        ref_max_sec: 4.0
+        max_total_duration: 29.5
+        default_prompt: "Based on the reference speech at the start, only transcribe the target speaker's speech into text."
+
+      # Track A4 (~130h EN): AMI SDM + IHM — lowered weight 2.0 -> 1.0 (already beat Xiaomi in Ep1!)
+      - name: "ts_asr"
+        weight: 1.0
+        manifest_path: "data/real_ts_train/ami_train.jsonl"
+        duration_includes_ref: true
+        concat_mode: "segment"
+        ref_min_sec: 1.0
+        ref_max_sec: 4.0
+        max_total_duration: 29.5
+        default_prompt: "Based on the reference speech at the start, only transcribe the target speaker's speech into text."
+
+      # Track B (~811h incl. ref): Balanced 1:1 replay with boosted clean LibriSpeech & neg_prob=0.02
+      - name: "ts_asr_dynamic"
+        weight: 1.0
+        concat_mode: "segment"
+        ref_min_sec: 1.0
+        ref_max_sec: 4.0
+        single_prob: 0.40
+        multi_prob: 0.58
+        neg_prob: 0.02                    # Fine-tuned 0.03 -> 0.02 to drive LibriMix FRR < 0.8% while keeping RR ~83-86%
+        two_spk_ratio: 0.65               # 65% 2-spk, 35% 3-spk
+        sir_min_db: -10.0
+        sir_max_db: 10.0
+        noise_dir:
+          - "${DATA_ROOT}/musan/musan/noise"
+          - "${DATA_ROOT}/musan/musan/music"
+        noise_prob: 0.25
+        noise_snr_min_db: 0.0
+        noise_snr_max_db: 20.0
+        concat_short_utts_prob: 0.0
+        max_total_duration: 29.5
+        max_duration: 25.0
+        seed: 2026
+        default_prompt: "Based on the reference speech at the start, only transcribe the target speaker's speech into text."
+        sources:
+          # ZH replay (~150h raw -> ~251h incl. ref; Total ZH = ~726h, 51.3%)
+          - format: "jsonl"
+            alias: "magicdata_zh"
+            manifest_path: "${DATA_ROOT}/MagicData/manifests/train_punc.jsonl"
+            max_hours: 50.0
+            field_map:
+              id: "id"
+              audio: "audio_path"
+              target: "text"
+              speaker_id: "speaker_id"
+              duration: "duration"
+
+          - format: "jsonl"
+            alias: "aishell1_zh"
+            manifest_path: "${DATA_ROOT}/AISHELL-1_full/manifests/train_punc.jsonl"
+            max_hours: 20.0
+            field_map:
+              id: "id"
+              audio: "audio_path"
+              target: "text"
+              speaker_id: "speaker_id"
+              duration: "duration"
+
+          - format: "jsonl"
+            alias: "emilia_zh"
+            manifest_path: "data/emilia_index/emilia_zh.jsonl"
+            max_hours: 80.0
+            field_map:
+              id: "id"
+              target: "text"
+              speaker_id: "speaker_id"
+              duration: "duration"
+
+          # EN replay (~412h raw -> ~560h incl. ref; Total EN = ~690h, 48.7%)
+          # Boosted clean LibriSpeech-PC (92h + 180h = 272h raw) to pull LibriMix 2/3mix Non-empty right back to ~3.4%
+          - format: "jsonl"
+            alias: "librispeech_clean_100"
+            manifest_path: "${DATA_ROOT}/librispeech_pc/manifests/train_clean_100.jsonl"
+            weight: 1.0
+            field_map:
+              id: "id"
+              audio: "audio_path"
+              target: "text"
+              duration: "duration"
+
+          - format: "jsonl"
+            alias: "librispeech_clean_360"
+            manifest_path: "${DATA_ROOT}/librispeech_pc/manifests/train_clean_360.jsonl"
+            max_hours: 180.0
+            field_map:
+              id: "id"
+              audio: "audio_path"
+              target: "text"
+              duration: "duration"
+
+          - format: "jsonl"
+            alias: "emilia_en"
+            manifest_path: "data/emilia_index/emilia_en.jsonl"
+            max_hours: 140.0
+            field_map:
+              id: "id"
+              target: "text"
+              speaker_id: "speaker_id"
+              duration: "duration"
+
+  val:
+    name: "ts_asr"
+    manifest_path: "data/ts_eval_aishell/all_eval.jsonl"
+    concat_mode: "segment"
+    ref_max_sec: 4.0
+    default_prompt: "Based on the reference speech at the start, only transcribe the target speaker's speech into text."
+
+  sampler:
+    max_audio_seconds_per_batch: 180.0
+    max_batch_size: 24                    # Uncaps short meeting batches so GPU fills the full 180s budget
+    min_batch_size: 1
+    mega_batch_mult: 50
+    drop_last: true
+
+dataloader:
+  num_workers: 8
+  pin_memory: true
+  persistent_workers: false
+  prefetch_factor: 4

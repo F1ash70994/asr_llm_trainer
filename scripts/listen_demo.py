@@ -1357,6 +1357,8 @@ class EvalRunManager:
         self._cache: Dict[str, Tuple[float, List[Dict[str, Any]], Dict[str, Dict[str, Any]]]] = {}
         # (run_id, mtime, sort_by) -> pre-sorted records_list
         self._sorted_cache: Dict[Tuple[str, float, str], List[Dict[str, Any]]] = {}
+        # (run_id, mtime) -> (is_ts_asr, ts_error_counts)
+        self._ts_info_cache: Dict[Tuple[str, float], Tuple[bool, Dict[str, int]]] = {}
         self.refresh_runs()
 
     @staticmethod
@@ -1423,6 +1425,9 @@ class EvalRunManager:
             for stale_key in list(self._sorted_cache.keys()):
                 if stale_key[0] not in self._runs:
                     self._sorted_cache.pop(stale_key, None)
+            for stale_ts_key in list(self._ts_info_cache.keys()):
+                if stale_ts_key[0] not in self._runs:
+                    self._ts_info_cache.pop(stale_ts_key, None)
         print(f"[AudioDemo] Discovered {len(self._runs)} evaluation run(s).")
         return self.list_runs()
 
@@ -1500,7 +1505,130 @@ class EvalRunManager:
             for k in list(self._sorted_cache.keys()):
                 if k[0] == target_id and k[1] != cur_mtime:
                     self._sorted_cache.pop(k, None)
+            for k in list(self._ts_info_cache.keys()):
+                if k[0] == target_id and k[1] != cur_mtime:
+                    self._ts_info_cache.pop(k, None)
         return meta, records, by_id
+
+    _TS_METRIC_KEYS = frozenset(
+        {"ts_wer", "ts_cer", "non_empty_wer", "non_empty_cer", "frr", "rr", "far"}
+    )
+    _TS_ERROR_TYPES = frozenset(
+        {"high_error", "minor_error", "false_rejection", "false_alarm"}
+    )
+    _ALL_TS_ERROR_TYPES = frozenset(
+        {"high_error", "minor_error", "false_rejection", "false_alarm", "ok"}
+    )
+
+    @classmethod
+    def _is_ts_asr_run(
+        cls,
+        summary: Mapping[str, Any],
+        records: Sequence[Mapping[str, Any]],
+    ) -> bool:
+        """Auto-detect whether an evaluation run is a Target-Speaker ASR (TS-ASR) run."""
+        metric_name = str(summary.get("metric_name") or "").strip().lower()
+        if metric_name.startswith("ts_"):
+            return True
+        metrics = summary.get("metrics")
+        if isinstance(metrics, Mapping) and any(k in metrics for k in cls._TS_METRIC_KEYS):
+            return True
+        breakdown = summary.get("error_breakdown")
+        if isinstance(breakdown, Mapping) and any(k in breakdown for k in cls._TS_ERROR_TYPES):
+            return True
+        # Fallback when eval_summary.json is absent: inspect a small prefix of records
+        for rec in records[:50]:
+            if str(rec.get("error_type") or "") in cls._TS_ERROR_TYPES:
+                return True
+            meta = rec.get("metadata") or {}
+            if (
+                meta.get("ref_audio_path")
+                or rec.get("ref_audio_path")
+                or rec.get("ref_audio")
+                or "is_negative" in meta
+                or "num_interferers" in meta
+            ):
+                return True
+        return False
+
+    @classmethod
+    def _resolve_ts_error_type(cls, rec: Mapping[str, Any]) -> str:
+        """Return the TS-ASR error category for a record, inferring cleanly if missing."""
+        raw = str(rec.get("error_type") or "").strip()
+        if raw in cls._ALL_TS_ERROR_TYPES:
+            return raw
+        ref_txt = str(rec.get("reference") or "").strip()
+        pred_txt = str(rec.get("prediction") or "").strip()
+        score = float(rec.get("sample_score", 0.0) or 0.0)
+        if not ref_txt:
+            return "ok" if not pred_txt else "false_alarm"
+        if not pred_txt:
+            return "false_rejection"
+        if score <= 1e-9:
+            return "ok"
+        return "high_error" if score >= 0.5 else "minor_error"
+
+    @classmethod
+    def _is_non_empty_positive(cls, rec: Mapping[str, Any], err_type: str) -> bool:
+        if err_type in {"high_error", "minor_error"}:
+            return True
+        if err_type in {"false_rejection", "false_alarm"}:
+            return False
+        return bool(str(rec.get("reference") or "").strip()) and bool(
+            str(rec.get("prediction") or "").strip()
+        )
+
+    @classmethod
+    def _matches_ts_error_filter(cls, rec: Mapping[str, Any], error_type_filter: str) -> bool:
+        flt = error_type_filter.strip().lower()
+        if not flt or flt == "all":
+            return True
+        et = cls._resolve_ts_error_type(rec)
+        if flt == "non_empty_error":
+            return et in {"high_error", "minor_error"}
+        if flt == "non_empty":
+            return cls._is_non_empty_positive(rec, et)
+        return et == flt
+
+    def _get_ts_run_info(
+        self,
+        meta: Mapping[str, Any],
+        records: Sequence[Mapping[str, Any]],
+    ) -> Tuple[bool, Dict[str, int]]:
+        cache_key = (str(meta["id"]), float(meta["mtime"]))
+        with self._lock:
+            hit = self._ts_info_cache.get(cache_key)
+        if hit is not None:
+            return hit
+
+        summary = meta.get("summary") or {}
+        is_ts = self._is_ts_asr_run(summary, records)
+        if not is_ts:
+            res: Tuple[bool, Dict[str, int]] = (False, {})
+        else:
+            counts: Dict[str, int] = {
+                "all": len(records),
+                "non_empty_error": 0,
+                "non_empty": 0,
+                "high_error": 0,
+                "minor_error": 0,
+                "false_rejection": 0,
+                "false_alarm": 0,
+                "ok": 0,
+            }
+            for rec in records:
+                et = self._resolve_ts_error_type(rec)
+                if et in counts:
+                    counts[et] += 1
+                if et in {"high_error", "minor_error"}:
+                    counts["non_empty_error"] += 1
+                if self._is_non_empty_positive(rec, et):
+                    counts["non_empty"] += 1
+            res = (True, counts)
+
+        with self._lock:
+            self._ts_info_cache[cache_key] = res
+        return res
 
     @staticmethod
     def _sort_records(records: List[Dict[str, Any]], sort_by: str) -> List[Dict[str, Any]]:
@@ -1521,12 +1649,18 @@ class EvalRunManager:
         query: str = "",
         sort_by: str = "score_desc",
         min_score: Optional[float] = None,
+        error_type: str = "",
         page: int = 1,
         page_size: int = 30,
     ) -> Dict[str, Any]:
         meta, records, _ = self._get_run_records(run_id)
+        is_ts_asr, ts_error_counts = self._get_ts_run_info(meta, records)
         q = query.strip().lower()
-        if not q and min_score is None:
+        eff_err = error_type.strip().lower() if is_ts_asr else ""
+        if eff_err == "all":
+            eff_err = ""
+
+        if not q and min_score is None and not eff_err:
             sort_key = (meta["id"], float(meta["mtime"]), sort_by)
             with self._lock:
                 filtered = self._sorted_cache.get(sort_key)
@@ -1536,6 +1670,10 @@ class EvalRunManager:
                     self._sorted_cache[sort_key] = filtered
         else:
             filtered = records
+            if eff_err:
+                filtered = [
+                    r for r in filtered if self._matches_ts_error_filter(r, eff_err)
+                ]
             if q:
                 filtered = [
                     r
@@ -1578,6 +1716,9 @@ class EvalRunManager:
             "items": items,
             "summary": meta["summary"],
             "results_path": str(meta["results_path"]),
+            "is_ts_asr": is_ts_asr,
+            "error_type": eff_err,
+            "error_counts": ts_error_counts,
         }
 
     def _resolve_eval_audio_or_segment(
@@ -4115,8 +4256,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
     }
     .stat-card {
       background: var(--card); border: 1px solid var(--border); border-radius: 8px;
-      padding: 8px 14px; min-width: 120px;
+      padding: 8px 14px; min-width: 120px; transition: border-color 0.15s, background 0.15s;
     }
+    .stat-card.clickable { cursor: pointer; }
+    .stat-card.clickable:hover { border-color: var(--accent); background: rgba(56,189,248,0.08); }
+    .stat-card.clickable.active { border-color: var(--accent); background: rgba(56,189,248,0.16); }
     .stat-card .k { font-size: 11px; color: var(--muted); text-transform: uppercase; }
     .stat-card .v { font-size: 16px; font-weight: 700; margin-top: 2px; }
     .controls {
@@ -4212,6 +4356,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
     .badge.warn { background: rgba(245,158,11,0.18); color: #fbbf24; }
     .badge.bad { background: rgba(239,68,68,0.18); color: #f87171; }
     .badge.dur { background: #334155; color: #cbd5e1; }
+    .badge.err-fr { background: rgba(168,85,247,0.2); color: #c084fc; }
+    .badge.err-fa { background: rgba(244,63,94,0.2); color: #fb7185; }
     .text-row { font-size: 14px; line-height: 1.55; margin: 4px 0; word-break: break-word; }
     .text-row .tag {
       display: inline-block; width: 42px; font-size: 12px; font-weight: 600;
@@ -4383,6 +4529,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
       <div class="controls">
         <input id="searchInput" type="text" placeholder="输入样本 ID（如 BAC009S0770W0259）、参考文本或预测文本，回车搜索..." />
+        <select id="errorTypeSelect" style="display:none;" title="按 TS-ASR 错误类型筛选"></select>
         <select id="sortSelect">
           <option value="score_desc">错误率从高到低 (Badcases 优先)</option>
           <option value="score_asc">错误率从低到高 (最好优先)</option>
@@ -5017,7 +5164,54 @@ HTML_PAGE = r"""<!DOCTYPE html>
       return parts.join("  ");
     }
 
-    function renderStats(summary) {
+    function resetErrorTypeFilterUI() {
+      const sel = document.getElementById("errorTypeSelect");
+      if (!sel) return;
+      sel.value = "";
+      sel.style.display = "none";
+      sel.innerHTML = "";
+    }
+
+    function syncErrorTypeFilter(isTsAsr, errorCounts, activeFilter) {
+      const sel = document.getElementById("errorTypeSelect");
+      if (!sel) return;
+      if (!isTsAsr) {
+        resetErrorTypeFilterUI();
+        return;
+      }
+      const c = errorCounts || {};
+      const opts = [
+        ["", `全部类型 (${c.all ?? 0})`],
+        ["non_empty_error", `Non-Empty 错误 (${c.non_empty_error ?? 0})`],
+        ["high_error", `└ 严重错误 high_error (${c.high_error ?? 0})`],
+        ["minor_error", `└ 轻微错误 minor_error (${c.minor_error ?? 0})`],
+        ["false_rejection", `漏拒 false_rejection / FRR (${c.false_rejection ?? 0})`],
+        ["false_alarm", `误报 false_alarm / FAR (${c.false_alarm ?? 0})`],
+        ["non_empty", `全部 Non-Empty 正样本 (${c.non_empty ?? 0})`],
+        ["ok", `完全正确 ok (${c.ok ?? 0})`],
+      ];
+      sel.innerHTML = opts.map(([val, label]) => `<option value="${esc(val)}">${esc(label)}</option>`).join("");
+      sel.value = activeFilter || "";
+      sel.style.display = "";
+    }
+
+    function toggleTsErrorFilter(filterVal) {
+      const sel = document.getElementById("errorTypeSelect");
+      if (!sel || sel.style.display === "none") return;
+      sel.value = sel.value === filterVal ? "" : filterVal;
+      doSearch(1);
+    }
+
+    function errTypeBadgeClass(errType) {
+      if (errType === "high_error") return "bad";
+      if (errType === "minor_error") return "warn";
+      if (errType === "false_rejection") return "err-fr";
+      if (errType === "false_alarm") return "err-fa";
+      if (errType === "ok") return "good";
+      return "dur";
+    }
+
+    function renderStats(summary, isTsAsr = false, activeErrorType = "") {
       const el = document.getElementById("statsStrip");
       const m = (summary && summary.metrics) || {};
       const metricName = (summary && summary.metric_name) || "";
@@ -5025,26 +5219,73 @@ HTML_PAGE = r"""<!DOCTYPE html>
         el.innerHTML = "";
         return;
       }
+      // Each card: { k, v, filter?, title? }
       const cards = [];
       if (metricName && m[metricName] !== undefined) {
         const val = metricName === "bleu"
           ? Number(m[metricName]).toFixed(2)
           : (Number(m[metricName]) * 100).toFixed(2) + "%";
-        cards.push([metricName.toUpperCase(), val]);
+        cards.push({ k: metricName.toUpperCase(), v: val });
       }
-      if (m.sub_rate !== undefined) cards.push(["SUB 替换", (m.sub_rate * 100).toFixed(2) + "%"]);
-      if (m.del_rate !== undefined) cards.push(["DEL 删除", (m.del_rate * 100).toFixed(2) + "%"]);
-      if (m.ins_rate !== undefined) cards.push(["INS 插入", (m.ins_rate * 100).toFixed(2) + "%"]);
-      if (summary.text_normalizer) cards.push(["Normalizer", summary.text_normalizer]);
-      if (summary.num_samples !== undefined) cards.push(["样本数", summary.num_samples]);
+      if (isTsAsr) {
+        if (m.non_empty_cer !== undefined) {
+          cards.push({
+            k: "NON_EMPTY_CER",
+            v: (Number(m.non_empty_cer) * 100).toFixed(2) + "%",
+            filter: "non_empty_error",
+            title: "点击筛选 Non-Empty 错误样本 (high_error + minor_error)",
+          });
+        } else if (m.non_empty_wer !== undefined) {
+          cards.push({
+            k: "NON_EMPTY_WER",
+            v: (Number(m.non_empty_wer) * 100).toFixed(2) + "%",
+            filter: "non_empty_error",
+            title: "点击筛选 Non-Empty 错误样本 (high_error + minor_error)",
+          });
+        }
+        if (m.frr !== undefined) {
+          cards.push({
+            k: "FRR 漏拒",
+            v: (Number(m.frr) * 100).toFixed(2) + "%",
+            filter: "false_rejection",
+            title: "点击筛选漏拒 (false_rejection) 样本",
+          });
+        }
+        if (m.rr !== undefined) {
+          cards.push({ k: "RR 拒识", v: (Number(m.rr) * 100).toFixed(2) + "%" });
+        }
+        if (m.far !== undefined) {
+          cards.push({
+            k: "FAR 误报",
+            v: (Number(m.far) * 100).toFixed(2) + "%",
+            filter: "false_alarm",
+            title: "点击筛选误报 (false_alarm) 样本",
+          });
+        }
+      }
+      if (m.sub_rate !== undefined) cards.push({ k: "SUB 替换", v: (m.sub_rate * 100).toFixed(2) + "%" });
+      if (m.del_rate !== undefined) cards.push({ k: "DEL 删除", v: (m.del_rate * 100).toFixed(2) + "%" });
+      if (m.ins_rate !== undefined) cards.push({ k: "INS 插入", v: (m.ins_rate * 100).toFixed(2) + "%" });
+      if (summary.text_normalizer) cards.push({ k: "Normalizer", v: summary.text_normalizer });
+      if (summary.num_samples !== undefined) cards.push({ k: "样本数", v: summary.num_samples });
       if (summary.effective_system_rtf !== undefined) {
-        cards.push(["有效 RTF", Number(summary.effective_system_rtf).toFixed(4)]);
+        cards.push({ k: "有效 RTF", v: Number(summary.effective_system_rtf).toFixed(4) });
       }
-      el.innerHTML = cards.map(([k, v]) => `
-        <div class="stat-card">
-          <div class="k">${esc(k)}</div>
-          <div class="v">${esc(v)}</div>
-        </div>`).join("");
+      el.innerHTML = cards.map(c => {
+        if (c.filter) {
+          const act = activeErrorType === c.filter ? " active" : "";
+          return `
+            <div class="stat-card clickable${act}" title="${esc(c.title || "")}" onclick="toggleTsErrorFilter('${esc(c.filter)}')">
+              <div class="k">${esc(c.k)}</div>
+              <div class="v">${esc(c.v)}</div>
+            </div>`;
+        }
+        return `
+          <div class="stat-card">
+            <div class="k">${esc(c.k)}</div>
+            <div class="v">${esc(c.v)}</div>
+          </div>`;
+      }).join("");
     }
 
     function getRunSearchText(run) {
@@ -5097,6 +5338,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         select.innerHTML = '<option value="">未发现任何评测结果目录 (eval_results.jsonl)</option>';
         currentRunId = "";
         closePlayer();
+        resetErrorTypeFilterUI();
         document.getElementById("summaryMeta").textContent = "目录为空";
         document.getElementById("countMeta").textContent = "";
         document.getElementById("statsStrip").innerHTML = "";
@@ -5110,6 +5352,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         select.innerHTML = `<option value="">未匹配到符合 "${esc(rawQuery.trim())}" 的评测目录</option>`;
         currentRunId = "";
         closePlayer();
+        resetErrorTypeFilterUI();
         document.getElementById("summaryMeta").textContent = "无匹配的评测目录";
         document.getElementById("countMeta").textContent = "";
         document.getElementById("statsStrip").innerHTML = "";
@@ -5132,6 +5375,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       currentRunId = nextId;
       if (changed) {
         closePlayer();
+        resetErrorTypeFilterUI();
       }
       if (changed || forceReload) {
         doSearch(1);
@@ -5315,6 +5559,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
     function resetSearch() {
       document.getElementById("searchInput").value = "";
       document.getElementById("sortSelect").value = "score_desc";
+      const errSel = document.getElementById("errorTypeSelect");
+      if (errSel) errSel.value = "";
       doSearch(1);
     }
 
@@ -5333,13 +5579,16 @@ HTML_PAGE = r"""<!DOCTYPE html>
       currentPage = page;
       const q = document.getElementById("searchInput").value;
       const sort = document.getElementById("sortSelect").value;
+      const errSel = document.getElementById("errorTypeSelect");
+      const errorType = (errSel && errSel.style.display !== "none") ? errSel.value : "";
       setListLoading(true, `正在加载 [${currentRunId}] 的评测结果...`);
       document.getElementById("summaryMeta").textContent = `正在加载目录: ${currentRunId} ...`;
 
       let data;
       try {
+        const errParam = errorType ? `&error_type=${encodeURIComponent(errorType)}` : "";
         const resp = await fetch(
-          `/api/records?run=${encodeURIComponent(currentRunId)}&q=${encodeURIComponent(q)}&sort=${encodeURIComponent(sort)}&page=${page}&page_size=30`,
+          `/api/records?run=${encodeURIComponent(currentRunId)}&q=${encodeURIComponent(q)}&sort=${encodeURIComponent(sort)}${errParam}&page=${page}&page_size=30`,
           { signal: controller.signal }
         );
         data = await resp.json();
@@ -5363,12 +5612,14 @@ HTML_PAGE = r"""<!DOCTYPE html>
       totalPages = data.total_pages;
       document.getElementById("summaryMeta").textContent = `当前文件: ${data.results_path}`;
       document.getElementById("countMeta").textContent = `匹配 ${data.total} / 共 ${data.total_all} 条`;
-      renderStats(data.summary);
+      const isTsAsr = Boolean(data.is_ts_asr);
+      syncErrorTypeFilter(isTsAsr, data.error_counts || {}, data.error_type || "");
+      renderStats(data.summary, isTsAsr, data.error_type || "");
 
       currentEvalItems = data.items || [];
       const listEl = document.getElementById("list");
       if (!currentEvalItems.length) {
-        listEl.innerHTML = '<div class="empty">未找到匹配的样本，请检查 ID 或关键字。</div>';
+        listEl.innerHTML = '<div class="empty">未找到匹配的样本，请检查筛选条件、ID 或关键字。</div>';
       } else {
         listEl.innerHTML = currentEvalItems.map((item, idx) => {
           const score = Number(item.sample_score || 0);
@@ -5376,7 +5627,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
           const isPlaying = item.id === currentPlayingId ? " playing" : "";
           const audioUrl = `/api/audio?run=${encodeURIComponent(currentRunId)}&id=${encodeURIComponent(item.id)}`;
           const hasRef = Boolean(item.metadata && item.metadata.ref_audio_path);
-          const errBadge = item.error_type ? `<span class="badge dur">${esc(item.error_type)}</span>` : "";
+          const errBadge = item.error_type
+            ? `<span class="badge ${errTypeBadgeClass(item.error_type)}">${esc(item.error_type)}</span>`
+            : "";
           const playButtons = hasRef
             ? `<button type="button" class="play-btn" data-audio-mode="ref" data-idle-label="▶ 参考语音" onclick="playEvalItemByIdx(${idx}, 'ref')">▶ 参考语音</button>
                <button type="button" class="play-btn" data-audio-mode="mix" data-idle-label="▶ 待识别语音" onclick="playEvalItemByIdx(${idx}, 'mix')">▶ 待识别语音</button>`
@@ -5470,6 +5723,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         select.value = filteredRuns[nextIdx].id;
         currentRunId = select.value;
         closePlayer();
+        resetErrorTypeFilterUI();
         doSearch(1);
       } else if (e.key === "Enter") {
         if (currentRunId) doSearch(1);
@@ -5478,11 +5732,13 @@ HTML_PAGE = r"""<!DOCTYPE html>
     document.getElementById("runSelect").addEventListener("change", e => {
       currentRunId = e.target.value;
       closePlayer();
+      resetErrorTypeFilterUI();
       doSearch(1);
     });
     document.getElementById("searchInput").addEventListener("keydown", e => {
       if (e.key === "Enter") doSearch(1);
     });
+    document.getElementById("errorTypeSelect").addEventListener("change", () => doSearch(1));
     document.getElementById("sortSelect").addEventListener("change", () => doSearch(1));
 
     bindAudioEvents();
@@ -6704,12 +6960,14 @@ def make_handler(manager: Optional[EvalRunManager], ds_explorer: DatasetExplorer
                 page_size = int(qs.get("page_size", ["30"])[0])
                 min_score_raw = qs.get("min_score", [None])[0]
                 min_score = float(min_score_raw) if min_score_raw not in (None, "") else None
+                error_type = qs.get("error_type", [""])[0] or ""
                 try:
                     res = manager.search(
                         run_id=run_id,
                         query=q,
                         sort_by=sort_by,
                         min_score=min_score,
+                        error_type=error_type,
                         page=page,
                         page_size=page_size,
                     )
