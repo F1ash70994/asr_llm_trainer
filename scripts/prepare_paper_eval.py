@@ -891,6 +891,205 @@ def build_hf_single_eval_manifest(
     return out_path
 
 
+def build_notsofar_eval_manifest(
+    notsofar_dir: Path,
+    output_dir: Path,
+    *,
+    min_ref_sec: float = 1.5,
+    max_ref_sec: float = 4.0,
+    max_utt_sec: float = 25.0,
+    neg_ratio: float = 0.10,
+    seed: int = 42,
+) -> Path:
+    """Build Clean v2 far-field TS-ASR eval manifest from Microsoft NOTSOFAR-1 (100% OOD English meetings).
+
+    Recursively locates ``gt_transcription.json`` files under ``notsofar_dir``, pairs each utterance
+    on the single-channel far-field microphone (``sc_*/*.wav``, fallback ``mc_*/*.wav`` ch0) with a
+    leakage-free clean close-talk reference (``close_talk/*.wav``) strictly outside the utterance window,
+    applies ``eval_quality`` text + audio checks, and adds same-meeting real hard negatives.
+    """
+    gt_files = sorted(notsofar_dir.rglob("gt_transcription.json"))
+    if not gt_files:
+        raise FileNotFoundError(f"No gt_transcription.json files found under {notsofar_dir}")
+
+    rng = random.Random(seed)
+    records: List[Dict[str, Any]] = []
+    stats: Dict[str, int] = defaultdict(int)
+    audible_cache: Dict[Tuple[str, float, float, int, bool], bool] = {}
+
+    def _is_audible(path_str: str, s_sec: float, e_sec: float, ch: int, *, is_ref: bool) -> bool:
+        key = (path_str, round(s_sec, 3), round(e_sec, 3), ch, is_ref)
+        ok = audible_cache.get(key)
+        if ok is None:
+            ok = check_audio_slice_audible(path_str, start_sec=s_sec, end_sec=e_sec, channel=ch, is_ref=is_ref)
+            audible_cache[key] = ok
+        return ok
+
+    logger.info("[NOTSOFAR-1] Found %d meeting transcription files under %s", len(gt_files), notsofar_dir)
+    for gt_path in gt_files:
+        mtg_dir = gt_path.parent
+        mtg_id = mtg_dir.name
+        # Prefer single-channel far-field recording (sc_*/*.wav); fallback to mc_*/*.wav ch0
+        far_candidates = sorted(p for p in mtg_dir.glob("sc_*/*.wav") if p.is_file())
+        if not far_candidates:
+            far_candidates = sorted(p for p in mtg_dir.glob("mc_*/*.wav") if p.is_file())
+        if not far_candidates:
+            stats["skipped_no_far_wav"] += 1
+            continue
+        far_wav = str(far_candidates[0])
+
+        raw_entries = json.loads(gt_path.read_text(encoding="utf-8"))
+        all_utts: List[Dict[str, Any]] = []
+        for idx, item in enumerate(raw_entries):
+            spk = str(item.get("speaker_id") or "").strip()
+            s_t = float(item.get("start_time", 0.0) or 0.0)
+            e_t = float(item.get("end_time", 0.0) or 0.0)
+            dur = max(0.0, e_t - s_t)
+            if not spk or dur < 0.2:
+                continue
+            text = clean_transcript(str(item.get("text") or ""))
+            if not text:
+                continue
+            ct_rel = item.get("ct_wav_file_name")
+            ct_path: Optional[str] = None
+            if ct_rel:
+                cand_ct = mtg_dir / str(ct_rel)
+                if cand_ct.is_file():
+                    ct_path = str(cand_ct)
+            all_utts.append(
+                {
+                    "idx": idx,
+                    "speaker_id": f"{mtg_id}:{spk}",
+                    "start": s_t,
+                    "end": e_t,
+                    "duration": dur,
+                    "text": text,
+                    "ct_path": ct_path,
+                }
+            )
+        if not all_utts:
+            continue
+
+        all_utts.sort(key=lambda u: (u["start"], u["end"]))
+        overlap_flags: Dict[int, bool] = {u["idx"]: False for u in all_utts}
+        active: List[Dict[str, Any]] = []
+        for u in all_utts:
+            u_start = u["start"]
+            active = [a for a in active if a["end"] > u_start + 0.05]
+            for a in active:
+                if a["speaker_id"] != u["speaker_id"]:
+                    overlap_flags[u["idx"]] = True
+                    overlap_flags[a["idx"]] = True
+            active.append(u)
+
+        ref_pool_by_spk: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+        for u in all_utts:
+            if u["duration"] >= min_ref_sec and is_recognizable_ref(u["text"]):
+                ref_pool_by_spk[u["speaker_id"]].append(u)
+
+        meeting_spks = sorted(ref_pool_by_spk.keys())
+        for u in all_utts:
+            if u["duration"] > max_utt_sec:
+                stats["skipped_too_long"] += 1
+                continue
+            if not is_recognizable_target(u["text"]):
+                stats["skipped_bad_text"] += 1
+                continue
+            if not _is_audible(far_wav, u["start"], u["end"], 0, is_ref=False):
+                stats["skipped_silent_mix"] += 1
+                continue
+
+            spk = u["speaker_id"]
+            cands = [
+                c
+                for c in ref_pool_by_spk.get(spk, [])
+                if c["idx"] != u["idx"]
+                and not _intervals_overlap(c["start"], c["end"], u["start"], u["end"], margin=0.2)
+            ]
+            # Prefer close-talk solo refs first, then close-talk any, then far-field solo
+            cands.sort(key=lambda c: (0 if c["ct_path"] else 1, 0 if not overlap_flags[c["idx"]] else 1))
+            chosen_ref = None
+            rng.shuffle(cands)
+            cands.sort(key=lambda c: (0 if c["ct_path"] else 1, 0 if not overlap_flags[c["idx"]] else 1))
+            for c in cands:
+                r_path = c["ct_path"] or far_wav
+                r_end = min(c["end"], c["start"] + max_ref_sec)
+                if _is_audible(r_path, c["start"], r_end, 0, is_ref=True):
+                    chosen_ref = (c, r_path, c["start"], r_end)
+                    break
+            if chosen_ref is None:
+                stats["skipped_no_ref"] += 1
+                continue
+
+            ref_u, r_path, r_start, r_end = chosen_ref
+            scen = "overlap" if overlap_flags[u["idx"]] else "single"
+            records.append(
+                {
+                    "id": f"notsofar_{mtg_id}_{u['idx']:05d}",
+                    "mix_audio": far_wav,
+                    "start": round(u["start"], 3),
+                    "end": round(u["end"], 3),
+                    "channel": 0,
+                    "ref_audio": r_path,
+                    "ref_start": round(r_start, 3),
+                    "ref_end": round(r_end, 3),
+                    "ref_channel": 0,
+                    "ref_text": ref_u["text"],
+                    "target": u["text"],
+                    "duration": round(u["duration"], 3),
+                    "prompt": COCKTAIL_STANDARD_PROMPT,
+                    "scenario": scen,
+                    "is_negative": False,
+                    "speaker_id": spk,
+                }
+            )
+            stats[scen] += 1
+
+            # Same-meeting hard negative (silent participant's close-talk ref vs active far-field window)
+            if neg_ratio > 0 and rng.random() < neg_ratio:
+                active_spks = {spk} | {
+                    o["speaker_id"]
+                    for o in all_utts
+                    if _intervals_overlap(u["start"], u["end"], o["start"], o["end"])
+                }
+                silent_spks = [s for s in meeting_spks if s not in active_spks]
+                if silent_spks:
+                    neg_spk = rng.choice(silent_spks)
+                    neg_cands = list(ref_pool_by_spk[neg_spk])
+                    rng.shuffle(neg_cands)
+                    for nc in neg_cands:
+                        nr_path = nc["ct_path"] or far_wav
+                        nr_end = min(nc["end"], nc["start"] + max_ref_sec)
+                        if _is_audible(nr_path, nc["start"], nr_end, 0, is_ref=True):
+                            records.append(
+                                {
+                                    "id": f"notsofar_neg_{mtg_id}_{u['idx']:05d}",
+                                    "mix_audio": far_wav,
+                                    "start": round(u["start"], 3),
+                                    "end": round(u["end"], 3),
+                                    "channel": 0,
+                                    "ref_audio": nr_path,
+                                    "ref_start": round(nc["start"], 3),
+                                    "ref_end": round(nr_end, 3),
+                                    "ref_channel": 0,
+                                    "ref_text": nc["text"],
+                                    "target": "",
+                                    "duration": round(u["duration"], 3),
+                                    "prompt": COCKTAIL_STANDARD_PROMPT,
+                                    "scenario": "real_negative",
+                                    "is_negative": True,
+                                    "speaker_id": neg_spk,
+                                }
+                            )
+                            stats["real_negative"] += 1
+                            break
+
+    out_path = output_dir / "notsofar1_far.jsonl"
+    write_jsonl(out_path, records)
+    logger.info("[NOTSOFAR-1] Wrote %d records -> %s | stats=%s", len(records), out_path, dict(stats))
+    return out_path
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Prepare Xiaomi-CocktailASR-1 paper benchmark manifests.")
     parser.add_argument("--alimeeting_root", type=str, default=None, help="AliMeeting root containing Eval_Ali / Test_Ali.")
@@ -918,6 +1117,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--ami_ihm_dir", type=str, default=None, help="Local HF save_to_disk path for AMI IHM test.")
     parser.add_argument("--commonvoice_zh_dir", type=str, default=None, help="Local HF save_to_disk path for CommonVoice zh test.")
     parser.add_argument("--wenetspeech_meeting_dir", type=str, default=None, help="Local HF save_to_disk path for WenetSpeech TEST_MEETING.")
+    parser.add_argument("--notsofar_dir", type=str, default=None, help="Local Microsoft NOTSOFAR-1 eval_set directory.")
     parser.add_argument("--output_dir", type=str, default="data/paper_eval")
     parser.add_argument("--seed", type=int, default=42)
     return parser.parse_args()
@@ -981,6 +1181,9 @@ def main() -> None:
 
     if args.wenetspeech_meeting_dir:
         build_hf_single_eval_manifest(Path(args.wenetspeech_meeting_dir), "wenetspeech_meeting", out_dir, seed=args.seed)
+
+    if args.notsofar_dir:
+        build_notsofar_eval_manifest(Path(args.notsofar_dir), out_dir, seed=args.seed)
 
 
 if __name__ == "__main__":
