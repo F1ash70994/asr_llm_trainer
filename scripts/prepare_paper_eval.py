@@ -1090,6 +1090,318 @@ def build_notsofar_eval_manifest(
     return out_path
 
 
+def build_aishell5_eval_manifest(
+    aishell5_dir: Path,
+    splits: Sequence[str],
+    output_dir: Path,
+    *,
+    min_ref_sec: float = 1.5,
+    max_ref_sec: float = 4.0,
+    max_utt_sec: float = 25.0,
+    neg_ratio: float = 0.10,
+    seed: int = 42,
+) -> Path:
+    """Build Clean v2 far-field TS-ASR eval manifest from AISHELL-5 (OpenSLR 159, 100% OOD Chinese in-car meetings).
+
+    Handles AISHELL-5's dual-clock layout safely:
+      - Far-field car-door mics (``DX01C01.wav .. DX04C01.wav``) and their ``DX*.TextGrid`` share
+        the ``DX`` clock, whereas near-field headsets (``DA*.wav`` / ``DA*.TextGrid``) can differ by
+        several seconds in total duration (~2.3s offset observed in Dev/003).
+      - Target utterances are always sliced from far-field ``DX*C01.wav`` using ``DX*.TextGrid``
+        timestamps (deduplicated across ``DX*.TextGrid`` files per session).
+      - Enrollment ``ref_audio`` prefers clean near-field ``DA*.wav`` matched by speaker ID (with
+        a generous +-5.0s exclusion margin AND text inequality to prevent cross-clock leakage),
+        falling back to non-overlapping solo far-field ``DX`` utterances when ``DA*.wav`` is absent.
+    """
+    import re as _re
+
+    rng = random.Random(seed)
+    records: List[Dict[str, Any]] = []
+    stats: Dict[str, int] = defaultdict(int)
+    audible_cache: Dict[Tuple[str, float, float, int, bool], bool] = {}
+
+    def _is_audible(path_str: str, s_sec: float, e_sec: float, ch: int, *, is_ref: bool) -> bool:
+        key = (path_str, round(s_sec, 3), round(e_sec, 3), ch, is_ref)
+        ok = audible_cache.get(key)
+        if ok is None:
+            ok = check_audio_slice_audible(path_str, start_sec=s_sec, end_sec=e_sec, channel=ch, is_ref=is_ref)
+            audible_cache[key] = ok
+        return ok
+
+    # Discover session directories across requested splits
+    session_entries: List[Tuple[str, Path]] = []
+    for sp in splits:
+        sp_dir = aishell5_dir / sp
+        if not sp_dir.is_dir():
+            logger.warning("[AISHELL-5] Split directory not found, skipping: %s", sp_dir)
+            continue
+        # Any directory under sp_dir containing at least one DX*.wav or *.TextGrid
+        cand_dirs = sorted({p.parent for p in sp_dir.rglob("*.TextGrid")})
+        for d in cand_dirs:
+            session_entries.append((sp, d))
+
+    if not session_entries:
+        raise FileNotFoundError(
+            f"No AISHELL-5 session directories with *.TextGrid found under {aishell5_dir} (splits={list(splits)})"
+        )
+
+    logger.info("[AISHELL-5] Found %d session directories across splits %s", len(session_entries), list(splits))
+    seat_re = _re.compile(r"^D[AX](\d+)", flags=_re.IGNORECASE)
+
+    for sp_name, sess_dir in session_entries:
+        sess_tag = f"{sp_name}_{sess_dir.name}"
+        all_wavs = sorted(p for p in sess_dir.iterdir() if p.is_file() and p.suffix.lower() == ".wav")
+        all_tgs = sorted(p for p in sess_dir.iterdir() if p.is_file() and p.suffix.lower() == ".textgrid")
+
+        dx_wavs = [p for p in all_wavs if p.stem.upper().startswith("DX")]
+        da_wavs = [p for p in all_wavs if p.stem.upper().startswith("DA")]
+        dx_tgs = [p for p in all_tgs if p.stem.upper().startswith("DX")]
+        da_tgs = [p for p in all_tgs if p.stem.upper().startswith("DA")]
+
+        if not dx_wavs:
+            stats["skipped_no_dx_wav"] += 1
+            continue
+        if not dx_tgs:
+            stats["skipped_no_dx_tg"] += 1
+            continue
+
+        # Prefer DX01C01.wav (or first sorted DX*.wav) as canonical far-field mix channel
+        far_wav_path = next((p for p in dx_wavs if p.stem.upper().startswith("DX01")), dx_wavs[0])
+        far_wav = str(far_wav_path)
+        try:
+            far_dur = float(sf.info(far_wav).duration)
+        except Exception as exc:
+            logger.warning("[AISHELL-5] Cannot read %s (%s), skipping session %s", far_wav, exc, sess_tag)
+            stats["skipped_corrupt_wav"] += 1
+            continue
+
+        # 1) Index near-field DA*.wav + DA*.TextGrid by speaker tier name AND seat number
+        da_wav_by_stem = {p.stem.upper(): p for p in da_wavs}
+        da_pool_by_spk: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+        da_pool_by_seat: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+        for tg_path in da_tgs:
+            da_wp = da_wav_by_stem.get(tg_path.stem.upper())
+            if da_wp is None:
+                continue
+            try:
+                da_dur = float(sf.info(str(da_wp)).duration)
+            except Exception:
+                continue
+            m_seat = seat_re.match(tg_path.stem)
+            seat_num = m_seat.group(1) if m_seat else ""
+            for tier_name, xmin, xmax, raw_txt in parse_textgrid(tg_path):
+                s_t = max(0.0, float(xmin))
+                e_t = min(da_dur, float(xmax))
+                dur = e_t - s_t
+                if dur < min_ref_sec:
+                    continue
+                text = clean_transcript(raw_txt)
+                if not text or not is_recognizable_ref(text):
+                    continue
+                entry = {
+                    "audio_path": str(da_wp),
+                    "start": s_t,
+                    "end": e_t,
+                    "duration": dur,
+                    "text": text,
+                }
+                spk_norm = tier_name.strip()
+                da_pool_by_spk[spk_norm].append(entry)
+                if seat_num:
+                    da_pool_by_seat[seat_num].append(entry)
+
+        # 2) Parse all DX*.TextGrid files (deduplicated on the shared DX far-field clock)
+        seen_keys: set[Tuple[str, float, float]] = set()
+        dx_utts: List[Dict[str, Any]] = []
+        for tg_path in dx_tgs:
+            m_seat = seat_re.match(tg_path.stem)
+            tg_seat = m_seat.group(1) if m_seat else ""
+            parsed = parse_textgrid(tg_path)
+            unique_tiers = {t[0].strip() for t in parsed if t[0].strip()}
+            single_tier_seat = tg_seat if len(unique_tiers) == 1 else ""
+            for tier_name, xmin, xmax, raw_txt in parsed:
+                spk_norm = tier_name.strip()
+                if not spk_norm:
+                    continue
+                s_t = max(0.0, float(xmin))
+                e_t = min(far_dur, float(xmax))
+                dur = e_t - s_t
+                if dur < 0.2:
+                    continue
+                text = clean_transcript(raw_txt)
+                if not text:
+                    continue
+                dedup_k = (spk_norm, round(s_t, 2), round(e_t, 2))
+                if dedup_k in seen_keys:
+                    continue
+                seen_keys.add(dedup_k)
+                dx_utts.append(
+                    {
+                        "idx": len(dx_utts),
+                        "spk_raw": spk_norm,
+                        "speaker_id": f"{sess_tag}:{spk_norm}",
+                        "seat": single_tier_seat,
+                        "start": s_t,
+                        "end": e_t,
+                        "duration": dur,
+                        "text": text,
+                    }
+                )
+
+        if not dx_utts:
+            continue
+
+        # 3) Sweep-line overlap tagging across all speakers in the car
+        dx_utts.sort(key=lambda u: (u["start"], u["end"]))
+        overlap_flags: Dict[int, bool] = {u["idx"]: False for u in dx_utts}
+        active: List[Dict[str, Any]] = []
+        for u in dx_utts:
+            u_start = u["start"]
+            active = [a for a in active if a["end"] > u_start + 0.05]
+            for a in active:
+                if a["speaker_id"] != u["speaker_id"]:
+                    overlap_flags[u["idx"]] = True
+                    overlap_flags[a["idx"]] = True
+            active.append(u)
+
+        # Far-field fallback ref pools per speaker (prefer solo >= min_ref_sec)
+        dx_solo_ref_by_spk: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+        dx_any_ref_by_spk: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+        for u in dx_utts:
+            if u["duration"] >= min_ref_sec and is_recognizable_ref(u["text"]):
+                dx_any_ref_by_spk[u["speaker_id"]].append(u)
+                if not overlap_flags[u["idx"]]:
+                    dx_solo_ref_by_spk[u["speaker_id"]].append(u)
+
+        def _pick_aishell5_ref(
+            spk_id: str,
+            spk_raw: str,
+            seat: str,
+            target_u: Optional[Dict[str, Any]],
+        ) -> Optional[Tuple[str, float, float, str, bool]]:
+            """Return (ref_path, ref_start, ref_end, ref_text, used_near_da) or None."""
+            da_pool = da_pool_by_spk.get(spk_raw) or (da_pool_by_seat.get(seat) if seat else None) or []
+            if da_pool:
+                cands = list(da_pool)
+                rng.shuffle(cands)
+                for c in cands:
+                    if target_u is not None:
+                        # Generous +-5.0s margin + text inequality prevents cross-clock leakage
+                        if _intervals_overlap(c["start"], c["end"], target_u["start"], target_u["end"], margin=5.0):
+                            continue
+                        if c["text"] == target_u["text"]:
+                            continue
+                    r_end = min(c["end"], c["start"] + max_ref_sec)
+                    if _is_audible(c["audio_path"], c["start"], r_end, 0, is_ref=True):
+                        return c["audio_path"], c["start"], r_end, c["text"], True
+
+            # Fallback to non-overlapping far-field DX utterance (solo preferred)
+            for pool in (dx_solo_ref_by_spk.get(spk_id, []), dx_any_ref_by_spk.get(spk_id, [])):
+                if not pool:
+                    continue
+                cands = list(pool)
+                rng.shuffle(cands)
+                for c in cands:
+                    if target_u is not None:
+                        if c["idx"] == target_u["idx"]:
+                            continue
+                        if _intervals_overlap(c["start"], c["end"], target_u["start"], target_u["end"], margin=0.5):
+                            continue
+                    r_end = min(c["end"], c["start"] + max_ref_sec)
+                    if _is_audible(far_wav, c["start"], r_end, 0, is_ref=True):
+                        return far_wav, c["start"], r_end, c["text"], False
+            return None
+
+        session_spks_info: Dict[str, Tuple[str, str]] = {}
+        for u in dx_utts:
+            session_spks_info.setdefault(u["speaker_id"], (u["spk_raw"], u["seat"]))
+        all_session_spks = sorted(session_spks_info.keys())
+
+        for u in dx_utts:
+            if u["duration"] > max_utt_sec:
+                stats["skipped_too_long"] += 1
+                continue
+            if not is_recognizable_target(u["text"]):
+                stats["skipped_bad_text"] += 1
+                continue
+            if not _is_audible(far_wav, u["start"], u["end"], 0, is_ref=False):
+                stats["skipped_silent_mix"] += 1
+                continue
+
+            ref_pick = _pick_aishell5_ref(u["speaker_id"], u["spk_raw"], u["seat"], u)
+            if ref_pick is None:
+                stats["skipped_no_ref"] += 1
+                continue
+            r_path, r_start, r_end, r_text, used_da = ref_pick
+            stats["ref_near_da" if used_da else "ref_far_dx"] += 1
+
+            scen = "overlap" if overlap_flags[u["idx"]] else "single"
+            records.append(
+                {
+                    "id": f"aishell5_{sess_tag}_{u['idx']:05d}",
+                    "mix_audio": far_wav,
+                    "start": round(u["start"], 3),
+                    "end": round(u["end"], 3),
+                    "channel": 0,
+                    "ref_audio": r_path,
+                    "ref_start": round(r_start, 3),
+                    "ref_end": round(r_end, 3),
+                    "ref_channel": 0,
+                    "ref_text": r_text,
+                    "target": u["text"],
+                    "duration": round(u["duration"], 3),
+                    "prompt": COCKTAIL_STANDARD_PROMPT,
+                    "scenario": scen,
+                    "split": sp_name,
+                    "is_negative": False,
+                    "speaker_id": u["speaker_id"],
+                }
+            )
+            stats[scen] += 1
+
+            # Same-car hard negative (silent passenger during active speech window)
+            if neg_ratio > 0 and rng.random() < neg_ratio:
+                active_spks = {u["speaker_id"]} | {
+                    o["speaker_id"]
+                    for o in dx_utts
+                    if _intervals_overlap(u["start"], u["end"], o["start"], o["end"], margin=0.2)
+                }
+                silent_spks = [s for s in all_session_spks if s not in active_spks]
+                if silent_spks:
+                    neg_spk = rng.choice(silent_spks)
+                    neg_raw, neg_seat = session_spks_info[neg_spk]
+                    neg_ref = _pick_aishell5_ref(neg_spk, neg_raw, neg_seat, target_u=None)
+                    if neg_ref is not None:
+                        nr_path, nr_start, nr_end, nr_text, _ = neg_ref
+                        records.append(
+                            {
+                                "id": f"aishell5_neg_{sess_tag}_{u['idx']:05d}",
+                                "mix_audio": far_wav,
+                                "start": round(u["start"], 3),
+                                "end": round(u["end"], 3),
+                                "channel": 0,
+                                "ref_audio": nr_path,
+                                "ref_start": round(nr_start, 3),
+                                "ref_end": round(nr_end, 3),
+                                "ref_channel": 0,
+                                "ref_text": nr_text,
+                                "target": "",
+                                "duration": round(u["duration"], 3),
+                                "prompt": COCKTAIL_STANDARD_PROMPT,
+                                "scenario": "real_negative",
+                                "split": sp_name,
+                                "is_negative": True,
+                                "speaker_id": neg_spk,
+                            }
+                        )
+                        stats["real_negative"] += 1
+
+    out_path = output_dir / "aishell5_far.jsonl"
+    write_jsonl(out_path, records)
+    logger.info("[AISHELL-5] Wrote %d records -> %s | stats=%s", len(records), out_path, dict(stats))
+    return out_path
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Prepare Xiaomi-CocktailASR-1 paper benchmark manifests.")
     parser.add_argument("--alimeeting_root", type=str, default=None, help="AliMeeting root containing Eval_Ali / Test_Ali.")
@@ -1118,6 +1430,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--commonvoice_zh_dir", type=str, default=None, help="Local HF save_to_disk path for CommonVoice zh test.")
     parser.add_argument("--wenetspeech_meeting_dir", type=str, default=None, help="Local HF save_to_disk path for WenetSpeech TEST_MEETING.")
     parser.add_argument("--notsofar_dir", type=str, default=None, help="Local Microsoft NOTSOFAR-1 eval_set directory.")
+    parser.add_argument("--aishell5_dir", type=str, default=None, help="Local AISHELL-5 (OpenSLR 159) directory containing Dev/Eval1/Eval2.")
+    parser.add_argument(
+        "--aishell5_splits",
+        nargs="+",
+        default=["Dev", "Eval1", "Eval2"],
+        help="AISHELL-5 splits to include (default: Dev Eval1 Eval2).",
+    )
     parser.add_argument("--output_dir", type=str, default="data/paper_eval")
     parser.add_argument("--seed", type=int, default=42)
     return parser.parse_args()
@@ -1184,6 +1503,9 @@ def main() -> None:
 
     if args.notsofar_dir:
         build_notsofar_eval_manifest(Path(args.notsofar_dir), out_dir, seed=args.seed)
+
+    if args.aishell5_dir:
+        build_aishell5_eval_manifest(Path(args.aishell5_dir), args.aishell5_splits, out_dir, seed=args.seed)
 
 
 if __name__ == "__main__":
